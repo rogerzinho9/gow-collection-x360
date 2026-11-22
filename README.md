@@ -29,11 +29,11 @@ translation units through `-DGOW_RECOMPILED_SOURCES="path/to/module.c;path/to/su
 [`recompiled/README.md`](recompiled/README.md). The output is `build-stage1/gow_collection.xex`. The current title shows
 a per-game bootstrap screen; press **Back** to exit. xsdk writes `gow_collection.log` beside the executable.
 
-## Current milestone — Etapas 1 e 2
+## Current milestone — Steps 1 and 2
 
-- **Etapa 1 (CPU):** `recompiled/gow1_probe.c` (the real GoW 1 function `0x81016b18` plus synthetic ARM sequences
+- **Step 1 (CPU):** `recompiled/gow1_probe.c` (the real GoW 1 function `0x81016b18` plus synthetic ARM sequences
   for NZCV flags, `bl` and `blx` through `arc_func_table`); `runtime/xenon/cpu_selftest.c` runs 10 vectors.
-- **Etapa 2 (memory):** `memory/guest_memory.c` maps the Vita guest space as 256 slices of 16 MiB (unmapped slices
+- **Step 2 (memory):** `memory/guest_memory.c` maps the Vita guest space as 256 slices of 16 MiB (unmapped slices
   fault into a trap block), variable slots at `0xFFF00000` and a commit-on-demand heap at `0x10000000`
   (`GOW_GUEST_HEAP_MB`). `rt.h` reads/writes little-endian guest memory (`lwbrx`/`stwbrx` when aligned) and its
   `LDREX`/`STREX` now swap bytes on Xenon. `memory/memory_selftest.c` runs 19 synthetic checks and, with
@@ -41,12 +41,12 @@ a per-game bootstrap screen; press **Back** to exit. xsdk writes `gow_collection
   loops) extracted at build time by `tools/extract_recomp_functions.py` — game code never enters the source tree.
 - **Verified:** 10/10 and 30/30 on x86, and on Xenon in X360 Mobile (Xenia) on 2026-11-19
   ([docs/X360_MOBILE_ADB_TEST.md](docs/X360_MOBILE_ADB_TEST.md)). Real RGH/JTAG console still pending.
-- **Etapa 3 (Vita runtime, in progress):** `runtime/vita/` loads VRIM images, links imports by name (module export →
+- **Step 3 (Vita runtime, in progress):** `runtime/vita/` loads VRIM images, links imports by name (module export →
   HLE → logged stub), runs module_starts, and implements kernel (threads on pthreads, LwMutex/LwCond, semaphores, event
   flags, memory blocks, TLS, time), file I/O (`app0:` = the XEX folder), printf, controller/touch/display/AppUtil.
   With `-DGOW_MENU_RECOMP_DIR=<local recompilation of eboot, libc, libfios2>` the collection menu runs on Xenon for
   ~85k system calls and stops in NGS set-up ([docs/X360_MOBILE_ADB_TEST.md](docs/X360_MOBILE_ADB_TEST.md)).
-- **Etapa 4 (first pass):** GXM over a CPU rasterizer; the collection's selection menu (God of War, God of War II,
+- **Step 4 (first pass):** GXM over a CPU rasterizer; the collection's selection menu (God of War, God of War II,
   Credits) draws and takes the pad on Xenon at 4-15 fps; audio (NGS) is silent. Choosing a game stops at
   `sceAppMgrLoadExec`.
 - Not done: launching GoW 1/2 from the menu (Etapa 5), real audio, GPU (Xenos) rendering instead of the CPU.
