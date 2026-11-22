@@ -1,0 +1,520 @@
+/* Vita HLE: the I/O file manager (SceIofilemgr). app0: is the game's folder, savedata0: a writable one. */
+#include "vita_runtime.h"
+#include <time.h>
+
+#include <dirent.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "../../memory/guest_memory.h"
+#include "xsdk/log.h"
+
+#define SCE_ERROR_ERRNO_ENOENT 0x80010002u
+#define SCE_ERROR_ERRNO_EBADF 0x80010009u
+#define SCE_ERROR_ERRNO_EMFILE 0x80010018u
+#define SCE_ERROR_ERRNO_EINVAL 0x80010016u
+
+#define SCE_O_WRONLY 0x0002u
+#define SCE_O_RDWR 0x0003u
+#define SCE_O_APPEND 0x0100u
+#define SCE_O_CREAT 0x0200u
+#define SCE_O_TRUNC 0x0400u
+
+#define SCE_S_IFDIR 0x1000u
+#define SCE_S_IFREG 0x2000u
+
+#if defined(__PPC__) || defined(__powerpc__)
+#define SEP '\\'
+static char g_app0[256] = "game:";
+static char g_save[256] = "cache:";
+#else
+#define SEP '/'
+static char g_app0[256] = ".";
+static char g_save[256] = "/tmp";
+#endif
+
+void gow_hle_io_set_roots(const char *app0, const char *savedata)
+{
+	if (app0)
+		snprintf(g_app0, sizeof g_app0, "%s", app0);
+	if (savedata)
+		snprintf(g_save, sizeof g_save, "%s", savedata);
+}
+
+typedef struct {
+	bool used, dir;
+	FILE *file;
+	DIR *d;
+	char path[300];
+	bool video; /* a Bink movie (.bk2) */
+} Fd;
+
+#define MAX_FDS 64
+#define FD_BASE 0x100u
+static Fd g_fds[MAX_FDS];
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void guest_string(uint32_t address, char *out, size_t size)
+{
+	size_t n = 0;
+	for (; address && n + 1 < size; ++n) {
+		uint8_t ch = RD8(address + (uint32_t)n);
+		if (!ch)
+			break;
+		out[n] = (char)ch;
+	}
+	out[n] = 0;
+}
+
+/* "app0:/System.psarc" -> "<app0 root>/System.psarc" */
+static bool host_path(uint32_t guest, char *out, size_t size, char *shown, size_t shown_size)
+{
+	char p[300];
+	guest_string(guest, p, sizeof p);
+	snprintf(shown, shown_size, "%s", p);
+	const char *rest = 0, *root = 0;
+	if (!strncmp(p, "app0:", 5)) {
+		root = g_app0;
+		rest = p + 5;
+	} else if (!strncmp(p, "savedata0:", 10)) {
+		root = g_save;
+		rest = p + 10;
+	} else {
+		return false;
+	}
+	while (*rest == '/' || *rest == '\\')
+		rest++;
+	size_t n = (size_t)snprintf(out, size, "%s%c%s", root, SEP, rest);
+	for (size_t i = strlen(root); i < n && i < size; ++i)
+		if (out[i] == '/' || out[i] == '\\')
+			out[i] = SEP;
+	if (!*rest && n && n < size)
+		out[n - 1] = 0; /* the root itself */
+	return true;
+}
+
+static Fd *fd_get(uint32_t fd)
+{
+	uint32_t i = fd - FD_BASE;
+	return i < MAX_FDS && g_fds[i].used ? &g_fds[i] : 0;
+}
+
+/* ---- Bink movies (as the Android port does them) ----
+ * Skipping one: the movie's HBINK (the Bink SDK's structure: Width, Height, Frames, FrameNum, LastFrameNum, ...) is
+ * found in guest memory by the sizes and frame count its file's header gives, and Frames set to FrameNum + 1: the
+ * game sees the last frame and closes the movie as it does at its end. (Failing the file's reads froze Bink.) The
+ * search runs on a thread of its own (it reads the whole heap) and keeps where it found the structure.
+ * skip_videos.txt beside the game's files: every movie reads as missing, and the game goes on without them. */
+static volatile uint32_t g_video_open, g_video_w, g_video_h, g_video_frames, g_video_gen;
+static uint32_t g_hbink, g_hbink_gen;
+static volatile bool g_skip_busy;
+
+static bool is_video_path(const char *p)
+{
+	size_t n = strlen(p);
+	return n > 4 && (p[n - 4] == '.') && (p[n - 3] | 32) == 'b' && (p[n - 2] | 32) == 'k' && p[n - 1] == '2';
+}
+
+static bool skip_all_videos(void)
+{
+	static int known = -1;
+	if (known < 0) {
+		char p[300];
+		struct stat st;
+		snprintf(p, sizeof p, "%s%cskip_videos.txt", g_app0, SEP);
+		known = stat(p, &st) == 0;
+		if (known)
+			xsdk_log_write("vita: skip_videos.txt: the movies are left out");
+	}
+	return known == 1;
+}
+
+/* a small text file beside the game's files (diagnostics): its first n - 1 bytes in out, false when it is not there */
+bool gow_hle_app0_text(const char *name, char *out, unsigned n)
+{
+	char p[300];
+	snprintf(p, sizeof p, "%s%c%s", g_app0, SEP, name);
+	FILE *f = fopen(p, "rb");
+	if (!f)
+		return false;
+	size_t k = fread(out, 1, n - 1u, f);
+	fclose(f);
+	out[k] = 0;
+	return true;
+}
+
+static bool hbink_at(uint32_t a)
+{
+	if (!gow_guest_range_valid(a, 20))
+		return false;
+	return RD32(a) == g_video_w && RD32(a + 4) == g_video_h && RD32(a + 8) == g_video_frames &&
+		RD32(a + 12) <= g_video_frames && RD32(a + 16) <= g_video_frames;
+}
+
+static uint32_t hbink_find(void)
+{
+	uint32_t top = GOW_GUEST_HEAP_BASE + gow_guest_heap_used();
+	uint32_t w = g_video_w;
+	for (uint32_t slice = GOW_GUEST_HEAP_BASE; slice < top; slice += 0x100000u) {
+		uint32_t end = slice + 0x100000u < top ? slice + 0x100000u : top;
+		if (!gow_guest_range_valid(slice, end - slice))
+			continue;
+		const uint8_t *p = G(slice);
+		for (uint32_t o = 0; o + 20u <= end - slice; o += 4) {
+			uint32_t v;
+			memcpy(&v, p + o, 4);
+			if (GOW_LE32(v) == w && hbink_at(slice + o))
+				return slice + o;
+		}
+	}
+	return 0;
+}
+
+static void *skip_main(void *arg)
+{
+	(void)arg;
+	uint32_t gen = g_video_gen;
+	for (int tries = 0; tries < 30 && g_video_open && gen == g_video_gen; ++tries) {
+		uint32_t at = g_hbink_gen == gen && hbink_at(g_hbink) ? g_hbink : hbink_find();
+		if (at) {
+			g_hbink = at;
+			g_hbink_gen = gen;
+			uint32_t now = RD32(at + 12), cut = now + 1u < g_video_frames ? now + 1u : g_video_frames;
+			WR32(at + 8, cut);
+			xsdk_log_write("vita: movie skipped (HBINK at 0x%08X: frame %u of %u)", (unsigned)at, (unsigned)now,
+				(unsigned)g_video_frames);
+			break;
+		}
+		struct timespec ts = {0, 150000000L};
+		nanosleep(&ts, 0); /* not made yet (pressed as it opened): again a little later */
+	}
+	g_skip_busy = false;
+	return 0;
+}
+
+/* the player skips the movie playing (Back on the pad); nothing without one */
+void gow_hle_video_skip(void)
+{
+	if (!g_video_open || g_skip_busy)
+		return;
+	g_skip_busy = true;
+	pthread_t t;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&t, &attr, skip_main, 0))
+		g_skip_busy = false;
+	pthread_attr_destroy(&attr);
+}
+
+/* sceIoOpen(path, flags, mode) */
+static void h_open(Cpu *c)
+{
+	char path[300], shown[300];
+	if (!host_path(A0, path, sizeof path, shown, sizeof shown)) {
+		xsdk_log_write("vita: sceIoOpen(%s): unknown device", shown);
+		RET(SCE_ERROR_ERRNO_ENOENT);
+		return;
+	}
+	if (is_video_path(shown) && skip_all_videos()) {
+		xsdk_log_write("vita: movie left out: %s", shown);
+		RET(SCE_ERROR_ERRNO_ENOENT);
+		return;
+	}
+	uint32_t flags = A1;
+	const char *mode = "rb";
+	if ((flags & SCE_O_RDWR) == SCE_O_RDWR)
+		mode = (flags & SCE_O_TRUNC) || (flags & SCE_O_CREAT) ? "w+b" : "r+b";
+	else if (flags & SCE_O_WRONLY)
+		mode = (flags & SCE_O_APPEND) ? "ab" : "wb";
+	FILE *f = fopen(path, mode);
+	if (!f && (flags & SCE_O_CREAT) && !strcmp(mode, "r+b"))
+		f = fopen(path, "w+b");
+	if (!f) {
+		xsdk_log_write("vita: sceIoOpen(%s, 0x%X) -> not found (%s)", shown, (unsigned)flags, path);
+		RET(SCE_ERROR_ERRNO_ENOENT);
+		return;
+	}
+	pthread_mutex_lock(&g_lock);
+	int i = 0;
+	while (i < MAX_FDS && g_fds[i].used)
+		i++;
+	if (i == MAX_FDS) {
+		pthread_mutex_unlock(&g_lock);
+		fclose(f);
+		RET(SCE_ERROR_ERRNO_EMFILE);
+		return;
+	}
+	g_fds[i] = (Fd){.used = true, .file = f};
+	snprintf(g_fds[i].path, sizeof g_fds[i].path, "%s", shown);
+	if (is_video_path(shown)) {
+		/* the Bink 2 header: frames at +8, width at +20, height at +24 (little-endian) */
+		uint8_t hd[28];
+		if (fread(hd, 1, sizeof hd, f) == sizeof hd) {
+			g_video_frames = (uint32_t)hd[8] | hd[9] << 8 | hd[10] << 16 | (uint32_t)hd[11] << 24;
+			g_video_w = (uint32_t)hd[20] | hd[21] << 8 | hd[22] << 16 | (uint32_t)hd[23] << 24;
+			g_video_h = (uint32_t)hd[24] | hd[25] << 8 | hd[26] << 16 | (uint32_t)hd[27] << 24;
+		}
+		fseek(f, 0, SEEK_SET);
+		g_fds[i].video = true;
+		g_video_open++;
+		g_video_gen++;
+	}
+	pthread_mutex_unlock(&g_lock);
+	xsdk_log_write("vita: sceIoOpen(%s, 0x%X) -> fd 0x%X", shown, (unsigned)flags, (unsigned)(FD_BASE + (uint32_t)i));
+	RET(FD_BASE + (uint32_t)i);
+}
+
+static void h_close(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Fd *f = fd_get(A0);
+	if (f) {
+		if (f->video && g_video_open)
+			g_video_open--;
+		if (f->file)
+			fclose(f->file);
+		if (f->d)
+			closedir(f->d);
+		f->used = false;
+	}
+	pthread_mutex_unlock(&g_lock);
+	RET(f ? 0 : SCE_ERROR_ERRNO_EBADF);
+}
+
+static void h_read(Cpu *c)
+{
+	Fd *f = fd_get(A0);
+	if (!f || !f->file) {
+		if (A0 < FD_BASE) { /* stdin and friends: nothing to read */
+			RET(0);
+			return;
+		}
+		RET(SCE_ERROR_ERRNO_EBADF);
+		return;
+	}
+	void *dst = gow_guest_host_ptr(A1, A2);
+	if (A2 && !dst)
+		gow_vita_stop("sceIoRead into 0x%08X +%u outside guest memory", (unsigned)A1, (unsigned)A2);
+	RET(A2 ? fread(dst, 1, A2, f->file) : 0);
+}
+
+static void h_write_file(Cpu *c)
+{
+	Fd *f = fd_get(A0);
+	if (!f || !f->file) {
+		RET(SCE_ERROR_ERRNO_EBADF);
+		return;
+	}
+	const void *src = gow_guest_host_ptr(A1, A2);
+	RET(A2 && src ? fwrite(src, 1, A2, f->file) : 0);
+}
+
+/* sceIoLseek(fd, int64 offset (r2:r3), whence on the stack) -> int64 */
+static void h_lseek(Cpu *c)
+{
+	Fd *f = fd_get(A0);
+	int64_t offset = (int64_t)((uint64_t)A2 | (uint64_t)A3 << 32);
+	uint32_t whence = SARG(0);
+	if (!f || !f->file) {
+		c->r[0] = SCE_ERROR_ERRNO_EBADF;
+		c->r[1] = 0xFFFFFFFFu;
+		return;
+	}
+	if (fseeko(f->file, (off_t)offset, whence == 1 ? SEEK_CUR : whence == 2 ? SEEK_END : SEEK_SET)) {
+		c->r[0] = SCE_ERROR_ERRNO_EINVAL;
+		c->r[1] = 0xFFFFFFFFu;
+		return;
+	}
+	uint64_t pos = (uint64_t)ftello(f->file);
+	c->r[0] = (uint32_t)pos;
+	c->r[1] = (uint32_t)(pos >> 32);
+}
+
+/* sceIoPread(fd, buf, size, int64 offset on the stack, 8-aligned) */
+static void h_pread(Cpu *c)
+{
+	Fd *f = fd_get(A0);
+	if (!f || !f->file) {
+		RET(SCE_ERROR_ERRNO_EBADF);
+		return;
+	}
+	uint64_t offset = RD64(c->r[13]);
+	void *dst = gow_guest_host_ptr(A1, A2);
+	if (A2 && !dst)
+		gow_vita_stop("sceIoPread into 0x%08X +%u outside guest memory", (unsigned)A1, (unsigned)A2);
+	pthread_mutex_lock(&g_lock);
+	off_t saved = ftello(f->file);
+	fseeko(f->file, (off_t)offset, SEEK_SET);
+	size_t n = A2 ? fread(dst, 1, A2, f->file) : 0;
+	fseeko(f->file, saved, SEEK_SET);
+	pthread_mutex_unlock(&g_lock);
+	RET(n);
+}
+
+static void h_pwrite(Cpu *c)
+{
+	Fd *f = fd_get(A0);
+	if (!f || !f->file) {
+		RET(SCE_ERROR_ERRNO_EBADF);
+		return;
+	}
+	uint64_t offset = RD64(c->r[13]);
+	const void *src = gow_guest_host_ptr(A1, A2);
+	pthread_mutex_lock(&g_lock);
+	off_t saved = ftello(f->file);
+	fseeko(f->file, (off_t)offset, SEEK_SET);
+	size_t n = A2 && src ? fwrite(src, 1, A2, f->file) : 0;
+	fseeko(f->file, saved, SEEK_SET);
+	pthread_mutex_unlock(&g_lock);
+	RET(n);
+}
+
+/* SceIoStat: mode, attr, int64 size (+8), three SceDateTime (+16, +32, +48), private[6] (+64): 88 bytes */
+static void fill_stat(uint32_t st, bool dir, uint64_t size)
+{
+	for (uint32_t i = 0; i < 88; i += 4)
+		WR32(st + i, 0);
+	WR32(st, (dir ? SCE_S_IFDIR : SCE_S_IFREG) | 0x01FFu);
+	WR32(st + 4, dir ? 0x10u : 0x20u);
+	WR64(st + 8, size);
+	for (uint32_t t = 16; t < 64; t += 16) {
+		WR16(st + t, 2014); /* year */
+		WR16(st + t + 2, 2);
+		WR16(st + t + 4, 19);
+	}
+}
+
+static void h_getstat(Cpu *c)
+{
+	char path[300], shown[300];
+	struct stat s;
+	if (!host_path(A0, path, sizeof path, shown, sizeof shown) || stat(path, &s) ||
+		(is_video_path(shown) && skip_all_videos())) {
+		RET(SCE_ERROR_ERRNO_ENOENT);
+		return;
+	}
+	fill_stat(A1, S_ISDIR(s.st_mode), (uint64_t)s.st_size);
+	RET(0);
+}
+
+static void h_getstat_by_fd(Cpu *c)
+{
+	Fd *f = fd_get(A0);
+	if (!f || !f->file) {
+		RET(SCE_ERROR_ERRNO_EBADF);
+		return;
+	}
+	off_t saved = ftello(f->file);
+	fseeko(f->file, 0, SEEK_END);
+	uint64_t size = (uint64_t)ftello(f->file);
+	fseeko(f->file, saved, SEEK_SET);
+	fill_stat(A1, false, size);
+	RET(0);
+}
+
+static void h_dopen(Cpu *c)
+{
+	char path[300], shown[300];
+	if (!host_path(A0, path, sizeof path, shown, sizeof shown)) {
+		RET(SCE_ERROR_ERRNO_ENOENT);
+		return;
+	}
+	DIR *d = opendir(path);
+	if (!d) {
+		xsdk_log_write("vita: sceIoDopen(%s) -> not found", shown);
+		RET(SCE_ERROR_ERRNO_ENOENT);
+		return;
+	}
+	pthread_mutex_lock(&g_lock);
+	int i = 0;
+	while (i < MAX_FDS && g_fds[i].used)
+		i++;
+	if (i == MAX_FDS) {
+		pthread_mutex_unlock(&g_lock);
+		closedir(d);
+		RET(SCE_ERROR_ERRNO_EMFILE);
+		return;
+	}
+	g_fds[i] = (Fd){.used = true, .dir = true, .d = d};
+	snprintf(g_fds[i].path, sizeof g_fds[i].path, "%s", path);
+	pthread_mutex_unlock(&g_lock);
+	RET(FD_BASE + (uint32_t)i);
+}
+
+/* sceIoDread(fd, SceIoDirent *): stat (88 bytes), name[256] at +88; returns 1 per entry, 0 at the end */
+static void h_dread(Cpu *c)
+{
+	Fd *f = fd_get(A0);
+	if (!f || !f->d) {
+		RET(SCE_ERROR_ERRNO_EBADF);
+		return;
+	}
+	struct dirent *e;
+	do
+		e = readdir(f->d);
+	while (e && (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")));
+	if (!e) {
+		RET(0);
+		return;
+	}
+	char full[600];
+	snprintf(full, sizeof full, "%s%c%s", f->path, SEP, e->d_name);
+	struct stat s;
+	bool dir = !stat(full, &s) && S_ISDIR(s.st_mode);
+	fill_stat(A1, dir, dir ? 0 : (uint64_t)s.st_size);
+	size_t n = strlen(e->d_name);
+	for (size_t i = 0; i < 255 && i <= n; ++i)
+		WR8(A1 + 88u + (uint32_t)i, i < n ? (uint8_t)e->d_name[i] : 0);
+	RET(1);
+}
+
+static void h_ok(Cpu *c)
+{
+	RET(0);
+}
+
+static void h_mkdir(Cpu *c)
+{
+	char path[300], shown[300];
+	if (host_path(A0, path, sizeof path, shown, sizeof shown))
+		mkdir(path, 0777);
+	RET(0);
+}
+
+static void h_remove(Cpu *c)
+{
+	char path[300], shown[300];
+	RET(host_path(A0, path, sizeof path, shown, sizeof shown) && !remove(path) ? 0 : SCE_ERROR_ERRNO_ENOENT);
+}
+
+const GowHleEntry gow_hle_io[] = {
+	{"sceIoOpen", h_open},
+	{"sceIoClose", h_close},
+	{"sceIoRead", h_read},
+	{"sceIoLseek", h_lseek},
+	{"sceIoPread", h_pread},
+	{"sceIoPwrite", h_pwrite},
+	{"sceIoGetstat", h_getstat},
+	{"sceIoGetstatByFd", h_getstat_by_fd},
+	{"sceIoDopen", h_dopen},
+	{"sceIoDread", h_dread},
+	{"sceIoDclose", h_close},
+	{"sceIoMkdir", h_mkdir},
+	{"sceIoRemove", h_remove},
+	{"sceIoSync", h_ok},
+	{"sceIoSyncByFd", h_ok},
+	{"sceIoChstat", h_ok},
+	{0, 0},
+};
+
+/* sceIoWrite is shared with standard output (hle_thread.c): files go here */
+bool gow_hle_io_write_file(Cpu *c)
+{
+	if (!fd_get(A0))
+		return false;
+	h_write_file(c);
+	return true;
+}

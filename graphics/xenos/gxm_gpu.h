@@ -1,0 +1,131 @@
+#ifndef GOW_GXM_GPU_H
+#define GOW_GXM_GPU_H
+
+/* GXM scenes drawn by Xenos (the Xbox 360's GPU) instead of the CPU rasterizer of runtime/vita/gxm_soft.c.
+ *
+ * The vertex work stays where it is (gxm_soft.c inspects GoW's vertex programs and transforms, skins and colours each
+ * vertex on the CPU); what reaches here is a draw's triangles with their render state. Each GXM colour surface the
+ * game draws into is a target in eDRAM, resolved into a GPU texture of its own at sceGxmEndScene: draws that sample a
+ * surface read that texture, and sceDisplaySetFrameBuf shows it, scaled, on the 360's display. Guest memory never
+ * receives the pixels.
+ *
+ * Every call is made from the game's threads under one lock of this module's, which also keeps the platform's own
+ * presenting (graphics/xenos/renderer.c) off the GPU while the game draws. */
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* a vertex as gxm_soft.c hands it over: x, y in target pixels times w (the viewport applied, no divide), z the window
+ * depth (0..1) times w, w the clip w; colour 0xAABBGGRR (red in the low byte); texture coordinates */
+typedef struct {
+	float x, y, z, w;
+	uint32_t rgba;
+	float u, v;
+} GxmGpuVertex;
+
+typedef struct {
+	/* the GXM texture structure's four words (address, format, size, control) and its palette; textured false: white */
+	bool textured;
+	uint32_t tex[4];
+	uint32_t palette;
+	bool clamp;
+	/* the fragment program's blend info (hle_gxm.c's layout, gxm_soft.c's reading), when it has one */
+	bool blend;
+	uint32_t blend_info;
+	/* colour mask none: depth only */
+	bool depth_only;
+	/* pixels whose alpha is at or under it are discarded; < 0 none */
+	float alpha_ref;
+	/* the colour times its alpha (textured, blended ONE, 1 - SA) */
+	bool premultiply;
+	/* a Bink movie frame: tex is luma, yuv_tex the two chroma planes, yuv_c yscale, crc, cbc, adj and consta */
+	bool yuv;
+	uint32_t yuv_tex[2][4];
+	float yuv_c[20];
+	bool depth_test;
+	uint32_t depth_func; /* SceGxmDepthFunc >> 22, as XSDK_COMPARE_* */
+	bool depth_write;
+	uint32_t clip_x0, clip_y0, clip_x1, clip_y1;
+} GxmGpuDraw;
+
+/* the GPU is open and presenting (renderer.c's xsdk_present_open done): width and height are the display's */
+bool gxm_gpu_init(uint32_t display_width, uint32_t display_height);
+/* draws go to the GPU (the first scene the game began); the platform then leaves the display alone */
+bool gxm_gpu_active(void);
+bool gxm_gpu_ready(void);
+void gxm_gpu_lock(void);
+void gxm_gpu_unlock(void);
+
+/* sceGxmBeginScene: the colour surface at target (w x h pixels), with a depth surface or not; its depth cleared to
+ * background unless load (force load) and eDRAM still holds it */
+void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint32_t depth_key, bool load,
+	float background);
+void gxm_gpu_end_scene(void);
+/* a triangle list: nv vertices, ni indices into them */
+void gxm_gpu_draw(const GxmGpuDraw *draw, const GxmGpuVertex *vertices, uint32_t nv, const uint32_t *indices,
+	uint32_t ni);
+/* an Xbox button (0 A, 1 B, 2 X, 3 Y; -1 the game's grey disc) over the rectangle, in target pixels */
+void gxm_gpu_button(float x0, float y0, float x1, float y1, int button, float alpha, const GxmGpuDraw *state);
+/* the Xbox shoulder button (0 LB, 1 RB) over a Vita L / R key's box, in target pixels */
+void gxm_gpu_key(float x0, float y0, float x1, float y1, int key, float alpha, const GxmGpuDraw *state);
+/* the controls screen's image (tools/make_xbox_ui.py) over the rectangle, in target pixels */
+void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *state);
+/* sceDisplaySetFrameBuf: shows the surface at base (false: no scene drew it, nothing shown) */
+bool gxm_gpu_present(uint32_t base, uint32_t width, uint32_t height);
+
+/* ---- the game's own vertices and indices, converted once into GPU memory and kept (checked by a hash) ---- */
+typedef struct {
+	uint32_t key[4];
+	volatile uint32_t *data;
+	uint32_t gpu, bytes;
+	uint32_t hash, checked, used;
+	uint32_t user; /* the caller's: an index buffer's largest index, a vertex buffer's vertex count */
+	uint32_t stable; /* checks in a row that found it unchanged */
+	uint32_t bones;  /* a vertex buffer's: the bones its vertices use (the highest index + 1) */
+	float alpha_min; /* a vertex buffer's: its vertices' lowest colour alpha (1 without colours) */
+	uint32_t full;   /* the caller's: a hash of every word (checked now and then; 0 not yet taken) */
+	bool live;
+} GxmGpuBuf;
+/* presented frames so far (buffers are checked once a frame) */
+uint32_t gxm_gpu_frame(void);
+GxmGpuBuf *gxm_gpu_buffer_find(const uint32_t key[4]);
+/* memory for the buffer (replacing what the key held); the caller fills data, then gxm_gpu_buffer_written */
+GxmGpuBuf *gxm_gpu_buffer_alloc(const uint32_t key[4], uint32_t bytes, uint32_t hash);
+void gxm_gpu_buffer_written(GxmGpuBuf *b);
+
+/* a draw of cached buffers, its vertices transformed by the GPU as GoW's vertex programs do (shaders/gxm_mesh.vert) */
+enum { GXM_MESH_VERTEX_BYTES = 64 }; /* position f32 x4, colour f32 x4, uv f32 x2, bone indices and weight f32 x3,
+                                      normal f32 x3 */
+typedef struct {
+	GxmGpuDraw st;
+	uint32_t prim;           /* SceGxmPrimitiveType >> 26: 0 triangles, 3 strip, 4 fan */
+	uint32_t cull;           /* hle_gxm.c's: 0 none, 1 clockwise on screen, 2 counter-clockwise */
+	const GxmGpuBuf *vertices, *indices;
+	uint32_t index_count;
+	float rows[16];          /* the matrix, row-major */
+	bool matrix, skinned, flat, premultiply;
+	float ucol[4];
+	float uvx[6];
+	float vp[6];             /* x scale, x offset, y scale, y offset (pixels), z scale, z offset */
+	const float *bones;      /* row-major 4x4 matrices when skinned, bone_count of them */
+	uint32_t bone_count;
+	bool lit;                /* GoW's lit programs (see shaders/gxm_mesh.vert) */
+	bool vcolor_x2;          /* input.vertexcolor: rgb min(2, 2 c), a min(1, c) */
+	/* light: 0 L0 direction, 1 L1 direction, 2 C0 colour, 3 C1 colour, 4 ambient, 5 material (1 absent), 6 emissive
+	 * (0 absent), 7 x = the alpha's factor (specular.w, or material.w), y = the alpha's offset (emissive.w) */
+	float light[32];
+} GxmGpuMesh;
+void gxm_gpu_draw_mesh(const GxmGpuMesh *mesh);
+
+/* from gxm_soft.c: a texture decoded to 0xAABBGGRR (red low), w x h; and the hash that tells it changed */
+bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *rgba);
+uint32_t gxm_soft_texture_hash(const uint32_t tex[4], uint32_t palette);
+/* k: the movie's constants (yscale, crc, cbc, adj, consta): rgba is its colour; 0: the planes packed (r y, g cr, b cb) */
+bool gxm_soft_decode_yuv(const uint32_t y[4], const uint32_t cr[4], const uint32_t cb[4], const float k[20],
+	uint32_t *rgba);
+/* from gxm_soft.c: an Xbox button image, size x size, 0xAABBGGRR */
+void gxm_soft_button_image(int button, uint32_t *rgba, int size);
+/* from gxm_soft.c: its time per frame, by step */
+void gxm_soft_stats(char *out, unsigned size, double frames);
+
+#endif

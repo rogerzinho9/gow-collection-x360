@@ -1,0 +1,1020 @@
+/* Vita HLE: threads, lightweight mutexes/conditions, memory blocks, TLS keys, time, standard output.
+ *
+ * Guest threads are host threads (pthreads on both the Xbox 360 and the PC test), each with its own Cpu, guest stack
+ * and TLS block. A lightweight mutex or condition is identified by its guest work area; the host keeps the real
+ * pthread object for it in a table. */
+#include "vita_runtime.h"
+
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "../../memory/guest_memory.h"
+#include "xsdk/log.h"
+
+#if defined(__PPC__) || defined(__powerpc__)
+#include "xsdk/thread.h"
+#endif
+
+#define SCE_KERNEL_ERROR_UNKNOWN_UID 0x80020001u
+#define SCE_KERNEL_ERROR_WAIT_TIMEOUT 0x80028005u
+#define SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED 0x80028117u
+#define SCE_KERNEL_ERROR_NO_MEMORY 0x80020190u
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* ---- kernel objects ---- */
+enum ObjKind { OBJ_FREE, OBJ_THREAD, OBJ_MEMBLOCK, OBJ_LWMUTEX, OBJ_LWCOND, OBJ_MUTEX };
+
+typedef struct {
+	int kind;
+	uint32_t uid;
+	char name[32];
+	/* thread */
+	uint32_t entry, stack, stack_size, priority, exit_status;
+	bool started, finished;
+	pthread_t host;
+	pthread_cond_t ended;
+	/* memory block */
+	uint32_t base, size;
+	/* lightweight mutex / condition: the guest work area and the host object */
+	uint32_t work;
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+	uint32_t owner_mutex; /* condition: the work area of its mutex */
+	bool recursive;
+	uint32_t mowner, mcount; /* mutexes: the owning thread (mutex_self) and its lock count; cond: released */
+	bool delete_on_exit;  /* thread: deleted (or ExitDeleteThread): its stack goes back when it ends */
+} Obj;
+
+#define MAX_OBJS 1024
+static Obj g_objs[MAX_OBJS];
+static uint32_t g_next_uid = 0x40010001u;
+
+static Obj *obj_new(int kind, const char *name)
+{
+	for (int i = 0; i < MAX_OBJS; ++i) {
+		if (g_objs[i].kind == OBJ_FREE) {
+			Obj *o = &g_objs[i];
+			memset(o, 0, sizeof *o);
+			o->kind = kind;
+			o->uid = g_next_uid;
+			g_next_uid += 2;
+			if (name)
+				snprintf(o->name, sizeof o->name, "%s", name);
+			return o;
+		}
+	}
+	gow_vita_stop("out of kernel objects");
+}
+
+static Obj *obj_by_uid(uint32_t uid, int kind)
+{
+	for (int i = 0; i < MAX_OBJS; ++i)
+		if (g_objs[i].kind == kind && g_objs[i].uid == uid)
+			return &g_objs[i];
+	return 0;
+}
+
+static Obj *obj_by_work(uint32_t work, int kind)
+{
+	for (int i = 0; i < MAX_OBJS; ++i)
+		if (g_objs[i].kind == kind && g_objs[i].work == work)
+			return &g_objs[i];
+	return 0;
+}
+
+static void guest_name(uint32_t address, char *out, size_t size)
+{
+	size_t n = 0;
+	if (address)
+		for (; n + 1 < size; ++n) {
+			uint8_t ch = RD8(address + (uint32_t)n);
+			if (!ch)
+				break;
+			out[n] = (char)ch;
+		}
+	out[n] = 0;
+}
+
+/* ---- mutexes, lightweight and kernel ----
+ * The Vita's semantics, kept here rather than borrowed from the host's pthread mutexes: an owner and a lock count,
+ * waiters sleeping on the object's condition. Bink unlocks mutexes its thread doesn't own; glibc refused that, but
+ * the Xbox 360's pthreads let it through and left the mutex held for good (the intro movie froze). */
+static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
+static __thread uint32_t t_mutex_id;
+static uint32_t g_next_mutex_id;
+
+static uint32_t mutex_self(void)
+{
+	if (!t_mutex_id)
+		t_mutex_id = __atomic_add_fetch(&g_next_mutex_id, 1u, __ATOMIC_RELAXED);
+	return t_mutex_id;
+}
+
+static void mx_init(Obj *o, uint32_t count)
+{
+	pthread_cond_init(&o->cond, 0);
+	o->mcount = count;
+	o->mowner = count ? mutex_self() : 0u;
+}
+
+/* a lock held by another thread is waited for; the owner locks again (recursion) */
+static void mx_lock(Obj *o, uint32_t n)
+{
+	uint32_t me = mutex_self();
+	pthread_mutex_lock(&g_mx);
+	while (o->mcount && o->mowner != me)
+		pthread_cond_wait(&o->cond, &g_mx);
+	o->mowner = me;
+	o->mcount += n;
+	pthread_mutex_unlock(&g_mx);
+}
+
+static bool mx_trylock(Obj *o, uint32_t n)
+{
+	uint32_t me = mutex_self();
+	pthread_mutex_lock(&g_mx);
+	bool ok = !o->mcount || o->mowner == me;
+	if (ok) {
+		o->mowner = me;
+		o->mcount += n;
+	}
+	pthread_mutex_unlock(&g_mx);
+	return ok;
+}
+
+/* false: not the owner, or more unlocks than locks */
+static bool mx_unlock(Obj *o, uint32_t n)
+{
+	uint32_t me = mutex_self();
+	pthread_mutex_lock(&g_mx);
+	bool ok = o->mcount >= n && o->mowner == me;
+	if (ok) {
+		o->mcount -= n;
+		if (!o->mcount) {
+			o->mowner = 0;
+			pthread_cond_broadcast(&o->cond);
+		}
+	}
+	pthread_mutex_unlock(&g_mx);
+	return ok;
+}
+
+/* sceKernelCreateLwMutex(work, name, attr, init_count, opt) */
+static void h_create_lwmutex(Cpu *c)
+{
+	char name[32];
+	guest_name(A1, name, sizeof name);
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_work(A0, OBJ_LWMUTEX);
+	if (!o)
+		o = obj_new(OBJ_LWMUTEX, name);
+	o->work = A0;
+	o->recursive = (A2 & 0x200u) != 0;
+	mx_init(o, A3);
+	WR32(A0, o->uid);
+	pthread_mutex_unlock(&g_lock);
+	RET(0);
+}
+
+static Obj *lwmutex(uint32_t work)
+{
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_work(work, OBJ_LWMUTEX);
+	pthread_mutex_unlock(&g_lock);
+	return o;
+}
+
+static void h_lock_lwmutex(Cpu *c)
+{
+	Obj *o = lwmutex(A0);
+	if (!o) {
+		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
+		return;
+	}
+	mx_lock(o, A1 ? A1 : 1u);
+	RET(0);
+}
+
+static void h_trylock_lwmutex(Cpu *c)
+{
+	Obj *o = lwmutex(A0);
+	if (!o) {
+		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
+		return;
+	}
+	RET(mx_trylock(o, A1 ? A1 : 1u) ? 0 : 0x80028116u /* LW_MUTEX_FAILED_TO_OWN */);
+}
+
+static void h_unlock_lwmutex(Cpu *c)
+{
+	Obj *o = lwmutex(A0);
+	if (!o) {
+		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
+		return;
+	}
+	RET(mx_unlock(o, A1 ? A1 : 1u) ? 0 : SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED);
+}
+
+/* ---- kernel mutexes: the same, named by the uid they return ---- */
+/* sceKernelCreateMutex(name, attr, init_count, opt) */
+static void h_create_mutex(Cpu *c)
+{
+	char name[32];
+	guest_name(A0, name, sizeof name);
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_new(OBJ_MUTEX, name);
+	mx_init(o, A2);
+	uint32_t uid = o->uid;
+	pthread_mutex_unlock(&g_lock);
+	RET(uid);
+}
+
+static Obj *kmutex(uint32_t uid)
+{
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_uid(uid, OBJ_MUTEX);
+	pthread_mutex_unlock(&g_lock);
+	return o;
+}
+
+static void h_lock_mutex(Cpu *c)
+{
+	Obj *o = kmutex(A0);
+	if (!o) {
+		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
+		return;
+	}
+	mx_lock(o, A1 ? A1 : 1u);
+	RET(0);
+}
+
+static void h_trylock_mutex(Cpu *c)
+{
+	Obj *o = kmutex(A0);
+	if (!o) {
+		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
+		return;
+	}
+	RET(mx_trylock(o, A1 ? A1 : 1u) ? 0 : 0x800201C7u /* SCE_KERNEL_ERROR_MUTEX_FAILED_TO_OWN */);
+}
+
+static void h_unlock_mutex(Cpu *c)
+{
+	Obj *o = kmutex(A0);
+	if (!o) {
+		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
+		return;
+	}
+	RET(mx_unlock(o, A1 ? A1 : 1u) ? 0 : 0x800201C8u /* SCE_KERNEL_ERROR_MUTEX_UNLOCK_UDF */);
+}
+
+static void h_delete_mutex(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_uid(A0, OBJ_MUTEX);
+	if (o)
+		o->kind = OBJ_FREE;
+	pthread_mutex_unlock(&g_lock);
+	RET(o ? 0 : SCE_KERNEL_ERROR_UNKNOWN_UID);
+}
+
+/* sceKernelPowerTick(type): keeps the console awake; nothing to do */
+static void h_power_tick(Cpu *c) { RET(0); }
+
+static void h_delete_lwmutex(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_work(A0, OBJ_LWMUTEX);
+	if (o)
+		o->kind = OBJ_FREE;
+	pthread_mutex_unlock(&g_lock);
+	RET(0);
+}
+
+/* ---- lightweight conditions ---- */
+/* sceKernelCreateLwCond(work, name, attr, lwmutex work, opt) */
+static void h_create_lwcond(Cpu *c)
+{
+	char name[32];
+	guest_name(A1, name, sizeof name);
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_work(A0, OBJ_LWCOND);
+	if (!o)
+		o = obj_new(OBJ_LWCOND, name);
+	o->work = A0;
+	o->owner_mutex = A3;
+	pthread_cond_init(&o->cond, 0);
+	WR32(A0, o->uid);
+	pthread_mutex_unlock(&g_lock);
+	RET(0);
+}
+
+static void h_wait_lwcond(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Obj *cv = obj_by_work(A0, OBJ_LWCOND);
+	Obj *m = cv ? obj_by_work(cv->owner_mutex, OBJ_LWMUTEX) : 0;
+	pthread_mutex_unlock(&g_lock);
+	if (!cv || !m) {
+		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
+		return;
+	}
+	uint32_t me = mutex_self();
+	pthread_mutex_lock(&g_mx);
+	/* the mutex let go (however often it was locked), the condition waited for, the mutex taken back as it was */
+	uint32_t held = m->mowner == me ? m->mcount : 1u;
+	m->mcount = 0;
+	m->mowner = 0;
+	pthread_cond_broadcast(&m->cond);
+	int r = 0;
+	if (A1) {
+		uint32_t us = RD32(A1);
+		struct timespec ts;
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_sec += us / 1000000u;
+		ts.tv_nsec += (long)(us % 1000000u) * 1000;
+		if (ts.tv_nsec >= 1000000000L) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000L;
+		}
+		r = pthread_cond_timedwait(&cv->cond, &g_mx, &ts);
+	} else {
+		pthread_cond_wait(&cv->cond, &g_mx);
+	}
+	while (m->mcount && m->mowner != me)
+		pthread_cond_wait(&m->cond, &g_mx);
+	m->mowner = me;
+	m->mcount = held ? held : 1u;
+	pthread_mutex_unlock(&g_mx);
+	RET(r ? SCE_KERNEL_ERROR_WAIT_TIMEOUT : 0);
+}
+
+static void h_signal_lwcond(Cpu *c)
+{
+	Obj *cv;
+	pthread_mutex_lock(&g_lock);
+	cv = obj_by_work(A0, OBJ_LWCOND);
+	pthread_mutex_unlock(&g_lock);
+	if (cv) {
+		pthread_mutex_lock(&g_mx);
+		pthread_cond_signal(&cv->cond);
+		pthread_mutex_unlock(&g_mx);
+	}
+	RET(cv ? 0 : SCE_KERNEL_ERROR_UNKNOWN_UID);
+}
+
+static void h_signal_lwcond_all(Cpu *c)
+{
+	Obj *cv;
+	pthread_mutex_lock(&g_lock);
+	cv = obj_by_work(A0, OBJ_LWCOND);
+	pthread_mutex_unlock(&g_lock);
+	if (cv) {
+		pthread_mutex_lock(&g_mx);
+		pthread_cond_broadcast(&cv->cond);
+		pthread_mutex_unlock(&g_mx);
+	}
+	RET(cv ? 0 : SCE_KERNEL_ERROR_UNKNOWN_UID);
+}
+
+static void h_delete_lwcond(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_work(A0, OBJ_LWCOND);
+	if (o)
+		o->kind = OBJ_FREE;
+	pthread_mutex_unlock(&g_lock);
+	RET(0);
+}
+
+/* ---- memory blocks ---- */
+/* sceKernelAllocMemBlock(name, type, size, opt) -> uid */
+static void h_alloc_memblock(Cpu *c)
+{
+	char name[32];
+	guest_name(A0, name, sizeof name);
+	uint32_t type = A1, size = A2;
+	/* CDRAM and physically contiguous blocks are 256 KiB aligned on the Vita; user RW 4 KiB */
+	uint32_t align = (type == 0x09408060u || type == 0x0C80D060u) ? 0x40000u : 0x1000u;
+	uint32_t base = gow_guest_alloc(size, align);
+	if (!base) {
+		xsdk_log_write("vita: sceKernelAllocMemBlock(%s, 0x%08X, %u KiB) failed: guest heap full", name,
+			(unsigned)type, (unsigned)(size >> 10));
+		RET(SCE_KERNEL_ERROR_NO_MEMORY);
+		return;
+	}
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_new(OBJ_MEMBLOCK, name);
+	o->base = base;
+	o->size = size;
+	pthread_mutex_unlock(&g_lock);
+	xsdk_log_write("vita: memblock %-24s type 0x%08X %7u KiB at 0x%08X (uid 0x%08X)", name, (unsigned)type,
+		(unsigned)(size >> 10), (unsigned)base, (unsigned)o->uid);
+	RET(o->uid);
+}
+
+static void h_get_memblock_base(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_uid(A0, OBJ_MEMBLOCK);
+	pthread_mutex_unlock(&g_lock);
+	if (!o) {
+		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
+		return;
+	}
+	WR32(A1, o->base);
+	RET(0);
+}
+
+static void h_find_memblock_by_addr(Cpu *c)
+{
+	uint32_t a = A0;
+	pthread_mutex_lock(&g_lock);
+	uint32_t uid = 0x80020002u; /* not found */
+	for (int i = 0; i < MAX_OBJS; ++i)
+		if (g_objs[i].kind == OBJ_MEMBLOCK && a - g_objs[i].base < g_objs[i].size)
+			uid = g_objs[i].uid;
+	pthread_mutex_unlock(&g_lock);
+	RET(uid);
+}
+
+static void h_free_memblock(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_uid(A0, OBJ_MEMBLOCK);
+	uint32_t base = 0, size = 0;
+	if (o) {
+		o->kind = OBJ_FREE;
+		base = o->base;
+		size = o->size;
+	}
+	pthread_mutex_unlock(&g_lock);
+	gow_guest_free(base, size); /* its space is used again */
+	RET(o ? 0 : SCE_KERNEL_ERROR_UNKNOWN_UID);
+}
+
+/* ---- threads ---- */
+static __thread Obj *t_self;
+
+/* the calling thread's name (the game's), for traces */
+const char *gow_hle_thread_name(void) { return t_self ? t_self->name : "main"; }
+static __thread uint32_t t_tls_keys; /* guest area for sceKernelGetTLSAddr */
+
+static void *thread_main(void *arg)
+{
+	Obj *o = arg;
+	t_self = o;
+#if defined(__PPC__) || defined(__powerpc__)
+	{
+		/* xsdk starts a thread on its creator's hardware thread: every game thread would share one of the console's
+		 * six. They go round hardware threads 1 to 5 (0 keeps the main loop). */
+		static uint32_t next_hw;
+		uint32_t hw = 1u + __atomic_fetch_add(&next_hw, 1u, __ATOMIC_RELAXED) % 5u;
+		xsdk_thread_move(hw);
+	}
+#endif
+	recomp_tpidruro = gow_vita_tls_block();
+	Cpu c;
+	memset(&c, 0, sizeof c);
+	c.r[0] = o->exit_status; /* (the argument size, set by StartThread) */
+	c.r[1] = o->base;        /* (the argument copy) */
+	c.r[13] = o->base ? (o->base & ~7u) : (o->stack + o->stack_size - 16u);
+	c.r[14] = 0xfffffffeu;
+	c.fpscr = 0x03000000u;
+	jmp_buf unwind;
+	*gow_vita_unwind_slot() = &unwind;
+	int how = setjmp(unwind);
+	if (how == 0) {
+		GuestFn f = recomp_lookup(o->entry & ~1u);
+		if (!f)
+			gow_vita_stop("thread %s entry 0x%08X is not recompiled code", o->name, (unsigned)o->entry);
+		f(&c);
+		o->exit_status = c.r[0];
+	} else if (how == 1) {
+		xsdk_log_write("vita: thread %s stopped: %s", o->name, gow_vita_stop_reason());
+	}
+	*gow_vita_unwind_slot() = 0;
+	/* the thread's own guest memory goes back to the heap */
+	gow_vita_tls_free(recomp_tpidruro);
+	recomp_tpidruro = 0;
+	if (t_tls_keys) {
+		gow_guest_free(t_tls_keys, 0x400);
+		t_tls_keys = 0;
+	}
+	xsdk_log_write("vita: thread %s (0x%08X) ended with 0x%08X", o->name, (unsigned)o->uid, (unsigned)o->exit_status);
+	pthread_mutex_lock(&g_lock);
+	o->finished = true;
+	pthread_cond_broadcast(&o->ended);
+	uint32_t stack = 0, stack_size = 0;
+	if (o->delete_on_exit) {
+		stack = o->stack;
+		stack_size = o->stack_size;
+		o->kind = OBJ_FREE;
+	}
+	pthread_mutex_unlock(&g_lock);
+	gow_guest_free(stack, stack_size);
+	return 0;
+}
+
+/* sceKernelCreateThread(name, entry, priority, stack size, attr, cpu affinity, opt) */
+static void h_create_thread(Cpu *c)
+{
+	char name[32];
+	guest_name(A0, name, sizeof name);
+	uint32_t stack_size = A3 ? A3 : 0x4000u;
+	uint32_t stack = gow_guest_alloc(stack_size, 4096);
+	if (!stack) {
+		RET(SCE_KERNEL_ERROR_NO_MEMORY);
+		return;
+	}
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_new(OBJ_THREAD, name);
+	o->entry = A1;
+	o->priority = A2;
+	o->stack = stack;
+	o->stack_size = stack_size;
+	pthread_cond_init(&o->ended, 0);
+	pthread_mutex_unlock(&g_lock);
+#ifdef GOW_GXM_TRACE
+	{
+		/* host trace: what led to Bink's sound thread being started again */
+		static unsigned radss;
+		if (!strncmp(name, "RADSS", 5) && (++radss == 3u || radss == 60u)) {
+			extern void gow_vita_ring_dump(void);
+			gow_vita_ring_dump();
+		}
+	}
+#endif
+	xsdk_log_write("vita: thread %s created: entry 0x%08X prio 0x%X stack %u KiB (uid 0x%08X)", name,
+		(unsigned)A1, (unsigned)A2, (unsigned)(stack_size >> 10), (unsigned)o->uid);
+	RET(o->uid);
+}
+
+/* sceKernelStartThread(uid, arg size, arg pointer): the arguments are copied to the top of the thread's stack */
+static void h_start_thread(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_uid(A0, OBJ_THREAD);
+	pthread_mutex_unlock(&g_lock);
+	if (!o) {
+		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
+		return;
+	}
+	uint32_t size = A1, argp = A2;
+	o->exit_status = size;
+	o->base = 0;
+	if (size && argp) {
+		uint32_t copy = (o->stack + o->stack_size - size - 16u) & ~15u;
+		for (uint32_t i = 0; i < size; ++i)
+			WR8(copy + i, RD8(argp + i));
+		o->base = copy;
+	}
+	o->started = true;
+	xsdk_log_write("vita: thread %s started: %u argument bytes at 0x%08X, copy at 0x%08X", o->name, (unsigned)size,
+		(unsigned)argp, (unsigned)o->base);
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 1u << 20); /* host stack: recompiled frames are large */
+	/* nobody joins it (waits go by its condition): detached, its host thread is freed when it ends. Bink starts a
+	 * sound thread for each movie it plays; kept, they used up X360 Mobile's thread contexts after the intro */
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	int r = pthread_create(&o->host, &attr, thread_main, o);
+	pthread_attr_destroy(&attr);
+	RET(r ? 0x80020003u : 0);
+}
+
+static void h_wait_thread_end(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_uid(A0, OBJ_THREAD);
+	if (!o) {
+		pthread_mutex_unlock(&g_lock);
+		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
+		return;
+	}
+	while (!o->finished)
+		pthread_cond_wait(&o->ended, &g_lock);
+	uint32_t status = o->exit_status;
+	pthread_mutex_unlock(&g_lock);
+	if (A1)
+		WR32(A1, status);
+	RET(0);
+}
+
+static void h_exit_thread(Cpu *c)
+{
+	if (t_self)
+		t_self->exit_status = A0;
+	gow_vita_exit_thread(A0);
+}
+
+/* sceKernelDeleteThread(uid): a finished thread's stack goes back now, a running one's when it ends */
+static void h_delete_thread(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Obj *o = obj_by_uid(A0, OBJ_THREAD);
+	uint32_t stack = 0, stack_size = 0;
+	if (o) {
+		if (o->finished || !o->started) {
+			stack = o->stack;
+			stack_size = o->stack_size;
+			o->kind = OBJ_FREE;
+		} else {
+			o->delete_on_exit = true;
+		}
+	}
+	pthread_mutex_unlock(&g_lock);
+	gow_guest_free(stack, stack_size);
+	RET(o ? 0 : SCE_KERNEL_ERROR_UNKNOWN_UID);
+}
+
+/* sceKernelExitDeleteThread(status) */
+static void h_exit_delete_thread(Cpu *c)
+{
+	if (t_self) {
+		pthread_mutex_lock(&g_lock);
+		t_self->delete_on_exit = true;
+		pthread_mutex_unlock(&g_lock);
+		t_self->exit_status = A0;
+	}
+	gow_vita_exit_thread(A0);
+}
+
+static void h_delay_thread(Cpu *c)
+{
+	uint32_t us = A0;
+#if defined(__PPC__) || defined(__powerpc__)
+	xsdk_thread_sleep(us >= 1000u ? us / 1000u : (us ? 1u : 0u));
+#else
+	struct timespec ts = {us / 1000000u, (long)(us % 1000000u) * 1000};
+	nanosleep(&ts, 0);
+#endif
+	RET(0);
+}
+
+static void h_get_thread_id(Cpu *c)
+{
+	RET(t_self ? t_self->uid : 0x40010003u);
+}
+
+/* sceKernelGetTLSAddr(key): a per-thread array of 0x100 words */
+static void h_get_tls_addr(Cpu *c)
+{
+	if (!t_tls_keys)
+		t_tls_keys = gow_guest_alloc(0x400, 16);
+	RET(A0 < 0x100u ? t_tls_keys + A0 * 4u : 0);
+}
+
+/* ---- time ---- */
+uint64_t gow_hle_now_us(void);
+static uint64_t now_us(void) { return gow_hle_now_us(); } /* hle_sys.c's: never going back */
+
+static void h_process_time_wide(Cpu *c)
+{
+	uint64_t t = now_us();
+	c->r[0] = (uint32_t)t;
+	c->r[1] = (uint32_t)(t >> 32);
+}
+
+static void h_process_time_low(Cpu *c)
+{
+	RET((uint32_t)now_us());
+}
+
+static void h_process_time(Cpu *c)
+{
+	if (A0)
+		WR64(A0, now_us());
+	RET(0);
+}
+
+static void h_libc_time(Cpu *c)
+{
+	uint32_t t = (uint32_t)time(0);
+	if (A0)
+		WR32(A0, t);
+	RET(t);
+}
+
+static void h_libc_clock(Cpu *c)
+{
+	RET((uint32_t)now_us());
+}
+
+static void h_libc_gettimeofday(Cpu *c)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	if (A0) {
+		WR32(A0, (uint32_t)ts.tv_sec);
+		WR32(A0 + 4, (uint32_t)(ts.tv_nsec / 1000));
+	}
+	RET(0);
+}
+
+/* ---- guest printf ---- */
+/* AAPCS variadic arguments: core registers from `next`, then the stack; 64-bit values take an even register pair or
+ * an 8-aligned stack slot */
+typedef struct {
+	Cpu *c;
+	int reg;
+	uint32_t sp;
+} VaArgs;
+
+static uint32_t va32(VaArgs *a)
+{
+	if (a->reg < 4)
+		return a->c->r[a->reg++];
+	uint32_t v = RD32(a->sp);
+	a->sp += 4;
+	return v;
+}
+
+static uint64_t va64(VaArgs *a)
+{
+	if (a->reg < 4 && (a->reg & 1))
+		a->reg++;
+	if (a->reg < 3) {
+		uint64_t v = (uint64_t)a->c->r[a->reg] | (uint64_t)a->c->r[a->reg + 1] << 32;
+		a->reg += 2;
+		return v;
+	}
+	a->reg = 4;
+	a->sp = (a->sp + 7u) & ~7u;
+	uint64_t v = RD64(a->sp);
+	a->sp += 8;
+	return v;
+}
+
+/* Formats the guest format string at `format` with the guest's variadic arguments into a host buffer. */
+static size_t guest_format(char *out, size_t size, uint32_t format, VaArgs *a)
+{
+	size_t n = 0;
+#define PUT(ch) do { if (n + 1 < size) out[n] = (ch); n++; } while (0)
+	for (uint32_t p = format;; ++p) {
+		char ch = (char)RD8(p);
+		if (!ch)
+			break;
+		if (ch != '%') {
+			PUT(ch);
+			continue;
+		}
+		char spec[32];
+		int sl = 0;
+		spec[sl++] = '%';
+		int longs = 0;
+		for (;;) {
+			ch = (char)RD8(++p);
+			if (!ch)
+				goto done;
+			if (strchr("-+ #0123456789.", ch)) {
+				if (sl < 24)
+					spec[sl++] = ch;
+				continue;
+			}
+			if (ch == '*') {
+				sl += snprintf(spec + sl, sizeof spec - (size_t)sl, "%d", (int)va32(a));
+				continue;
+			}
+			if (ch == 'l') {
+				longs++;
+				continue;
+			}
+			if (ch == 'h' || ch == 'z' || ch == 't' || ch == 'j')
+				continue;
+			break;
+		}
+		char tmp[512];
+		int w = 0;
+		spec[sl] = 0;
+		switch (ch) {
+		case 'd':
+		case 'i':
+			if (longs >= 2) {
+				spec[sl++] = 'l';
+				spec[sl++] = 'l';
+				spec[sl++] = ch;
+				spec[sl] = 0;
+				w = snprintf(tmp, sizeof tmp, spec, (long long)va64(a));
+			} else {
+				spec[sl++] = ch;
+				spec[sl] = 0;
+				w = snprintf(tmp, sizeof tmp, spec, (int)va32(a));
+			}
+			break;
+		case 'u':
+		case 'x':
+		case 'X':
+		case 'o':
+			if (longs >= 2) {
+				spec[sl++] = 'l';
+				spec[sl++] = 'l';
+				spec[sl++] = ch;
+				spec[sl] = 0;
+				w = snprintf(tmp, sizeof tmp, spec, (unsigned long long)va64(a));
+			} else {
+				spec[sl++] = ch;
+				spec[sl] = 0;
+				w = snprintf(tmp, sizeof tmp, spec, (unsigned)va32(a));
+			}
+			break;
+		case 'p':
+			w = snprintf(tmp, sizeof tmp, "0x%08x", (unsigned)va32(a));
+			break;
+		case 'c':
+			spec[sl++] = 'c';
+			spec[sl] = 0;
+			w = snprintf(tmp, sizeof tmp, spec, (int)va32(a));
+			break;
+		case 's': {
+			char s[256];
+			guest_name(va32(a), s, sizeof s);
+			spec[sl++] = 's';
+			spec[sl] = 0;
+			w = snprintf(tmp, sizeof tmp, spec, s);
+			break;
+		}
+		case 'f':
+		case 'F':
+		case 'e':
+		case 'E':
+		case 'g':
+		case 'G': {
+			uint64_t bits = va64(a);
+			double d;
+			memcpy(&d, &bits, 8);
+			spec[sl++] = ch;
+			spec[sl] = 0;
+			w = snprintf(tmp, sizeof tmp, spec, d);
+			break;
+		}
+		case '%':
+			w = snprintf(tmp, sizeof tmp, "%%");
+			break;
+		default:
+			w = snprintf(tmp, sizeof tmp, "%%%c", ch);
+			break;
+		}
+		for (int i = 0; i < w && i < (int)sizeof tmp - 1; ++i)
+			PUT(tmp[i]);
+	}
+done:
+	if (size)
+		out[n < size ? n : size - 1] = 0;
+#undef PUT
+	return n;
+}
+
+static void write_guest_string(uint32_t dst, uint32_t size, const char *s, size_t n)
+{
+	if (!size)
+		return;
+	size_t m = n < size - 1u ? n : size - 1u;
+	for (size_t i = 0; i < m; ++i)
+		WR8(dst + (uint32_t)i, (uint8_t)s[i]);
+	WR8(dst + (uint32_t)m, 0);
+}
+
+/* sceClibSnprintf(dst, size, format, ...) / snprintf */
+static void h_snprintf(Cpu *c)
+{
+	char buf[2048];
+	VaArgs a = {c, 3, c->r[13]};
+	size_t n = guest_format(buf, sizeof buf, A2, &a);
+	write_guest_string(A0, A1, buf, n);
+	RET(n);
+}
+
+/* sprintf(dst, format, ...) */
+static void h_sprintf(Cpu *c)
+{
+	char buf[2048];
+	VaArgs a = {c, 2, c->r[13]};
+	size_t n = guest_format(buf, sizeof buf, A1, &a);
+	write_guest_string(A0, 0xFFFFFFFFu, buf, n);
+	RET(n);
+}
+
+static void log_guest_text(const char *who, const char *text)
+{
+	size_t n = strlen(text);
+	while (n && (text[n - 1] == '\n' || text[n - 1] == '\r'))
+		n--;
+	xsdk_log_write("vita: [%s] %.*s", who, (int)n, text);
+}
+
+/* sceClibPrintf(format, ...) / printf */
+static void h_printf(Cpu *c)
+{
+	char buf[2048];
+	VaArgs a = {c, 1, c->r[13]};
+	size_t n = guest_format(buf, sizeof buf, A0, &a);
+	log_guest_text("printf", buf);
+	RET(n);
+}
+
+/* ---- standard I/O handles ---- */
+static void h_get_stdin(Cpu *c) { RET(0x10000000u); }
+static void h_get_stdout(Cpu *c) { RET(0x10000001u); }
+static void h_get_stderr(Cpu *c) { RET(0x10000002u); }
+
+/* sceIoWrite(fd, buf, size): stdout/stderr go to the log */
+bool gow_hle_io_write_file(Cpu *c);
+
+static void h_io_write(Cpu *c)
+{
+	uint32_t fd = A0, buf = A1, size = A2;
+	if (gow_hle_io_write_file(c))
+		return;
+	if (fd == 0x10000001u || fd == 0x10000002u) {
+		char text[1024];
+		uint32_t m = size < sizeof text - 1u ? size : (uint32_t)sizeof text - 1u;
+		for (uint32_t i = 0; i < m; ++i)
+			text[i] = (char)RD8(buf + i);
+		text[m] = 0;
+		log_guest_text(fd == 0x10000001u ? "stdout" : "stderr", text);
+		RET(size);
+		return;
+	}
+	xsdk_log_write("vita: sceIoWrite to fd 0x%08X (%u bytes) ignored", (unsigned)fd, (unsigned)size);
+	RET(size);
+}
+
+/* ---- process ---- */
+static void h_exit_process(Cpu *c)
+{
+	gow_vita_stop("the guest called sceKernelExitProcess(0x%X)", (unsigned)A0);
+}
+
+static void h_stack_chk_fail(Cpu *c)
+{
+	gow_vita_stop("__stack_chk_fail (lr 0x%08X)", (unsigned)c->r[14]);
+}
+
+static void h_abort_handler(Cpu *c)
+{
+	gow_vita_stop("the guest aborted (sceKernelCallAbortHandler, lr 0x%08X)", (unsigned)c->r[14]);
+}
+
+static void h_ok(Cpu *c)
+{
+	RET(0);
+}
+
+const GowHleEntry gow_hle_thread[] = {
+	{"sceKernelCreateMutex", h_create_mutex},
+	{"sceKernelLockMutex", h_lock_mutex},
+	{"sceKernelTryLockMutex", h_trylock_mutex},
+	{"sceKernelUnlockMutex", h_unlock_mutex},
+	{"sceKernelDeleteMutex", h_delete_mutex},
+	{"sceKernelPowerTick", h_power_tick},
+	{"sceKernelCreateLwMutex", h_create_lwmutex},
+	{"sceKernelLockLwMutex", h_lock_lwmutex},
+	{"sceKernelTryLockLwMutex", h_trylock_lwmutex},
+	{"sceKernelUnlockLwMutex", h_unlock_lwmutex},
+	{"sceKernelUnlockLwMutex2", h_unlock_lwmutex},
+	{"sceKernelDeleteLwMutex", h_delete_lwmutex},
+	{"sceKernelCreateLwCond", h_create_lwcond},
+	{"sceKernelWaitLwCond", h_wait_lwcond},
+	{"sceKernelSignalLwCond", h_signal_lwcond},
+	{"sceKernelSignalLwCondAll", h_signal_lwcond_all},
+	{"sceKernelDeleteLwCond", h_delete_lwcond},
+	{"sceKernelAllocMemBlock", h_alloc_memblock},
+	{"sceKernelGetMemBlockBase", h_get_memblock_base},
+	{"sceKernelFindMemBlockByAddr", h_find_memblock_by_addr},
+	{"sceKernelFreeMemBlock", h_free_memblock},
+	{"sceKernelCreateThread", h_create_thread},
+	{"sceKernelStartThread", h_start_thread},
+	{"sceKernelWaitThreadEnd", h_wait_thread_end},
+	{"sceKernelExitThread", h_exit_thread},
+	{"sceKernelExitDeleteThread", h_exit_delete_thread},
+	{"sceKernelDeleteThread", h_delete_thread},
+	{"sceKernelDelayThread", h_delay_thread},
+	{"sceKernelGetThreadId", h_get_thread_id},
+	{"sceKernelGetTLSAddr", h_get_tls_addr},
+	{"sceKernelGetProcessTimeWide", h_process_time_wide},
+	{"sceKernelGetProcessTimeLow", h_process_time_low},
+	{"sceKernelGetProcessTime", h_process_time},
+	{"sceKernelLibcTime", h_libc_time},
+	{"sceKernelLibcClock", h_libc_clock},
+	{"sceKernelLibcGettimeofday", h_libc_gettimeofday},
+	{"sceClibSnprintf", h_snprintf},
+	{"snprintf", h_snprintf},
+	{"sprintf", h_sprintf},
+	{"sceClibPrintf", h_printf},
+	{"printf", h_printf},
+	{"sceKernelGetStdin", h_get_stdin},
+	{"sceKernelGetStdout", h_get_stdout},
+	{"sceKernelGetStderr", h_get_stderr},
+	{"sceIoWrite", h_io_write},
+	{"sceKernelExitProcess", h_exit_process},
+	{"__stack_chk_fail", h_stack_chk_fail},
+	{"sceKernelCallAbortHandler", h_abort_handler},
+	{"sceKernelRegisterThreadEventHandler", h_ok},
+	{"sceKernelUnregisterThreadEventHandler", h_ok},
+	{0, 0},
+};
