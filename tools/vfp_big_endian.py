@@ -24,6 +24,10 @@ GET = re.compile(r"memcpy\((" + ARR + r"), (" + REG + r"), (\d+)\)")
 SET = re.compile(r"memcpy\((" + REG + r"), (" + ARR + r"), (\d+)\)")
 STB = re.compile(r"memcpy\((G\([^()]*\)|" + ARR + r"), \(\(uint8_t \*\)(" + REG + r")\) \+ (\w+), (\d+)\)")
 LDB = re.compile(r"memcpy\(\(\(uint8_t \*\)(" + REG + r")\) \+ (\w+), (G\([^()]*\)|" + ARR + r"), (\d+)\)")
+# elements of a register's little-endian byte image (an array VFP_GETV filled byte by byte, e.g. vrhadd.s16's): read and
+# written with memcpy they took the host's order, and each 16-bit lane came out byte-swapped on the Xenon
+ELEM_GET = re.compile(r"memcpy\(&(\w+), (\w+) \+ k \* ([248]), \3\)")
+ELEM_SET = re.compile(r"memcpy\((\w+) \+ k \* ([248]), &(\w+), \2\)")
 
 
 def convert(text):
@@ -31,7 +35,9 @@ def convert(text):
     text = GET.sub(r"VFP_GETV(\1, \2, \3)", text)
     text = SET.sub(r"VFP_SETV(\1, \2, \3)", text)
     text = STB.sub(r"VFP_STB(\1, \2, \3, \4)", text)
-    return LDB.sub(r"VFP_LDB(\1, \2, \3, \4)", text)
+    text = LDB.sub(r"VFP_LDB(\1, \2, \3, \4)", text)
+    text = ELEM_GET.sub(r"VFP_LE_GET(&\1, \2 + k * \3, \3)", text)
+    return ELEM_SET.sub(r"VFP_LE_SET(\1 + k * \2, &\3, \2)", text)
 
 
 def main(argv):

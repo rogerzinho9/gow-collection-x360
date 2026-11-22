@@ -1807,10 +1807,10 @@ static void raster_all(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t ind
 	pthread_mutex_unlock(&g_pool.lock);
 }
 
+unsigned gxm_gpu_debug; /* the diagnostic switches (gpu_debug.txt); 0 on the x86 build */
 #ifdef GOW_GPU
 /* a diagnostic switch the pad cycles (Back + LB, platform/xbox360/adaptation.c): 1 no premultiply, 2 meshes through
  * the CPU-transform path, 4 leave out the models' second pass (depth LESS, no write) */
-unsigned gxm_gpu_debug;
 /* gpu_debug.txt beside the game's files: hex switch values, one after another for 60 frames each (logged), so one
  * recording of the screen shows each */
 static void gpu_debug_update(void)
@@ -2543,6 +2543,36 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 	uint32_t vgxp = RD32(vp), fgxp = RD32(fp);
 	inspect_cached(vgxp, &d.vp, false);
 	inspect_cached(fgxp, &d.fp, true);
+	if (d.fp.yuv[0] && d.fp.yuv[1] && d.fp.yuv[2]) {
+		/* diagnostics: each new Bink frame's planes, hashed (the x86 build and the console's compared frame by frame:
+		 * the movies' colours drift on the console) */
+		static uint32_t last_y, n;
+		uint32_t hs[3];
+		for (int k = 0; k < 3; ++k) {
+			const uint32_t *t = s->textures[k];
+			uint32_t w = t[2] & 0xFFFFu, h = t[2] >> 16, st = (t[3] & 0xFFFFu) ? (t[3] & 0xFFFFu) : (w + 7u) & ~7u;
+			uint32_t hh = 2166136261u;
+			if (w && h && gow_guest_range_valid(t[0], st * h))
+				for (uint32_t y = 0; y < h; ++y)
+					for (uint32_t x = 0; x < w; x += 4u)
+						hh = (hh ^ RD32(t[0] + y * st + x)) * 16777619u;
+			hs[k] = hh;
+		}
+		if (hs[0] != last_y && n < 400u) {
+			last_y = hs[0];
+			++n;
+			uint32_t cw = s->textures[1][2] & 0xFFFFu, ch = s->textures[1][2] >> 16;
+			uint32_t cst = (s->textures[1][3] & 0xFFFFu) ? (s->textures[1][3] & 0xFFFFu) : (cw + 7u) & ~7u;
+			uint32_t sum[2] = {0, 0};
+			for (int k = 1; k < 3; ++k)
+				for (uint32_t y = 0; y < ch; y += 8u)
+					for (uint32_t x = 0; x < cw; x += 8u)
+						sum[k - 1] += RD8(s->textures[k][0] + y * cst + x);
+			uint32_t cnt = ((ch + 7u) / 8u) * ((cw + 7u) / 8u);
+			xsdk_log_write("vita: Bink frame %u: Y %08X Cr %08X Cb %08X (Cr mean %u, Cb mean %u)", n, hs[0], hs[1], hs[2],
+				cnt ? sum[0] / cnt : 0u, cnt ? sum[1] / cnt : 0u);
+		}
+	}
 	{
 		/* each program pair once: what the rasterizer made of it */
 		static uint32_t seen[512][2], last[2];
