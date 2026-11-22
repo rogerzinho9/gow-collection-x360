@@ -368,6 +368,29 @@ static inline void vfp_load_bytes(uint64_t *d, unsigned k, const void *src, unsi
 	memcpy((uint8_t *)d + k, src, n);
 #endif
 }
+/* an element (n bytes) of a register's little-endian byte image, to or from a host variable */
+static inline void vfp_le_get(void *dst, const uint8_t *src, unsigned n)
+{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	uint8_t *o = (uint8_t *)dst;
+	for (unsigned i = 0; i < n; ++i)
+		o[i] = src[n - 1u - i];
+#else
+	memcpy(dst, src, n);
+#endif
+}
+static inline void vfp_le_set(uint8_t *dst, const void *src, unsigned n)
+{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	const uint8_t *in = (const uint8_t *)src;
+	for (unsigned i = 0; i < n; ++i)
+		dst[i] = in[n - 1u - i];
+#else
+	memcpy(dst, src, n);
+#endif
+}
+#define VFP_LE_GET(dst, src, n) vfp_le_get((dst), (const uint8_t *)(src), (n))
+#define VFP_LE_SET(dst, src, n) vfp_le_set((uint8_t *)(dst), (src), (n))
 #define VFP_STB(dst, d, k, n) vfp_store_bytes((dst), (d), (k), (n))
 #define VFP_LDB(d, k, src, n) vfp_load_bytes((d), (k), (src), (n))
 #define VFP_GETV(dst, src, n) vfp_get((dst), (unsigned)sizeof(*(dst)), (src), (n))
