@@ -1,0 +1,486 @@
+/*
+ * Runtime for statically recompiled ARMv7 (Thumb-2, VFP, NEON) code: recompiler/recomp.py
+ * turns each guest function into a C function over a Cpu (the guest register file and flags);
+ * guest memory is one 4 GiB arena (guest address a lives at mem + a), so the recompiled code keeps
+ * the original's 32-bit pointers inside a 64-bit host process.
+ */
+#ifndef RECOMP_RT_H
+#define RECOMP_RT_H
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <setjmp.h>
+/* the Vita's VFP multiply-accumulates (vmla/vmls/vnmla) round the product before adding; a C
+ * compiler may fuse "d + a * b" into one fused multiply-add (one rounding: different last bits,
+ * found by the in-place checker), so contraction is off for all recompiled code */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
+/* the VFP/NEON register file: s0-s63 (f: the same words as floats) over d0-d31 (fd: as doubles) */
+typedef union { uint32_t s[64]; uint64_t d[32]; float f[64]; double fd[32]; } VfpRegs;
+/* S(2k) is the low half of D(k). On a big-endian host that half is s[2k + 1]: generated code built for the Xbox 360 has
+ * its constant .s[]/.f[] indices swapped by tools/vfp_big_endian.py, and hand-written code indexes through VFP_SI. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define VFP_SI(n) ((n) ^ 1)
+#else
+#define VFP_SI(n) (n)
+#endif
+typedef struct Cpu {
+	uint32_t r[16];
+	uint32_t n, z, c, v;          /* APSR flags, 0 or 1 */
+	uint32_t q;                   /* sticky saturation */
+	uint32_t ge;                  /* the APSR's GE bits (3..0): set by the ARMv6 parallel adds and subtracts, read by sel. (It
+	                               * also keeps the VFP bank 8-aligned at a fixed offset; difftest and insnsweep mirror this layout) */
+	VfpRegs vfp;
+	uint32_t fpscr;               /* N Z C V in bits 31..28 */
+	uint32_t stop;                /* set by the runtime to unwind (unimplemented, fault) */
+} Cpu;
+
+typedef void (*GuestFn)(Cpu *);
+/* a guest setjmp (recomp.py emits _setjmp(recomp_setjmp_begin(c)->host) at each call to the import): the
+ * guest's buffer, the registers a longjmp to it gives back (r4-r11, sp, lr; d8-d15; fpscr) and the host
+ * frame to return to (main.c's recomp_longjmp) */
+typedef struct RecompJmp { uint32_t guest, r[16], fpscr; uint64_t d[8]; jmp_buf host; } RecompJmp;
+extern RecompJmp *recomp_setjmp_begin(Cpu *c);
+/* Xbox 360 (Etapa 2): no 4 GiB arena. Guest memory is 256 slices of 16 MiB (memory/guest_memory.h):
+ * host = gow_guest_slice[a >> 24] + a. Unmapped slices point into a reserved, uncommitted trap block. The PC runtime's
+ * recomp_mem does not exist here. */
+extern uintptr_t gow_guest_slice[256];
+/* provided by the host: a call to a guest address that isn't recompiled code (an import) */
+extern void recomp_call_external(Cpu *c, uint32_t addr);
+extern void recomp_unimplemented(Cpu *c, uint32_t addr);
+extern GuestFn recomp_lookup(uint32_t addr);
+extern const char *recomp_import_name(uint32_t addr);   /* the import a stub address stands for */
+/* A module's functions (or import stubs) by guest address: recomp.py's list, hashed once before main() runs
+ * (recomp_addr_map_init, the runtime's). Every indirect call looks its target up here: a switch over a game's tens of
+ * thousands of entries compiled to a binary search, about 5% of Uncharted's main thread (2026-11-17); this is one
+ * multiply and a probe or two. Key 0 marks an empty slot (no function lives at 0). */
+typedef struct { uint32_t a; const void *v; } RecompAddrEntry;
+typedef struct { const RecompAddrEntry *list; uint32_t n, mask, shift; uint32_t *keys; const void **vals; } RecompAddrMap;
+static inline void recomp_addr_map_init(RecompAddrMap *m) {   /* (from each module's constructor, before main()) */
+	uint32_t size = 16, bits = 4; while (size < 2 * m->n) { size *= 2; bits++; }
+	m->mask = size - 1; m->shift = 32 - bits;
+	m->keys = (uint32_t *)calloc(size, sizeof *m->keys); m->vals = (const void **)calloc(size, sizeof *m->vals);
+	if (!m->keys || !m->vals) abort();
+	for (uint32_t k = 0; k < m->n; k++) {
+		uint32_t i = ((m->list[k].a >> 1) * 0x9E3779B1u) >> m->shift;
+		while (m->keys[i] && m->keys[i] != m->list[k].a) i = (i + 1) & m->mask;
+		m->keys[i] = m->list[k].a; m->vals[i] = m->list[k].v;
+	}
+}
+static inline const void *recomp_addr_map_find(const RecompAddrMap *m, uint32_t a) {
+	uint32_t i = ((a >> 1) * 0x9E3779B1u) >> m->shift;
+	for (;;) { const uint32_t k = m->keys[i]; if (k == a) return m->vals[i]; if (!k) return 0; i = (i + 1) & m->mask; }
+}
+
+#define G(a) ((uint8_t *)(gow_guest_slice[(uint32_t)(a) >> 24] + (uintptr_t)(uint32_t)(a)))
+/* Guest memory is little-endian (the Vita's order). On the big-endian Xenon each multi-byte access swaps; an aligned
+ * one is a single load or store (lwbrx/stwbrx), a misaligned one goes byte by byte. Elsewhere (host-side tests) the
+ * swaps are identities. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define GOW_LE16(x) __builtin_bswap16((uint16_t)(x))
+#define GOW_LE32(x) __builtin_bswap32((uint32_t)(x))
+#define GOW_LE64(x) __builtin_bswap64((uint64_t)(x))
+#else
+#define GOW_LE16(x) ((uint16_t)(x))
+#define GOW_LE32(x) ((uint32_t)(x))
+#define GOW_LE64(x) ((uint64_t)(x))
+#endif
+typedef uint32_t gow_u32a __attribute__((may_alias, aligned(4)));
+typedef uint16_t gow_u16a __attribute__((may_alias, aligned(2)));
+#define GOW_ALIGNED(p, n) ((((uintptr_t)(p)) & ((n) - 1u)) == 0)
+static inline uint32_t gow_rd32_bytes(const volatile uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static inline uint16_t gow_rd16_bytes(const volatile uint8_t *p) { return (uint16_t)(p[0] | (uint16_t)p[1] << 8); }
+static inline uint32_t RD32(uint32_t a) { const uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 4), 1)) return GOW_LE32(*(const gow_u32a *)p); return gow_rd32_bytes(p); }
+static inline uint16_t RD16(uint32_t a) { const uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 2), 1)) return GOW_LE16(*(const gow_u16a *)p); return gow_rd16_bytes(p); }
+static inline uint8_t RD8(uint32_t a) { return *G(a); }
+/* ordered loads (recomp.py SYNC_MN: in lock-free code): no later load is satisfied before this one -- an acquire load;
+ * misaligned, a plain load and a load fence */
+static inline uint32_t RD32A(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 4)) return GOW_LE32(__atomic_load_n((const uint32_t *)p, __ATOMIC_ACQUIRE)); uint32_t v = gow_rd32_bytes(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
+static inline uint16_t RD16A(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 2)) return GOW_LE16(__atomic_load_n((const uint16_t *)p, __ATOMIC_ACQUIRE)); uint16_t v = gow_rd16_bytes(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
+static inline uint8_t RD8A(uint32_t a) { return __atomic_load_n(G(a), __ATOMIC_ACQUIRE); }
+/* a load in a loop that neither stores nor calls (recomp.py spin_loads): relaxed atomic, so the compiler reads it every
+ * time round instead of once (a wait on another thread's flag); misaligned, a volatile byte read */
+static inline uint32_t RD32V(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 4)) return GOW_LE32(__atomic_load_n((const uint32_t *)p, __ATOMIC_RELAXED)); return gow_rd32_bytes(p); }
+static inline uint16_t RD16V(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 2)) return GOW_LE16(__atomic_load_n((const uint16_t *)p, __ATOMIC_RELAXED)); return gow_rd16_bytes(p); }
+static inline uint8_t RD8V(uint32_t a) { return __atomic_load_n(G(a), __ATOMIC_RELAXED); }
+static inline void WR32(uint32_t a, uint32_t v) { uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 4), 1)) { *(gow_u32a *)p = GOW_LE32(v); return; } p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static inline void WR16(uint32_t a, uint16_t v) { uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 2), 1)) { *(gow_u16a *)p = GOW_LE16(v); return; } p[0] = v; p[1] = v >> 8; }
+static inline void WR8(uint32_t a, uint8_t v) { *G(a) = v; }
+static inline uint64_t RD64(uint32_t a) { return (uint64_t)RD32(a) | (uint64_t)RD32(a + 4) << 32; }
+static inline void WR64(uint32_t a, uint64_t v) { WR32(a, (uint32_t)v); WR32(a + 4, (uint32_t)(v >> 32)); }
+
+/* condition codes (capstone's ARM_CC_*: EQ=1 .. LE=14, AL=15) */
+static inline int COND(Cpu *c, int cc) {
+	switch (cc) {
+	case 1: return c->z;               case 2: return !c->z;
+	case 3: return c->c;               case 4: return !c->c;
+	case 5: return c->n;               case 6: return !c->n;
+	case 7: return c->v;               case 8: return !c->v;
+	case 9: return c->c && !c->z;      case 10: return !c->c || c->z;
+	case 11: return c->n == c->v;      case 12: return c->n != c->v;
+	case 13: return !c->z && c->n == c->v; case 14: return c->z || c->n != c->v;
+	default: return 1;
+	}
+}
+static inline void NZ(Cpu *c, uint32_t r) { c->n = r >> 31; c->z = r == 0; }
+static inline uint32_t ADDC(Cpu *c, uint32_t a, uint32_t b, uint32_t cin, int setf) {
+	uint64_t u = (uint64_t)a + b + cin;
+	uint32_t r = (uint32_t)u;
+	if (setf) { NZ(c, r); c->c = (uint32_t)(u >> 32); c->v = ((~(a ^ b) & (a ^ r)) >> 31) & 1; }
+	return r;
+}
+/* a - b - !cin, as the ARM ARM's AddWithCarry(a, NOT(b), cin) */
+static inline uint32_t SUBC(Cpu *c, uint32_t a, uint32_t b, uint32_t cin, int setf) { return ADDC(c, a, ~b, cin, setf); }
+
+/* shifter: type 1 ASR, 2 LSL, 3 LSR, 4 ROR, 5 RRX (capstone ARM_SFT_*; *_REG variants 6..10
+ * take the amount from a register). Sets *carry like the barrel shifter when setc. */
+static inline uint32_t SHIFT(Cpu *c, uint32_t v, int type, uint32_t amt, int setc) {
+	uint32_t r = v, co = c->c;
+	if (type >= 6) type -= 5;
+	switch (type) {
+	case 2: if (amt == 0) break; if (amt < 32) { co = (v >> (32 - amt)) & 1; r = v << amt; }
+	        else { co = amt == 32 ? v & 1 : 0; r = 0; } break;
+	case 3: if (amt == 0) break; if (amt < 32) { co = (v >> (amt - 1)) & 1; r = v >> amt; }
+	        else { co = amt == 32 ? v >> 31 : 0; r = 0; } break;
+	case 1: if (amt == 0) break; if (amt < 32) { co = ((int32_t)v >> (amt - 1)) & 1; r = (uint32_t)((int32_t)v >> amt); }
+	        else { co = v >> 31; r = co ? 0xffffffffu : 0; } break;
+	case 4: if (amt == 0) break; amt &= 31; if (amt == 0) { co = v >> 31; break; }
+	        r = (v >> amt) | (v << (32 - amt)); co = r >> 31; break;
+	case 5: co = v & 1; r = (v >> 1) | (c->c << 31); break;
+	}
+	if (setc) c->c = co;
+	return r;
+}
+/* Thumb-2 modified immediates that rotate set C to bit 31 of the constant when flag-setting */
+static inline uint32_t CLZ(uint32_t v) { return v ? __builtin_clz(v) : 32; }
+static inline uint32_t BSWAP(uint32_t v) { return __builtin_bswap32(v); }
+
+/* VFP comparison into FPSCR NZCV, as vcmp/vcmpe (NaN: 0011) */
+static inline void VCMP(Cpu *c, double a, double b) {
+	uint32_t f;
+	if (a != a || b != b) f = 0x3; else if (a == b) f = 0x6; else if (a < b) f = 0x8; else f = 0x2;
+	c->fpscr = (c->fpscr & 0x0fffffffu) | (f << 28);
+}
+static inline void VMRS_APSR2(Cpu *f, const Cpu *c) {   /* (recomp.py's flags as locals: f the function's copy of them) */
+	f->n = c->fpscr >> 31; f->z = (c->fpscr >> 30) & 1; f->c = (c->fpscr >> 29) & 1; f->v = (c->fpscr >> 28) & 1;
+}
+static inline void VMRS_APSR(Cpu *c) {
+	c->n = c->fpscr >> 31; c->z = (c->fpscr >> 30) & 1; c->c = (c->fpscr >> 29) & 1; c->v = (c->fpscr >> 28) & 1;
+}
+/* float-to-int conversions saturate and truncate (vcvt.s32/u32.f32 round toward zero) */
+static inline int32_t F2S(double x) { if (x != x) return 0; if (x >= 2147483647.0) return 0x7fffffff; if (x <= -2147483648.0) return (int32_t)0x80000000; return (int32_t)x; }
+static inline uint32_t F2U(double x) { if (x != x || x <= 0) return 0; if (x >= 4294967295.0) return 0xffffffffu; return (uint32_t)x; }
+
+/* exclusive access (ldrex/strex): a per-thread monitor holding the address and the value the
+ * load saw; the store is a compare-and-swap against that value (fails if another thread changed it
+ * meanwhile, as the hardware monitor would; an ABA change in between goes unnoticed, which the
+ * lock-free code compilers emit for atomics tolerates) */
+extern __thread uint32_t recomp_excl_addr, recomp_excl_val;
+extern __thread int recomp_excl_valid;
+static inline uint32_t LDREX(uint32_t a) {
+	uint32_t v = GOW_LE32(__atomic_load_n((uint32_t *)G(a), __ATOMIC_SEQ_CST));
+	recomp_excl_addr = a; recomp_excl_val = v; recomp_excl_valid = 1;
+	return v;
+}
+static inline uint32_t STREX(uint32_t a, uint32_t v) {
+	if (!recomp_excl_valid || recomp_excl_addr != a) return 1;
+	recomp_excl_valid = 0;
+	uint32_t expect = GOW_LE32(recomp_excl_val);
+	return __atomic_compare_exchange_n((uint32_t *)G(a), &expect, GOW_LE32(v), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+}
+static inline void CLREX(void) { recomp_excl_valid = 0; }
+/* 64-bit exclusive pair (ldrexd/strexd): the same monitor over a doubleword */
+extern __thread uint64_t recomp_excl_val64;
+static inline uint64_t LDREXD(uint32_t a) {
+	uint64_t v = GOW_LE64(__atomic_load_n((uint64_t *)G(a), __ATOMIC_SEQ_CST));
+	recomp_excl_addr = a; recomp_excl_val64 = v; recomp_excl_valid = 2;
+	return v;
+}
+static inline uint32_t STREXD(uint32_t a, uint64_t v) {
+	if (recomp_excl_valid != 2 || recomp_excl_addr != a) return 1;
+	recomp_excl_valid = 0;
+	uint64_t expect = GOW_LE64(recomp_excl_val64);
+	return __atomic_compare_exchange_n((uint64_t *)G(a), &expect, GOW_LE64(v), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+}
+/* byte and halfword exclusives (ldrexb/strexb, ldrexh/strexh): the same monitor over 1 or 2 bytes */
+#define RECOMP_EXCL_NARROW(N, T, K, SWAP) \
+static inline uint32_t LDREX##N(uint32_t a) { \
+	T v = (T)SWAP(__atomic_load_n((T *)G(a), __ATOMIC_SEQ_CST)); \
+	recomp_excl_addr = a; recomp_excl_val = v; recomp_excl_valid = K; \
+	return v; \
+} \
+static inline uint32_t STREX##N(uint32_t a, uint32_t v) { \
+	if (recomp_excl_valid != K || recomp_excl_addr != a) return 1; \
+	recomp_excl_valid = 0; \
+	T expect = (T)SWAP((T)recomp_excl_val); \
+	return __atomic_compare_exchange_n((T *)G(a), &expect, (T)SWAP((T)v), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1; \
+}
+#define GOW_LE8(x) ((uint8_t)(x))
+RECOMP_EXCL_NARROW(B, uint8_t, 3, GOW_LE8)
+RECOMP_EXCL_NARROW(H, uint16_t, 4, GOW_LE16)
+/* NEON floating point always runs in the "standard FPSCR" mode: denormals flushed to zero */
+static inline float FZF(float x) {   /* and NaNs become the default NaN (NEON's DN) */
+	uint32_t b; memcpy(&b, &x, 4);
+	if (!(b & 0x7f800000u)) b &= 0x80000000u;
+	else if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x7fffff)) b = 0x7fc00000u;
+	memcpy(&x, &b, 4); return x;
+}
+static inline float B2F(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
+static inline uint32_t F2B(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
+/* VRSQRTE.F32: the ARMv7 ARM's FPRSqrtEstimate (bit-exact) */
+static inline uint32_t RSQRTE_F32(uint32_t b) {
+	uint32_t sign = b & 0x80000000u, exp = (b >> 23) & 0xff, frac = b & 0x7fffff;
+	if (exp == 0xff && frac) return 0x7fc00000u;               /* NaN */
+	if (exp == 0) return sign | 0x7f800000u;                    /* zero, flushed denormal: inf */
+	if (sign) return 0x7fc00000u;                               /* negative: default NaN */
+	if (exp == 0xff) return 0;                                  /* +inf: +0 */
+	double a;   /* the operand's significand scaled into [0.25, 1) by the exponent's parity */
+	uint64_t frac64 = (uint64_t)frac << 29;
+	uint64_t bits = ((exp & 1) ? 0x3fd0000000000000ull : 0x3fe0000000000000ull) | frac64;
+	memcpy(&a, &bits, 8);
+	double r;
+	if (a < 0.5) { double q = (double)(int)(a * 512.0); r = 1.0 / sqrt((q + 0.5) / 512.0); }
+	else { double q = (double)(int)(a * 256.0); r = 1.0 / sqrt((q + 0.5) / 256.0); }
+	uint32_t e = (uint32_t)(int)(256.0 * r + 0.5);              /* 256..511 */
+	uint32_t result_exp = (380 - exp) / 2;
+	return (result_exp << 23) | ((e & 0xff) << 15);
+}
+/* VRSQRTS.F32: (3 - a*b) / 2, inf*0 gives 1.5 */
+static inline float RSQRTS_F32(float a, float b) {
+	a = FZF(a); b = FZF(b);
+	if ((isinf(a) && b == 0) || (isinf(b) && a == 0)) return 1.5f;
+	return FZF(FZF(3.0f - FZF(a * b)) / 2.0f);
+}
+/* thread-local storage: TPIDRURO (mrc p15, 0, rX, c13, c0, 3), set per guest thread by the host */
+extern __thread uint32_t recomp_tpidruro;
+/* IEEE half precision (FPSCR.AHP = 0): to single exactly; from single rounding to nearest even,
+ * overflow to infinity; a NaN becomes the default NaN either way (the console runs FPSCR.DN = 1,
+ * and NEON always does: insnsweep.py found the payload carried through) */
+static inline uint32_t H2F(uint16_t h) {
+	uint32_t sign = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 31, m = h & 0x3ff;
+	if (e == 31) return m ? 0x7fc00000u : sign | 0x7f800000u;
+	if (e == 0) {
+		if (!m) return sign;
+		while (!(m & 0x400)) { m <<= 1; e--; }   /* subnormal half: normalise */
+		m &= 0x3ff; e++;
+	}
+	return sign | ((e + 112) << 23) | (m << 13);
+}
+static inline uint16_t F2H(uint32_t f) {
+	uint32_t sign = (f >> 16) & 0x8000, e = (f >> 23) & 0xff, m = f & 0x7fffff;
+	if (e == 0xff) return m ? 0x7e00 : (uint16_t)(sign | 0x7c00);
+	int ne = (int)e - 112;
+	if (ne >= 31) return (uint16_t)(sign | 0x7c00);
+	if (ne <= 0) {                                /* subnormal or zero half */
+		if (ne < -10) return (uint16_t)sign;
+		m |= 0x800000;
+		uint32_t shift = (uint32_t)(14 - ne), hm = m >> shift, rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
+		if (rem > half || (rem == half && (hm & 1))) hm++;
+		return (uint16_t)(sign | hm);
+	}
+	uint32_t hm = m >> 13, rem = m & 0x1fff;
+	uint32_t r = sign | ((uint32_t)ne << 10) | hm;
+	if (rem > 0x1000 || (rem == 0x1000 && (hm & 1))) r++;   /* may carry into the exponent: correct */
+	return (uint16_t)r;
+}
+/* VRECPE.F32: the ARMv7 ARM's FPRecipEstimate (a 9-bit table-free estimate, bit-exact) */
+static inline uint32_t RECPE_F32(uint32_t b) {
+	uint32_t sign = b & 0x80000000u, exp = (b >> 23) & 0xff, frac = b & 0x7fffff;
+	if (exp == 0xff && frac) return 0x7fc00000u;               /* NaN -> default NaN */
+	if (exp == 0) return sign | 0x7f800000u;                    /* zero, flushed denormal -> inf */
+	if (exp == 0xff) return sign;                               /* inf -> zero */
+	if (exp >= 253) return sign;                                /* |x| >= 2^126 -> zero (flushed) */
+	uint32_t q = 256 + (frac >> 15);                            /* a = q/512 in [0.5, 1) */
+	double r = 1.0 / (((double)q + 0.5) / 512.0);
+	uint32_t e = (uint32_t)(256.0 * r + 0.5);                   /* estimate = e/256 in [1, 2) */
+	return sign | ((253 - exp) << 23) | ((e & 0xff) << 15);
+}
+/* VRECPS.F32: 2 - a*b, two roundings, inf*0 gives 2 */
+static inline float RECPS_F32(float a, float b) {
+	a = FZF(a); b = FZF(b);
+	if ((isinf(a) && b == 0) || (isinf(b) && a == 0)) return 2.0f;
+	return FZF(2.0f - FZF(a * b));
+}
+/* NEON element copies between d registers and a temporary array (recomp.py emits memcpy for vmovl/vshll/vext and
+ * the like): the array's elements are the register's lanes, lane 0 in the low bits of d[k] as on the Vita. A plain
+ * memcpy does that only on a little-endian host; on the big-endian Xenon tools/vfp_big_endian.py turns those memcpy
+ * into these, which go by value (es: the array's element size). */
+static inline void vfp_get(void *dst, unsigned es, const uint64_t *d, unsigned n)
+{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	uint8_t *o = (uint8_t *)dst;
+	for (unsigned i = 0; i + es <= n; i += es) {
+		unsigned bit = i * 8u;
+		uint64_t v = d[bit >> 6] >> (bit & 63u);
+		if (es == 1) { o[i] = (uint8_t)v; }
+		else if (es == 2) { uint16_t x = (uint16_t)v; memcpy(o + i, &x, 2); }
+		else if (es == 4) { uint32_t x = (uint32_t)v; memcpy(o + i, &x, 4); }
+		else { memcpy(o + i, &d[bit >> 6], 8); }
+	}
+#else
+	(void)es;
+	memcpy(dst, d, n);
+#endif
+}
+static inline void vfp_set(uint64_t *d, unsigned es, const void *src, unsigned n)
+{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	const uint8_t *in = (const uint8_t *)src;
+	for (unsigned i = 0; i + es <= n; i += es) {
+		unsigned bit = i * 8u, sh = bit & 63u;
+		uint64_t x, mask;
+		if (es == 1) { x = in[i]; mask = 0xFFull; }
+		else if (es == 2) { uint16_t t; memcpy(&t, in + i, 2); x = t; mask = 0xFFFFull; }
+		else if (es == 4) { uint32_t t; memcpy(&t, in + i, 4); x = t; mask = 0xFFFFFFFFull; }
+		else { memcpy(&d[bit >> 6], in + i, 8); continue; }
+		d[bit >> 6] = (d[bit >> 6] & ~(mask << sh)) | (x << sh);
+	}
+#else
+	(void)es;
+	memcpy(d, src, n);
+#endif
+}
+/* bytes k.. of a d register's image (the Vita's little-endian one) to or from memory: lane stores and loads */
+static inline void vfp_store_bytes(void *dst, const uint64_t *d, unsigned k, unsigned n)
+{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	uint8_t *o = (uint8_t *)dst;
+	for (unsigned i = 0; i < n; ++i) {
+		unsigned b = k + i;
+		o[i] = (uint8_t)(d[b >> 3] >> (8u * (b & 7u)));
+	}
+#else
+	memcpy(dst, (const uint8_t *)d + k, n);
+#endif
+}
+static inline void vfp_load_bytes(uint64_t *d, unsigned k, const void *src, unsigned n)
+{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	const uint8_t *in = (const uint8_t *)src;
+	for (unsigned i = 0; i < n; ++i) {
+		unsigned b = k + i, sh = 8u * (b & 7u);
+		d[b >> 3] = (d[b >> 3] & ~(0xFFull << sh)) | ((uint64_t)in[i] << sh);
+	}
+#else
+	memcpy((uint8_t *)d + k, src, n);
+#endif
+}
+#define VFP_STB(dst, d, k, n) vfp_store_bytes((dst), (d), (k), (n))
+#define VFP_LDB(d, k, src, n) vfp_load_bytes((d), (k), (src), (n))
+#define VFP_GETV(dst, src, n) vfp_get((dst), (unsigned)sizeof(*(dst)), (src), (n))
+#define VFP_SETV(dst, src, n) vfp_set((dst), (unsigned)sizeof(*(src)), (src), (n))
+/* NEON sub-lanes: byte b (0..3) and halfword h (0..1) of a 32-bit word, and the words packed back
+ * from elements (each truncated to its width); recomp.py's narrow-lane emitter computes every
+ * element of a result as a uint32_t and packs them per word */
+#define LANE8(w, b) ((uint32_t)(uint8_t)((w) >> (8 * (b))))
+#define LANE16(w, h) ((uint32_t)(uint16_t)((w) >> (16 * (h))))
+#define PACK8(a, b, c, d) ((uint32_t)(uint8_t)(a) | (uint32_t)(uint8_t)(b) << 8 | (uint32_t)(uint8_t)(c) << 16 | (uint32_t)(uint8_t)(d) << 24)
+#define PACK16(a, b) ((uint32_t)(uint16_t)(a) | (uint32_t)(uint16_t)(b) << 16)
+/* saturation to a bits-wide signed/unsigned integer (vqadd/vqsub/vqshl; the Q flag isn't modelled) */
+static inline int64_t SATS(int64_t v, int bits) { int64_t mx = ((int64_t)1 << (bits - 1)) - 1; return v > mx ? mx : v < -mx - 1 ? -mx - 1 : v; }
+static inline uint64_t SATU(int64_t v, int bits) { int64_t mx = ((int64_t)1 << bits) - 1; return v < 0 ? 0 : v > mx ? (uint64_t)mx : (uint64_t)v; }
+/* VFP arithmetic with FPSCR.DN (RunFast, as the console runs): a NaN result is the default NaN. arm64 hosts do that
+ * in hardware (recomp_runfast sets FPCR.DN); x86 has no such mode and makes its own (0xffc00000 for 0/0), so there
+ * the result is replaced (isacover found vdiv.f32 s3, s3, s3 differing on x86) */
+#if defined(__aarch64__)
+#define DNS(x) (x)
+#define DND(x) (x)
+#else
+static inline float DNS(float x) { return x != x ? B2F(0x7fc00000u) : x; }
+static inline double DND(double x) { if (x != x) { uint64_t b = 0x7ff8000000000000ull; memcpy(&x, &b, 8); } return x; }
+#endif
+/* the rounding shifts by register (VRSHL / VQRSHL): the shift the signed low byte, left as VSHL, right rounded
+ * (floor((v + 2^(n-1)) / 2^n), in infinite precision; __int128 for the 64-bit elements) */
+static inline uint64_t RSHL_U(uint64_t v, int sh, int bits) {
+	if (sh >= 0) return sh >= bits ? 0 : (bits == 64 ? v << sh : (v << sh) & ((1ull << bits) - 1));
+	int n = -sh; if (n > bits) return 0;
+	if (n == 64) return v >> 63;
+	return (v >> n) + ((v >> (n - 1)) & 1);
+}
+static inline int64_t RSHL_S(int64_t v, int sh, int bits) {
+	if (sh >= 0) return sh >= bits ? 0 : (int64_t)((uint64_t)v << sh);
+	int n = -sh; if (n > bits) return 0;
+	if (n == 64) return 0;
+	return (v >> n) + (int64_t)(((uint64_t)v >> (n - 1)) & 1);
+}
+/* count leading sign bits (VCLS): the bits after the sign bit equal to it, in a bits-wide element */
+static inline uint32_t CLS(int64_t v, int bits) { uint64_t y = (uint64_t)(v < 0 ? ~v : v) & (bits == 64 ? ~0ull : (1ull << bits) - 1); int n = 0; while (n < bits && !(y >> (bits - 1 - n) & 1)) n++; return (uint32_t)(n - 1); }
+/* 64-bit saturating add and subtract (VQADD / VQSUB .s64 .u64) */
+static inline int64_t QADDS64(int64_t a, int64_t b) { int64_t r; return __builtin_add_overflow(a, b, &r) ? (b > 0 ? INT64_MAX : INT64_MIN) : r; }
+static inline int64_t QSUBS64(int64_t a, int64_t b) { int64_t r; return __builtin_sub_overflow(a, b, &r) ? (b < 0 ? INT64_MAX : INT64_MIN) : r; }
+static inline uint64_t SATU64U(uint64_t v, int bits) { uint64_t mx = bits >= 64 ? ~0ull : (1ull << bits) - 1; return v > mx ? mx : v; }   /* (unsigned in, unsigned out) */
+/* VQDMULL / VQDMLAL / VQDMLSL: twice a product of two bits-wide signed elements, saturated to 2 * bits (only
+ * MIN * MIN overflows), and the saturating accumulate into a 2 * bits element */
+static inline int64_t QDMULL(int64_t p, int bits) { return bits >= 32 ? (p > (INT64_MAX >> 1) ? INT64_MAX : 2 * p) : SATS(2 * p, 2 * bits); }
+static inline int64_t QACC(int64_t d, int64_t x, int sgn, int bits) {
+	if (bits < 32) return SATS((int64_t)(int32_t)d + (sgn > 0 ? x : -x), 2 * bits);
+	int64_t r; int o = sgn > 0 ? __builtin_add_overflow(d, x, &r) : __builtin_sub_overflow(d, x, &r);
+	return o ? ((sgn > 0) == (x > 0) ? INT64_MAX : INT64_MIN) : r;
+}
+/* VSHL/VQSHL by register: the shift is the signed low byte of the other operand's element, negative
+ * shifts right (logical/arithmetic by sign), results truncated or saturated to the element */
+static inline uint32_t SHLR_U(uint32_t v, int sh, int bits) { return sh >= bits || sh <= -bits ? 0 : sh >= 0 ? v << sh : v >> -sh; }
+static inline uint32_t SHLR_S(int32_t v, int sh, int bits) { return sh >= bits ? 0 : sh <= -bits ? (uint32_t)(v >> 31) : sh >= 0 ? (uint32_t)v << sh : (uint32_t)(v >> -sh); }
+static inline uint64_t QSHLU(uint64_t v, int sh, int bits) {
+	uint64_t mx = bits == 64 ? ~0ull : (1ull << bits) - 1;
+	if (sh <= -64) return 0;
+	if (sh < 0) return v >> -sh;
+	if (sh >= 64) return v ? mx : 0;
+	return v > (mx >> sh) ? mx : v << sh;
+}
+static inline int64_t QSHLS(int64_t v, int sh, int bits) {
+	int64_t mx = bits == 64 ? INT64_MAX : ((int64_t)1 << (bits - 1)) - 1, mn = -mx - 1;
+	if (sh <= -64) return v < 0 ? -1 : 0;
+	if (sh < 0) return v >> -sh;
+	if (sh >= bits) return v > 0 ? mx : v < 0 ? mn : 0;   /* (below that, mn >> sh is exact) */
+	return v > (mx >> sh) ? mx : v < (mn >> sh) ? mn : (int64_t)((uint64_t)v << sh);
+}
+/* rounding shift right by 1..64 (vrshr/vrsra/vraddhn's RoundingShiftRight: floor((v + 2^(n-1)) / 2^n)
+ * in infinite precision, which is the truncating shift plus the last bit shifted out) */
+static inline uint64_t RSHR64_U(uint64_t v, int n) { return n >= 64 ? v >> 63 : (v >> n) + ((v >> (n - 1)) & 1); }
+static inline int64_t RSHR64_S(int64_t v, int n) { return n >= 64 ? 0 : (v >> n) + ((v >> (n - 1)) & 1); }
+/* NEON VMAX/VMIN.F32 (FPMax/FPMin with the standard FPSCR): any NaN gives the default NaN; equal
+ * values (the two zeros) take the sign that wins (+0 for max, -0 for min); denormals flushed */
+static inline uint32_t FMAX_F32(uint32_t a, uint32_t b) {
+	float x = FZF(B2F(a)), y = FZF(B2F(b));
+	if (x != x || y != y) return 0x7fc00000u;
+	if (x == y) return F2B(x) & F2B(y);
+	return F2B(x > y ? x : y);
+}
+static inline uint32_t FMIN_F32(uint32_t a, uint32_t b) {
+	float x = FZF(B2F(a)), y = FZF(B2F(b));
+	if (x != x || y != y) return 0x7fc00000u;
+	if (x == y) return F2B(x) | F2B(y);
+	return F2B(x < y ? x : y);
+}
+/* RBIT: the 32 bits reversed */
+static inline uint32_t RBIT(uint32_t v) {
+	v = ((v >> 1) & 0x55555555u) | ((v & 0x55555555u) << 1);
+	v = ((v >> 2) & 0x33333333u) | ((v & 0x33333333u) << 2);
+	v = ((v >> 4) & 0x0f0f0f0fu) | ((v & 0x0f0f0f0fu) << 4);
+	return __builtin_bswap32(v);
+}
+/* -DRECOMP_TRACE: every guest instruction reports the state before it runs (difftest's lockstep mode) */
+#ifdef RECOMP_TRACE
+extern void recomp_trace(Cpu *c, uint32_t addr);
+/* (registers kept as locals, recomp.py's REG_LOCALS: written back first, so the tracer sees them) */
+#ifndef RECOMP_TR_SYNC
+#define RECOMP_TR_SYNC
+#endif
+#define TR(a) do { RECOMP_TR_SYNC recomp_trace(c, a); } while (0)
+#else
+#define TR(a) ((void)0)
+#endif
+/* -DRECOMP_VERIFY: every function entry reports itself (the host's in-place checker, which runs
+ * sampled calls both natively and as the original code in Unicorn, from the game's real state) */
+#ifdef RECOMP_VERIFY
+extern void recomp_enter(Cpu *c, uint32_t addr);
+#define ENTER(c, a) recomp_enter(c, a)
+#else
+#define ENTER(c, a) ((void)0)
+#endif
+#define UNIMPL(c, a) do { recomp_unimplemented(c, a); return; } while (0)
+#endif

@@ -1,0 +1,3057 @@
+#include "gxm_soft.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <pthread.h>
+#include <stdlib.h>
+
+#include "vita_runtime.h"
+#include "../../memory/guest_memory.h"
+#include "xsdk/log.h"
+#ifdef GOW_GPU
+#include "../../graphics/xenos/gxm_gpu.h"
+#define GPU_ON() gxm_gpu_ready()
+#else
+#define GPU_ON() false
+#endif
+
+/* ---- palettes beside texture structures ---- */
+#define MAX_PALETTES 256
+static struct {
+	uint32_t texture, palette;
+} g_palettes[MAX_PALETTES];
+
+void gxm_soft_set_palette(uint32_t texture, uint32_t palette)
+{
+	int free_slot = -1;
+	for (int i = 0; i < MAX_PALETTES; ++i) {
+		if (g_palettes[i].texture == texture) {
+			g_palettes[i].palette = palette;
+			return;
+		}
+		if (free_slot < 0 && !g_palettes[i].texture)
+			free_slot = i;
+	}
+	if (free_slot >= 0) {
+		g_palettes[free_slot].texture = texture;
+		g_palettes[free_slot].palette = palette;
+	}
+}
+
+uint32_t gxm_soft_palette_of(uint32_t texture)
+{
+	for (int i = 0; i < MAX_PALETTES; ++i)
+		if (g_palettes[i].texture == texture)
+			return g_palettes[i].palette;
+	return 0;
+}
+
+/* one host depth buffer per depth surface, kept across scenes (a frame is drawn in several) */
+static struct {
+	uint32_t key, w, h;
+	float *z;
+} g_depths[8];
+
+void gxm_soft_begin_depth(GxmSoftState *s, uint32_t key, bool load, float background)
+{
+	s->depth_w = s->depth_h = 0;
+	s->depth = 0;
+	s->has_depth = key != 0;
+	if (!key || !s->target || !s->target_width || !s->target_height)
+		return;
+	if (GPU_ON())
+		return; /* the depth is eDRAM's (graphics/xenos/gxm_gpu.c) */
+	int slot = -1;
+	for (int i = 0; i < 8 && slot < 0; ++i)
+		if (g_depths[i].key == key)
+			slot = i;
+	for (int i = 0; i < 8 && slot < 0; ++i)
+		if (!g_depths[i].key)
+			slot = i;
+	if (slot < 0)
+		slot = 0;
+	uint32_t n = s->target_width * s->target_height;
+	bool fresh = g_depths[slot].key != key || g_depths[slot].w != s->target_width || g_depths[slot].h != s->target_height;
+	if (fresh) {
+		free(g_depths[slot].z);
+		g_depths[slot].z = malloc((size_t)n * sizeof(float));
+		g_depths[slot].key = g_depths[slot].z ? key : 0;
+		g_depths[slot].w = s->target_width;
+		g_depths[slot].h = s->target_height;
+		if (!g_depths[slot].z)
+			return;
+	}
+	if (fresh || !load)
+		for (uint32_t i = 0; i < n; ++i)
+			g_depths[slot].z[i] = background;
+	s->depth = g_depths[slot].z;
+	s->depth_w = s->target_width;
+	s->depth_h = s->target_height;
+}
+
+void gxm_soft_init(GxmSoftState *s)
+{
+	memset(s, 0, sizeof *s);
+	s->depth_func = 7; /* ALWAYS, writes on: the context's defaults */
+	s->depth_write = true;
+}
+
+static inline bool depth_pass(uint32_t func, float z, float d)
+{
+	switch (func) {
+	case 0: return false;
+	case 1: return z < d;
+	case 2: return z == d;
+	case 3: return z <= d;
+	case 4: return z > d;
+	case 5: return z != d;
+	case 6: return z >= d;
+	default: return true;
+	}
+}
+
+static float f32_of(uint32_t bits)
+{
+	float f;
+	memcpy(&f, &bits, 4);
+	return f;
+}
+
+static float f16_of(uint16_t h)
+{
+	uint32_t sign = (uint32_t)(h >> 15) << 31, exp = (h >> 10) & 31u, man = h & 0x3FFu, bits;
+	if (exp == 0) {
+		if (!man)
+			bits = sign;
+		else {
+			exp = 127 - 15 + 1;
+			while (!(man & 0x400u)) {
+				man <<= 1;
+				exp--;
+			}
+			bits = sign | (exp << 23) | ((man & 0x3FFu) << 13);
+		}
+	} else if (exp == 31) {
+		bits = sign | 0x7F800000u | (man << 13);
+	} else {
+		bits = sign | ((exp - 15 + 127) << 23) | (man << 13);
+	}
+	return f32_of(bits);
+}
+
+/* ---- programs: what the rasterizer needs to know of them ---- */
+static void param_name(uint32_t param, char *out, size_t size)
+{
+	uint32_t a = param + RD32(param);
+	size_t n = 0;
+	for (; n + 1 < size; ++n) {
+		uint8_t ch = RD8(a + (uint32_t)n);
+		if (!ch)
+			break;
+		out[n] = (char)(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+	}
+	out[n] = 0;
+}
+
+typedef struct {
+	int pos_reg, color_reg, uv_reg;  /* attribute resource indices, -1 absent */
+	int matrix, color_uniform;       /* uniform resource indices (in 32-bit words), -1 absent */
+	bool textured;
+	int alpha_test;                  /* fragment uniform resource index, -1 absent */
+	int frag_color, frag_alpha;      /* fragment uniforms: a constant colour (vec4) or alpha (x), -1 absent */
+	bool skinned;                    /* bone matrices (GoW's posandweight/indices/g_transforms) */
+	bool fog;                        /* a fragment program reading GoW's fog buffer (sfogsampler) */
+	int nparams;                     /* parameters the program declares */
+	int bones;                       /* g_transforms: 4x4 bone matrices, row-vector convention (v' = v B) */
+	int bone_idx_reg;                /* indices attribute: bone numbers (two used; posandweight.w weighs the first) */
+	int uv_xform;                    /* g_uvtransform: two rows of three, u' = row . (u, v, 1) */
+	int yuv[5];                      /* Bink's movie program: yscale, crc, cbc, adj, consta (resource + 1; 0 absent) */
+	bool model;                      /* a model's vertex program (posandweight or normal attributes) */
+	int normal_reg;                  /* the normal attribute */
+	int light_dir, light_color, ambient; /* GoW's lighting uniforms (words; the first light of the arrays) */
+	int material, emissive, specular;    /* g_materialcolor, g_emissive, g_specular (words), -1 absent */
+	int vcolor_x2;                       /* 1: input.vertexcolor, which GoW's programs take as min(2, 2 c.rgb),
+	                                      * min(1, c.a) (the PS2's scale in a normalized byte) */
+	int light_count;                     /* lights in g_lightdir / g_lightcolor (arrays of vec3, 4 words apart) */
+} ProgramInfo;
+
+static void inspect(uint32_t gxp, ProgramInfo *pi, bool fragment)
+{
+	if (!gxp || RD32(gxp) != 0x00505847u)
+		return;
+	uint32_t n = RD32(gxp + 0x24), base = gxp + 0x28 + RD32(gxp + 0x28);
+	char name[64];
+	pi->nparams = (int)n;
+	for (uint32_t i = 0; i < n; ++i) {
+		uint32_t p = base + 16u * i;
+		uint32_t category = RD16(p + 4) & 15u, array = RD32(p + 8), res = RD32(p + 12);
+		param_name(p, name, sizeof name);
+		if (fragment && category == 1) {
+			static const char *const yuv[5] = {"yscale", "crc", "cbc", "adj", "consta"};
+			bool hit = false;
+			for (int k = 0; k < 5; ++k)
+				if (!strcmp(name, yuv[k])) {
+					pi->yuv[k] = (int)res + 1;
+					hit = true;
+				}
+			if (hit)
+				continue;
+		}
+		if (!fragment && (strstr(name, "transforms") || strstr(name, "indices") || strstr(name, "andweight")))
+			pi->skinned = true;
+		if (!fragment && category == 0 && (strstr(name, "andweight") || strstr(name, "normal")))
+			pi->model = true;
+		if (!fragment && category == 0 && strstr(name, "normal")) {
+			pi->normal_reg = (int)res;
+			continue;
+		}
+		if (!fragment && category == 0 && strstr(name, "vertexcolor"))
+			pi->vcolor_x2 = 1;
+		if (!fragment && category == 1 && strstr(name, "g_materialcolor"))
+			pi->material = (int)res; /* also the colour uniform below (2D programs: the colour itself) */
+		if (!fragment && category == 1 && strstr(name, "g_emissive")) {
+			pi->emissive = (int)res;
+			continue;
+		}
+		if (!fragment && category == 1 && strstr(name, "g_specular")) {
+			pi->specular = (int)res;
+			continue;
+		}
+		if (!fragment && category == 1 && strstr(name, "g_lightdir")) {
+			pi->light_dir = (int)res;
+			pi->light_count = (int)(array ? array : 1);
+		}
+		if (!fragment && category == 1 && strstr(name, "g_lightcolor")) {
+			pi->light_color = (int)res;
+			continue;
+		}
+		if (!fragment && category == 1 && strstr(name, "g_ambient")) {
+			pi->ambient = (int)res;
+			continue;
+		}
+		if (!fragment && category == 1 && strstr(name, "g_transforms"))
+			pi->bones = (int)res;
+		if (!fragment && category == 1 && strstr(name, "uvtransform"))
+			pi->uv_xform = (int)res;
+		if (!fragment && category == 0 && strstr(name, "indices")) {
+			pi->bone_idx_reg = (int)res;
+			continue;
+		}
+		if (!fragment && category == 1 && (strstr(name, "uvtransform") || strstr(name, "g_transforms")))
+			continue;
+		if (!fragment && category == 1 && strstr(name, "alphatest")) {
+			pi->alpha_test = (int)res; /* gps_alphatest: the PS2's alpha test, for the fragment program */
+			continue;
+		}
+		if (!fragment && category == 0) {
+			if (strstr(name, "pos") && pi->pos_reg < 0)
+				pi->pos_reg = (int)res;
+			else if (strstr(name, "color") && pi->color_reg < 0)
+				pi->color_reg = (int)res;
+			else if ((strstr(name, "uv") || strstr(name, "tex")) && pi->uv_reg < 0)
+				pi->uv_reg = (int)res;
+		} else if (!fragment && category == 1) {
+			if (array == 4 && pi->matrix < 0 && (strstr(name, "proj") || strstr(name, "mvp") || strstr(name, "view")))
+				pi->matrix = (int)res;
+			else if (array == 1 && strstr(name, "color") && pi->color_uniform < 0)
+				pi->color_uniform = (int)res;
+		} else if (fragment && category == 2) {
+			if (strstr(name, "fog"))
+				pi->fog = true;
+			else
+				pi->textured = true;
+		} else if (category == 1 && strstr(name, "alphatest")) {
+			pi->alpha_test = (int)res; /* the fragment program's; or the vertex program's gps_alphatest */
+		} else if (fragment && category == 1 && strstr(name, "color") && !strstr(name, "fog") &&
+			pi->frag_color < 0) {
+			pi->frag_color = (int)res;
+		} else if (fragment && category == 1 && strstr(name, "alpha") && pi->frag_alpha < 0) {
+			pi->frag_alpha = (int)res;
+		}
+	}
+}
+
+/* inspecting a program reads its parameter names: done once per program, kept by address */
+#define INSPECT_CACHE 256
+static struct {
+	uint32_t gxp;
+	bool fragment;
+	ProgramInfo pi;
+} g_inspected[INSPECT_CACHE];
+
+static void inspect_cached(uint32_t gxp, ProgramInfo *pi, bool fragment)
+{
+	uint32_t slot = ((gxp >> 4) * 2654435761u) % INSPECT_CACHE;
+	for (uint32_t i = 0; i < INSPECT_CACHE; ++i) {
+		uint32_t k = (slot + i) % INSPECT_CACHE;
+		if (g_inspected[k].gxp == gxp && g_inspected[k].fragment == fragment) {
+			*pi = g_inspected[k].pi;
+			return;
+		}
+		if (!g_inspected[k].gxp) {
+			inspect(gxp, pi, fragment);
+			if (gxp) {
+				g_inspected[k].gxp = gxp;
+				g_inspected[k].fragment = fragment;
+				g_inspected[k].pi = *pi;
+			}
+			return;
+		}
+	}
+	inspect(gxp, pi, fragment);
+}
+
+/* ---- vertex fetch ---- */
+typedef struct {
+	float x, y, z, w;   /* clip space, then screen */
+	float r, g, b, a;
+	float u, v;
+	float X, Y, Z;      /* the GPU's: x, y (pixels) and the window depth, each times w (no divide) */
+} Vtx;
+
+/* attribute formats (SceGxmAttributeFormat): u8 s8 u16 s16 u8n s8n u16n s16n f16 f32 */
+static void fetch(uint32_t a, uint32_t format, uint32_t comps, float out[4])
+{
+	out[0] = out[1] = out[2] = 0.f;
+	out[3] = 1.f;
+	for (uint32_t i = 0; i < comps && i < 4; ++i) {
+		switch (format) {
+		case 0: out[i] = (float)RD8(a + i); break;
+		case 1: out[i] = (float)(int8_t)RD8(a + i); break;
+		case 2: out[i] = (float)RD16(a + 2 * i); break;
+		case 3: out[i] = (float)(int16_t)RD16(a + 2 * i); break;
+		case 4: out[i] = RD8(a + i) / 255.f; break;
+		case 5: out[i] = fmaxf((float)(int8_t)RD8(a + i) / 127.f, -1.f); break;
+		case 6: out[i] = RD16(a + 2 * i) / 65535.f; break;
+		case 7: out[i] = fmaxf((float)(int16_t)RD16(a + 2 * i) / 32767.f, -1.f); break;
+		case 8: out[i] = f16_of(RD16(a + 2 * i)); break;
+		default: out[i] = f32_of(RD32(a + 4 * i)); break;
+		}
+	}
+}
+
+static bool attr_of(uint32_t vp, int reg, uint32_t *stream, uint32_t *offset, uint32_t *format, uint32_t *comps)
+{
+	if (reg < 0)
+		return false;
+	uint32_t n = RD32(vp + 4);
+	for (uint32_t i = 0; i < n; ++i) {
+		uint32_t a = vp + 16 + i * 8u;
+		if (RD16(a + 6) == (uint32_t)reg) {
+			*stream = RD16(a);
+			*offset = RD16(a + 2);
+			*format = RD8(a + 4);
+			*comps = RD8(a + 5);
+			return true;
+		}
+	}
+	return false;
+}
+
+/* ---- textures ---- */
+static uint32_t tile_index(uint32_t x, uint32_t y, uint32_t w)
+{
+	/* 32x32-texel tiles, row-major inside and across */
+	uint32_t tiles_x = (w + 31u) / 32u;
+	return ((y / 32u) * tiles_x + x / 32u) * 1024u + (y % 32u) * 32u + (x % 32u);
+}
+
+/* swizzled textures: Morton (Z) order over the power-of-two padded size; y takes the even bits, x the odd ones, over
+ * the smaller side, and the larger side's remaining bits pick square blocks laid one after another */
+static uint32_t pow2_up(uint32_t v)
+{
+	uint32_t p = 1;
+	while (p < v)
+		p <<= 1;
+	return p;
+}
+
+static uint32_t swizzle_index(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+	uint32_t pw = pow2_up(w), ph = pow2_up(h), m = pw < ph ? pw : ph, i = 0;
+	for (uint32_t bit = 0; (1u << bit) < m; ++bit)
+		i |= ((y >> bit) & 1u) << (2 * bit) | ((x >> bit) & 1u) << (2 * bit + 1);
+	uint32_t blk = pw > ph ? x / m : y / m;
+	return blk * m * m + i;
+}
+
+static uint32_t rgba_from(uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t swizzle)
+{
+	/* pack as R | G<<8 | B<<16 | A<<24 from four components in memory order (byte 0 first) */
+	switch (swizzle) {
+	case 0x0: return x | y << 8 | z << 16 | w << 24;          /* ABGR: R G B A in memory */
+	case 0x1: return z | y << 8 | x << 16 | w << 24;          /* ARGB: B G R A */
+	case 0x2: return w | z << 8 | y << 16 | x << 24;          /* RGBA: A B G R */
+	case 0x3: return y | z << 8 | w << 16 | x << 24;          /* BGRA: A R G B */
+	case 0x4: return x | y << 8 | z << 16 | 0xFFu << 24;      /* 1BGR */
+	case 0x5: return z | y << 8 | x << 16 | 0xFFu << 24;      /* 1RGB */
+	default: return x | y << 8 | z << 16 | w << 24;
+	}
+}
+
+static uint32_t dxt_color(uint32_t block, int i, bool alpha1)
+{
+	uint16_t c0 = (uint16_t)RD16(block), c1 = (uint16_t)RD16(block + 2);
+	uint32_t bits = RD32(block + 4), idx = (bits >> (2 * i)) & 3u;
+	uint32_t r0 = (c0 >> 11) * 255u / 31u, g0 = ((c0 >> 5) & 63u) * 255u / 63u, b0 = (c0 & 31u) * 255u / 31u;
+	uint32_t r1 = (c1 >> 11) * 255u / 31u, g1 = ((c1 >> 5) & 63u) * 255u / 63u, b1 = (c1 & 31u) * 255u / 31u;
+	uint32_t r, g, b, a = 255;
+	if (idx == 0) { r = r0; g = g0; b = b0; }
+	else if (idx == 1) { r = r1; g = g1; b = b1; }
+	else if (c0 > c1 || !alpha1) {
+		uint32_t k0 = idx == 2 ? 2 : 1, k1 = 3 - k0;
+		r = (k0 * r0 + k1 * r1) / 3; g = (k0 * g0 + k1 * g1) / 3; b = (k0 * b0 + k1 * b1) / 3;
+	} else if (idx == 2) {
+		r = (r0 + r1) / 2; g = (g0 + g1) / 2; b = (b0 + b1) / 2;
+	} else {
+		r = g = b = 0; a = 0;
+	}
+	return r | g << 8 | b << 16 | a << 24;
+}
+
+static uint32_t texel(const uint32_t tex[4], uint32_t palette, uint32_t x, uint32_t y)
+{
+	uint32_t data = tex[0], format = tex[1], w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
+	uint32_t stride = tex[3] & 0xFFFFu, flags = tex[3] >> 16;
+	if (!w || !h || !data)
+		return 0xFFFFFFFFu;
+	x %= w;
+	y %= h;
+	uint32_t base = format & 0xFF000000u, swizzle = (format >> 12) & 0xFu;
+	bool swizzled = (flags & 8u) != 0;
+	bool tiled = (flags & 1u) != 0 || swizzled;
+	uint32_t aligned_w = (w + 7u) & ~7u;
+	uint32_t i = swizzled ? swizzle_index(x, y, w, h) : tiled ? tile_index(x, y, aligned_w) : 0;
+	switch (base) {
+	case 0x0C000000u: { /* U8U8U8U8 */
+		uint32_t a = data + (tiled ? i * 4u : (stride ? y * stride : y * aligned_w * 4u) + x * 4u);
+		return rgba_from(RD8(a), RD8(a + 1), RD8(a + 2), RD8(a + 3), swizzle);
+	}
+	case 0x95000000u: /* P8 */
+	case 0x94000000u: { /* P4 */
+		uint32_t idx;
+		if (base == 0x95000000u) {
+			idx = RD8(data + (tiled ? i : (stride ? y * stride : y * aligned_w) + x));
+		} else {
+			uint32_t t = tiled ? i : (stride ? y * stride * 2u : y * aligned_w) + x;
+			uint8_t b = RD8(data + t / 2u);
+			idx = (t & 1u) ? b >> 4 : b & 15u;
+		}
+		if (!palette)
+			return idx * 0x01010101u;
+		uint32_t p = palette + idx * 4u;
+		return rgba_from(RD8(p), RD8(p + 1), RD8(p + 2), RD8(p + 3), swizzle);
+	}
+	case 0x05000000u: { /* U5U6U5 */
+		uint32_t v = RD16(data + (tiled ? i * 2u : (stride ? y * stride : y * aligned_w * 2u) + x * 2u));
+		uint32_t r = (v >> 11) * 255u / 31u, g = ((v >> 5) & 63u) * 255u / 63u, b = (v & 31u) * 255u / 31u;
+		return (swizzle & 1u) ? (b | g << 8 | r << 16 | 0xFF000000u) : (r | g << 8 | b << 16 | 0xFF000000u);
+	}
+	case 0x01000000u: { /* U4U4U4U4 */
+		uint32_t v = RD16(data + (tiled ? i * 2u : (stride ? y * stride : y * aligned_w * 2u) + x * 2u));
+		uint32_t c0 = (v & 15u) * 17u, c1 = ((v >> 4) & 15u) * 17u, c2 = ((v >> 8) & 15u) * 17u, c3 = (v >> 12) * 17u;
+		return rgba_from(c0, c1, c2, c3, swizzle);
+	}
+	case 0x00000000u: { /* U8 */
+		uint32_t v = RD8(data + (tiled ? i : (stride ? y * stride : y * aligned_w) + x));
+		return swizzle == 0x1 ? 0x00FFFFFFu | v << 24 : v * 0x00010101u | 0xFF000000u;
+	}
+	case 0x85000000u: /* UBC1 */
+	case 0x86000000u: /* UBC2 */
+	case 0x87000000u: { /* UBC3 */
+		uint32_t bytes = base == 0x85000000u ? 8u : 16u, bx = x / 4u, by = y / 4u, bw = (w + 3u) / 4u;
+		uint32_t block = data + (swizzled ? swizzle_index(bx, by, bw, (h + 3u) / 4u) : by * bw + bx) * bytes;
+		int k = (int)((y % 4u) * 4u + x % 4u);
+		uint32_t col = dxt_color(base == 0x85000000u ? block : block + 8u, k, base == 0x85000000u);
+		if (base == 0x86000000u) {
+			uint64_t ab = RD64(block);
+			col = (col & 0x00FFFFFFu) | (uint32_t)(((ab >> (4 * k)) & 15u) * 17u) << 24;
+		} else if (base == 0x87000000u) {
+			uint32_t a0 = RD8(block), a1 = RD8(block + 1);
+			uint64_t bits = RD64(block) >> 16;
+			uint32_t ai = (uint32_t)(bits >> (3 * k)) & 7u, a;
+			if (ai == 0) a = a0;
+			else if (ai == 1) a = a1;
+			else if (a0 > a1) a = ((8 - ai) * a0 + (ai - 1) * a1) / 7;
+			else if (ai < 6) a = ((6 - ai) * a0 + (ai - 1) * a1) / 5;
+			else a = ai == 6 ? 0 : 255;
+			col = (col & 0x00FFFFFFu) | a << 24;
+		}
+		return col;
+	}
+	default: {
+		static uint32_t said[16];
+		bool seen = false;
+		for (int k = 0; k < 16; ++k)
+			if (said[k] == format) seen = true;
+		if (!seen) {
+			for (int k = 0; k < 16; ++k)
+				if (!said[k]) { said[k] = format; break; }
+			xsdk_log_write("vita: GXM: texture format 0x%08X not decoded (drawn white)", (unsigned)format);
+		}
+		return 0xFFFFFFFFu;
+	}
+	}
+}
+
+/* decoded textures: each (data, format, size, stride, palette) decoded once to host RGBA8 (R in the low byte) */
+#include <stdlib.h>
+#define TEX_CACHE 48
+static struct {
+	uint32_t key[5];
+	uint32_t *rgba;
+	uint32_t w, h;
+	uint64_t used;
+	uint32_t hash, frame; /* a sampled hash of the source data, checked once a frame */
+} g_tex_cache[TEX_CACHE];
+static uint32_t g_frame = 1;
+
+void gxm_soft_new_frame(void) { ++g_frame; }
+
+/* the source bytes of a texture (padded as laid out), for the content check */
+static uint32_t tex_bytes(const uint32_t tex[4])
+{
+	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16, base = tex[1] & 0xFF000000u, flags = tex[3] >> 16;
+	uint32_t stride = tex[3] & 0xFFFFu;
+	if (flags & 8u) {
+		w = pow2_up(w);
+		h = pow2_up(h);
+	} else if (flags & 1u) {
+		w = (w + 31u) & ~31u;
+		h = (h + 31u) & ~31u;
+	} else {
+		w = (w + 7u) & ~7u;
+	}
+	uint32_t bpp;
+	switch (base) {
+	case 0x85000000u: case 0x94000000u: bpp = 4; break;
+	case 0x86000000u: case 0x87000000u: case 0x95000000u: case 0x00000000u: bpp = 8; break;
+	case 0x01000000u: case 0x02000000u: case 0x05000000u: bpp = 16; break;
+	default: bpp = 32; break;
+	}
+	if (stride && !(flags & 9u))
+		return stride * h;
+	return w * h * bpp / 8u;
+}
+
+/* FNV over every 16th word of the data (and the palette): enough to see a texture still being loaded or rewritten */
+static uint32_t tex_hash(const uint32_t tex[4], uint32_t palette)
+{
+	uint32_t n = tex_bytes(tex), a = tex[0], h = 2166136261u;
+	if (!a || !n || !gow_guest_range_valid(a, n))
+		return 0;
+	for (uint32_t off = 0; off + 4u <= n; off += 64u)
+		h = (h ^ RD32(a + off)) * 16777619u;
+	h = (h ^ RD32(a + n - 4u)) * 16777619u;
+	if (palette && gow_guest_range_valid(palette, 1024))
+		for (uint32_t off = 0; off < 1024u; off += 16u)
+			h = (h ^ RD32(palette + off)) * 16777619u;
+	return h;
+}
+static uint64_t g_tex_clock;
+#ifdef GOW_GXM_TRACE
+#include <time.h>
+static uint64_t g_decode_ns, g_decode_px;
+#endif
+
+static const uint32_t *decoded(const uint32_t tex[4], uint32_t palette)
+{
+	uint32_t key[5] = {tex[0], tex[1], tex[2], tex[3], palette};
+	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
+	int victim = 0;
+	for (int i = 0; i < TEX_CACHE; ++i) {
+		if (g_tex_cache[i].rgba && !memcmp(g_tex_cache[i].key, key, sizeof key)) {
+			g_tex_cache[i].used = ++g_tex_clock;
+			if (g_tex_cache[i].frame == g_frame)
+				return g_tex_cache[i].rgba;
+			g_tex_cache[i].frame = g_frame;
+			uint32_t hash = tex_hash(tex, palette);
+			if (hash == g_tex_cache[i].hash)
+				return g_tex_cache[i].rgba;
+			/* the data changed since it was decoded (still loading, or rewritten): decode it again here */
+			static unsigned said;
+			if (said < 32u && !(tex[0] >= 0x21000000u && tex[0] < 0x24000000u)) { /* render targets change: quiet */
+				said++;
+				xsdk_log_write("vita: GXM: texture %08X (%ux%u, format %08X) changed: decoded again", (unsigned)tex[0],
+					(unsigned)w, (unsigned)h, (unsigned)tex[1]);
+			}
+			victim = i;
+			break;
+		}
+		if (g_tex_cache[i].used < g_tex_cache[victim].used)
+			victim = i;
+	}
+#ifdef GOW_GXM_TRACE
+	struct timespec dt0, dt1;
+	clock_gettime(CLOCK_MONOTONIC, &dt0);
+#endif
+	/* a budget for the decoded copies (the Xbox 360's host heap is small): the least recently used go first */
+	enum { TEX_BUDGET = 24u << 20 };
+	uint64_t need = (uint64_t)w * h * 4u, total = need;
+	for (int k = 0; k < TEX_CACHE; ++k)
+		if (g_tex_cache[k].rgba && k != victim)
+			total += (uint64_t)g_tex_cache[k].w * g_tex_cache[k].h * 4u;
+	while (total > TEX_BUDGET) {
+		int lru = -1;
+		for (int k = 0; k < TEX_CACHE; ++k)
+			if (g_tex_cache[k].rgba && k != victim && (lru < 0 || g_tex_cache[k].used < g_tex_cache[lru].used))
+				lru = k;
+		if (lru < 0)
+			break;
+		total -= (uint64_t)g_tex_cache[lru].w * g_tex_cache[lru].h * 4u;
+		free(g_tex_cache[lru].rgba);
+		g_tex_cache[lru].rgba = 0;
+		g_tex_cache[lru].used = 0;
+	}
+	uint32_t *rgba = malloc((size_t)need);
+	if (!rgba) {
+		/* out of host memory: drop every other decoded texture and try once more */
+		for (int k = 0; k < TEX_CACHE; ++k)
+			if (k != victim && g_tex_cache[k].rgba) {
+				free(g_tex_cache[k].rgba);
+				g_tex_cache[k].rgba = 0;
+				g_tex_cache[k].used = 0;
+			}
+		rgba = malloc((size_t)need);
+	}
+	if (!rgba) {
+		static unsigned said;
+		if (said++ < 8u)
+			xsdk_log_write("vita: GXM: no host memory to decode a %ux%u texture (drawn white)", (unsigned)w, (unsigned)h);
+		return 0;
+	}
+	for (uint32_t y = 0; y < h; ++y)
+		for (uint32_t x = 0; x < w; ++x)
+			rgba[y * w + x] = texel(tex, palette, x, y);
+#ifdef GOW_GXM_TRACE
+	if (getenv("GOW_DUMP_TEX")) {
+		char want[256];
+		snprintf(want, sizeof want, "%08X", (unsigned)tex[0]);
+		if (strstr(getenv("GOW_DUMP_TEX"), want) || !strcmp(getenv("GOW_DUMP_TEX"), "ALL")) {
+			char path[64];
+			snprintf(path, sizeof path, "tex_%08X_%08X.ppm", (unsigned)tex[0], (unsigned)tex[1]);
+			FILE *f = fopen(path, "wb");
+			if (f) {
+				fprintf(f, "P6 %u %u 255\n", w, h * 2u);
+				for (uint32_t i = 0; i < w * h; ++i) { fputc(rgba[i] & 255, f); fputc(rgba[i] >> 8 & 255, f); fputc(rgba[i] >> 16 & 255, f); }
+				for (uint32_t i = 0; i < w * h; ++i) { uint8_t a = (uint8_t)(rgba[i] >> 24); fputc(a, f); fputc(a, f); fputc(a, f); }
+				fclose(f);
+			}
+		}
+	}
+#endif
+	free(g_tex_cache[victim].rgba);
+	memcpy(g_tex_cache[victim].key, key, sizeof key);
+	g_tex_cache[victim].rgba = rgba;
+	g_tex_cache[victim].w = w;
+	g_tex_cache[victim].h = h;
+	g_tex_cache[victim].used = ++g_tex_clock;
+	g_tex_cache[victim].hash = tex_hash(tex, palette);
+	g_tex_cache[victim].frame = g_frame;
+#ifdef GOW_GXM_TRACE
+	{
+		static unsigned n;
+		if (++n % 64u == 0) {
+			uint64_t total = 0;
+			for (int k = 0; k < TEX_CACHE; ++k)
+				if (g_tex_cache[k].rgba)
+					total += (uint64_t)g_tex_cache[k].w * g_tex_cache[k].h * 4u;
+			fprintf(stderr, "texture cache: %llu KiB\n", (unsigned long long)(total >> 10));
+		}
+	}
+	clock_gettime(CLOCK_MONOTONIC, &dt1);
+	g_decode_ns += (uint64_t)(dt1.tv_sec - dt0.tv_sec) * 1000000000u + (uint64_t)dt1.tv_nsec - (uint64_t)dt0.tv_nsec;
+	g_decode_px += (uint64_t)w * h;
+#endif
+	return rgba;
+}
+
+/* a texture the game rewrites in place (a render target, streamed data) would go stale here: the key holds the
+ * address and layout only. The menu's textures are loaded once. */
+void gxm_soft_forget_textures(void)
+{
+	for (int i = 0; i < TEX_CACHE; ++i) {
+		free(g_tex_cache[i].rgba);
+		g_tex_cache[i].rgba = 0;
+		g_tex_cache[i].used = 0;
+	}
+}
+
+/* a scene drew into [lo, hi): textures read from there (render to texture) are decoded again on next use */
+void gxm_soft_forget_range(uint32_t lo, uint32_t hi)
+{
+	for (int i = 0; i < TEX_CACHE; ++i) {
+		if (!g_tex_cache[i].rgba)
+			continue;
+		uint32_t a = g_tex_cache[i].key[0];
+		if (a < hi && a + g_tex_cache[i].w * g_tex_cache[i].h * 4u > lo) {
+			free(g_tex_cache[i].rgba);
+			g_tex_cache[i].rgba = 0;
+			g_tex_cache[i].used = 0;
+		}
+	}
+}
+
+/* for graphics/xenos/gxm_gpu.c: the same decoding, into its upload buffer */
+bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *rgba)
+{
+	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
+	if (!tex[0] || !w || !h)
+		return false;
+	uint32_t base = tex[1] & 0xFF000000u, swz = (tex[1] >> 12) & 0xFu, flags = tex[3] >> 16, stride = tex[3] & 0xFFFFu;
+	if (base == 0u && swz != 1u && !(flags & 9u)) {
+		/* linear U8 (Bink's movie planes, rewritten every frame): a row at a time */
+		uint32_t pitch = stride ? stride : (w + 7u) & ~7u;
+		if (gow_guest_range_valid(tex[0], pitch * h)) {
+			for (uint32_t y = 0; y < h; ++y) {
+				const uint8_t *row = G(tex[0] + y * pitch);
+				uint32_t *out = rgba + y * w;
+				for (uint32_t x = 0; x < w; ++x)
+					out[x] = row[x] * 0x00010101u | 0xFF000000u;
+			}
+			return true;
+		}
+	}
+	for (uint32_t y = 0; y < h; ++y)
+		for (uint32_t x = 0; x < w; ++x)
+			rgba[y * w + x] = texel(tex, palette, x, y);
+	return true;
+}
+
+uint32_t gxm_soft_texture_hash(const uint32_t tex[4], uint32_t palette) { return tex_hash(tex, palette); }
+
+/* a Bink frame's three linear U8 planes in one texture of the luma's size: red luma, green Cr, blue Cb (the chroma
+ * planes at half size, each texel used for 2x2) */
+bool gxm_soft_decode_yuv(const uint32_t y[4], const uint32_t cr[4], const uint32_t cb[4], const float k[20],
+	uint32_t *rgba)
+{
+	uint32_t w = y[2] & 0xFFFFu, h = y[2] >> 16, cw = cr[2] & 0xFFFFu, ch = cr[2] >> 16;
+	uint32_t yp = (y[3] & 0xFFFFu) ? (y[3] & 0xFFFFu) : (w + 7u) & ~7u;
+	uint32_t crp = (cr[3] & 0xFFFFu) ? (cr[3] & 0xFFFFu) : (cw + 7u) & ~7u;
+	uint32_t cbp = (cb[3] & 0xFFFFu) ? (cb[3] & 0xFFFFu) : (cw + 7u) & ~7u;
+	if (!w || !h || !cw || !ch || !gow_guest_range_valid(y[0], yp * h) || !gow_guest_range_valid(cr[0], crp * ch) ||
+		!gow_guest_range_valid(cb[0], cbp * ch))
+		return false;
+	for (uint32_t row = 0; row < h; ++row) {
+		const uint8_t *ly = G(y[0] + row * yp);
+		uint32_t crow = row * ch / h;
+		const uint8_t *lr = G(cr[0] + crow * crp), *lb = G(cb[0] + crow * cbp);
+		uint32_t *out = rgba + row * w;
+		for (uint32_t x = 0; x < w; ++x) {
+			uint32_t cx = x * cw / w;
+			if (!k) {
+				out[x] = ly[x] | (uint32_t)lr[cx] << 8 | (uint32_t)lb[cx] << 16 | 0xFF000000u;
+				continue;
+			}
+			/* Bink's fragment program on the CPU: rgb = consta.rgb (y yscale + cr crc + cb cbc + adj), a consta.a (the
+			 * Android port's translation of it). Done on the GPU, the colours came out magenta on X360 Mobile. */
+			float fy = ly[x] * (1.f / 255.f), fr = lr[cx] * (1.f / 255.f), fb = lb[cx] * (1.f / 255.f);
+			uint32_t px = 0;
+			for (int c = 0; c < 3; ++c) {
+				float v = k[16 + c] * (fy * k[c] + fr * k[4 + c] + fb * k[8 + c] + k[12 + c]);
+				v = v < 0.f ? 0.f : v > 1.f ? 1.f : v;
+				px |= (uint32_t)(v * 255.f + 0.5f) << (8 * c);
+			}
+			float a = k[19] < 0.f ? 0.f : k[19] > 1.f ? 1.f : k[19];
+			out[x] = px | (uint32_t)(a * 255.f + 0.5f) << 24;
+		}
+	}
+	return true;
+}
+
+/* ---- rasterization ---- */
+#ifdef GOW_GXM_TRACE
+static uint64_t st_tri, st_tri_drawn, st_px[3], st_vtx_ns, st_tri_ns, st_vtx, st_skip[3];
+#include <time.h>
+static uint64_t st_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
+#define ST(x) x
+#else
+#define ST(x)
+#endif
+typedef struct {
+	GxmSoftState *s;
+	ProgramInfo vp, fp;
+	bool blend;
+	uint32_t blend_info;
+	float alpha_ref;
+	const uint32_t *rgba;  /* the bound texture, decoded (once per draw) */
+	uint32_t tw, th;
+	bool clamp;
+	float bonef[16][16];   /* g_transforms, read once per draw */
+	bool bones_loaded;
+	int band, nbands;      /* this thread draws the rows whose 8-row band is band (mod nbands) */
+	bool depth_only;       /* colour mask none: only the depth buffer is written (a depth pre-pass) */
+} DrawCtx;
+
+static uint8_t to8(float v)
+{
+	v = v < 0.f ? 0.f : v > 1.f ? 1.f : v;
+	return (uint8_t)(v * 255.f + 0.5f);
+}
+
+static inline uint32_t div255_(uint32_t x) { return (x + 1u + (x >> 8)) >> 8; }
+
+static inline uint32_t factor_i(uint32_t f, const uint32_t src[4], const uint32_t dst[4], int ch)
+{
+	switch (f) {
+	case 0: return 0;
+	case 1: return 255;
+	case 2: return src[ch];
+	case 3: return 255 - src[ch];
+	case 4: return src[3];
+	case 5: return 255 - src[3];
+	case 6: return dst[ch];
+	case 7: return 255 - dst[ch];
+	case 8: return dst[3];
+	case 9: return 255 - dst[3];
+	default: return 255;
+	}
+}
+
+static inline uint32_t blend_i(uint32_t func, uint32_t sf, uint32_t df, const uint32_t sc[4], const uint32_t dc[4], int ch)
+{
+	int a = (int)div255_(sc[ch] * factor_i(sf, sc, dc, ch)), b = (int)div255_(dc[ch] * factor_i(df, sc, dc, ch));
+	int r;
+	switch (func) {
+	case 2: r = a - b; break;
+	case 3: r = b - a; break;
+	case 4: r = (int)(sc[ch] < dc[ch] ? sc[ch] : dc[ch]); break;
+	case 5: r = (int)(sc[ch] > dc[ch] ? sc[ch] : dc[ch]); break;
+	default: r = a + b; break;
+	}
+	return r < 0 ? 0u : r > 255 ? 255u : (uint32_t)r;
+}
+
+/* one pixel of the general path, in integers: texel (nearest) times colour, alpha test, blend, colour mask */
+static void shade_pixel(DrawCtx *d, int x, int y, const float col[4], float u, float v)
+{
+	GxmSoftState *s = d->s;
+	uint32_t sc[4] = {to8(col[0]), to8(col[1]), to8(col[2]), to8(col[3])};
+	if (d->fp.textured) {
+		uint32_t t = 0xFFFFFFFFu;
+		if (d->rgba) {
+			int tx = (int)floorf(u * (float)d->tw), ty = (int)floorf(v * (float)d->th);
+			if (d->clamp) {
+				tx = tx < 0 ? 0 : tx >= (int)d->tw ? (int)d->tw - 1 : tx;
+				ty = ty < 0 ? 0 : ty >= (int)d->th ? (int)d->th - 1 : ty;
+			} else {
+				tx = ((tx % (int)d->tw) + (int)d->tw) % (int)d->tw;
+				ty = ((ty % (int)d->th) + (int)d->th) % (int)d->th;
+			}
+			t = d->rgba[(uint32_t)ty * d->tw + (uint32_t)tx];
+		}
+		sc[0] = div255_(sc[0] * (t & 255u));
+		sc[1] = div255_(sc[1] * ((t >> 8) & 255u));
+		sc[2] = div255_(sc[2] * ((t >> 16) & 255u));
+		sc[3] = div255_(sc[3] * (t >> 24));
+	}
+	if (d->fp.alpha_test >= 0 && (float)sc[3] <= d->alpha_ref * 255.f)
+		return;
+	uint8_t *p = G(s->target + ((uint32_t)y * s->target_stride + (uint32_t)x) * 4u);
+	uint32_t bi = d->blend_info, mask = d->blend ? bi & 0xFu : 0xFu;
+	if (d->blend) {
+		uint32_t dc[4] = {p[0], p[1], p[2], p[3]};
+		uint32_t cf = (bi >> 8) & 15u, af = (bi >> 12) & 15u, cs = (bi >> 16) & 15u, cd = (bi >> 20) & 15u;
+		uint32_t as = (bi >> 24) & 15u, ad = (bi >> 28) & 15u;
+		uint32_t out[4];
+		for (int k = 0; k < 3; ++k)
+			out[k] = cf ? blend_i(cf, cs, cd, sc, dc, k) : sc[k];
+		out[3] = af ? blend_i(af, as, ad, sc, dc, 3) : sc[3];
+		memcpy(sc, out, sizeof out);
+	}
+	/* mask bits: R G B A as 1 2 4 8 (SceGxmColorMask: A 1, B 2? the low nibble all set is the usual case) */
+	if (mask == 0xFu) {
+		p[0] = (uint8_t)sc[0];
+		p[1] = (uint8_t)sc[1];
+		p[2] = (uint8_t)sc[2];
+		p[3] = (uint8_t)sc[3];
+	} else {
+		if (mask & 8u) p[0] = (uint8_t)sc[0];
+		if (mask & 4u) p[1] = (uint8_t)sc[1];
+		if (mask & 2u) p[2] = (uint8_t)sc[2];
+		if (mask & 1u) p[3] = (uint8_t)sc[3];
+	}
+}
+
+/* x / 255 for 0 <= x < 65535, exactly as the integer division */
+static inline uint32_t div255(uint32_t x) { return (x + 1u + (x >> 8)) >> 8; }
+
+/* the pixels of a row a triangle may cover: each edge value is v0 + k * dx at x0 + k; the span is widened by one on
+ * each side, so the per-pixel test still decides (same coverage as testing the whole box, a fraction of the work) */
+static bool row_span(const float v0[3], const float dx[3], int n, int *k0, int *k1)
+{
+	float lo = 0.f, hi = (float)(n - 1);
+	for (int e = 0; e < 3; ++e) {
+		if (dx[e] > 0.f) {
+			float k = -v0[e] / dx[e];
+			if (k > lo) lo = k;
+		} else if (dx[e] < 0.f) {
+			float k = -v0[e] / dx[e];
+			if (k < hi) hi = k;
+		} else if (v0[e] < 0.f) {
+			return false;
+		}
+	}
+	if (!(lo <= hi + 2.f))
+		return false;
+	int a = (int)floorf(lo) - 1, b = (int)ceilf(hi) + 1;
+	*k0 = a < 0 ? 0 : a;
+	*k1 = b > n - 1 ? n - 1 : b;
+	return *k0 <= *k1;
+}
+
+static inline bool ztest_px(float *zp, float z, uint32_t func, bool write)
+{
+	if (!depth_pass(func, z, *zp))
+		return false;
+	if (write)
+		*zp = z;
+	return true;
+}
+
+/* blend factor pairs the fast kernel knows (src, dst): 0 replace, 1 premultiplied, 2 alpha, 3 add, 4 zero */
+static int fast_mode(uint32_t src, uint32_t dst)
+{
+	if (src == 1u && dst == 0u) return 0;
+	if (src == 1u && dst == 5u) return 1;
+	if (src == 4u && dst == 5u) return 2;
+	if (src == 1u && dst == 1u) return 3;
+	if (src == 0u && dst == 0u) return 4;
+	return -1;
+}
+
+static void triangle(DrawCtx *d, const Vtx *a, const Vtx *b, const Vtx *c)
+{
+	GxmSoftState *s = d->s;
+	if (!(a->w > 1e-5f) || !(b->w > 1e-5f) || !(c->w > 1e-5f))
+		return; /* behind the camera (no clipping here): it would cover the screen with garbage */
+	float area = (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
+	if (fabsf(area) < 1e-6f)
+		return;
+	if (s->cull == 1 && area > 0)
+		return; /* SCE_GXM_CULL_CW */
+	if (s->cull == 2 && area < 0)
+		return; /* SCE_GXM_CULL_CCW */
+	int x0 = (int)floorf(fminf(a->x, fminf(b->x, c->x))), x1 = (int)ceilf(fmaxf(a->x, fmaxf(b->x, c->x)));
+	int y0 = (int)floorf(fminf(a->y, fminf(b->y, c->y))), y1 = (int)ceilf(fmaxf(a->y, fmaxf(b->y, c->y)));
+	if (x0 < (int)s->clip_x0) x0 = (int)s->clip_x0;
+	if (y0 < (int)s->clip_y0) y0 = (int)s->clip_y0;
+	if (x1 > (int)s->clip_x1) x1 = (int)s->clip_x1;
+	if (y1 > (int)s->clip_y1) y1 = (int)s->clip_y1;
+	if (x1 > (int)s->target_width) x1 = (int)s->target_width;
+	if (y1 > (int)s->target_height) y1 = (int)s->target_height;
+	if (x0 >= x1 || y0 >= y1)
+		return;
+	ST(st_tri_drawn++);
+	float inv = 1.f / area;
+	/* perspective-correct: interpolate attribute/w and 1/w */
+	float iwa = 1.f / a->w, iwb = 1.f / b->w, iwc = 1.f / c->w;
+	/* edge functions, stepped incrementally along a row */
+	float e0dx = -(c->y - b->y) * inv, e1dx = -(a->y - c->y) * inv;
+	float edx[3] = {e0dx, e1dx, -e0dx - e1dx};
+	bool same_color = a->r == b->r && b->r == c->r && a->g == b->g && b->g == c->g && a->b == b->b &&
+		b->b == c->b && a->a == b->a && b->a == c->a;
+	uint32_t bi = d->blend_info;
+	bool alpha_blend = d->blend && ((bi >> 8) & 15u) == 1u && ((bi >> 16) & 15u) == 4u && ((bi >> 20) & 15u) == 5u;
+	/* integer paths: one colour on all vertices, no alpha test, no blending or the usual alpha blend */
+	bool flat = !d->fp.textured && d->fp.alpha_test < 0 && same_color && (!d->blend || alpha_blend);
+	const uint32_t *rgba = d->rgba;
+	uint32_t tw = d->tw, th = d->th;
+	/* the menu's common case: a textured 2D sprite (the same w everywhere): affine texture coordinates, texels from
+	 * the decoded cache */
+	bool sprite = rgba && tw && th && d->fp.alpha_test < 0 && (!d->blend || alpha_blend) && a->w == b->w &&
+		b->w == c->w && same_color;
+	uint32_t cr = to8(a->r), cg = to8(a->g), cb = to8(a->b), ca = to8(a->a);
+	bool white = cr == 255u && cg == 255u && cb == 255u && ca == 255u;
+	int n = x1 - x0;
+	/* depth: screen z is linear on screen (barycentric), tested and written per pixel when the scene has a buffer */
+	bool ztest = s->depth && s->depth_w == s->target_width && s->depth_h == s->target_height &&
+		(s->depth_func != 7 || s->depth_write);
+	float za = a->z, zb = b->z, zc = c->z;
+	if (s->viewport_set && s->vp_zs != 0.f) {
+		za = za * s->vp_zs + s->vp_zo;
+		zb = zb * s->vp_zs + s->vp_zo;
+		zc = zc * s->vp_zs + s->vp_zo;
+	}
+	uint32_t zfunc = s->depth_func;
+	bool zwrite = s->depth_write;
+	/* u, v in texels: linear in x along a row (u = cu + w0 (au - cu) + w1 (bu - cu)) */
+	float ftw = (float)tw, fth = (float)th;
+	float dUdx = (e0dx * (a->u - c->u) + e1dx * (b->u - c->u)) * ftw;
+	float dVdx = (e0dx * (a->v - c->v) + e1dx * (b->v - c->v)) * fth;
+	/* the general case's fast kernel: perspective-correct, nearest texel, blending as GoW uses it */
+	int fast = -1, fast_a = -1;
+	uint32_t cmask = d->blend ? bi & 0xFu : 0xFu;
+	bool write_alpha = (cmask & 1u) != 0;
+	if (d->fp.alpha_test < 0 && (!d->fp.textured || rgba) && (cmask == 0xFu || cmask == 0xEu)) {
+		uint32_t cf = (bi >> 8) & 15u, af = (bi >> 12) & 15u, cs = (bi >> 16) & 15u, cd = (bi >> 20) & 15u;
+		uint32_t as = (bi >> 24) & 15u, ad = (bi >> 28) & 15u;
+		if (!d->blend) {
+			fast = fast_a = 0;
+		} else if (cf == 1u && (af == 1u || !write_alpha)) {
+			fast = fast_mode(cs, cd);
+			fast_a = write_alpha ? fast_mode(as, ad) : 0;
+			if (fast_a < 0)
+				fast = -1;
+		}
+	}
+	float q[7][3], qd[7];
+	{
+		const Vtx *vv[3] = {a, b, c};
+		float iw3[3] = {iwa, iwb, iwc};
+		for (int i = 0; i < 3; ++i) {
+			q[0][i] = iw3[i];
+			q[1][i] = vv[i]->r * iw3[i];
+			q[2][i] = vv[i]->g * iw3[i];
+			q[3][i] = vv[i]->b * iw3[i];
+			q[4][i] = vv[i]->a * iw3[i];
+			q[5][i] = vv[i]->u * iw3[i];
+			q[6][i] = vv[i]->v * iw3[i];
+		}
+		for (int k = 0; k < 7; ++k)
+			qd[k] = e0dx * (q[k][0] - q[k][2]) + e1dx * (q[k][1] - q[k][2]);
+	}
+	bool pow2 = tw && th && !(tw & (tw - 1)) && !(th & (th - 1));
+	float utw = (float)tw, vth = (float)th;
+	for (int y = y0; y < y1; ++y) {
+		if (d->nbands > 1 && ((y >> 3) % d->nbands) != d->band)
+			continue;
+		float py = (float)y + 0.5f, px = (float)x0 + 0.5f;
+		float w0 = ((b->x - px) * (c->y - py) - (c->x - px) * (b->y - py)) * inv;
+		float w1 = ((c->x - px) * (a->y - py) - (a->x - px) * (c->y - py)) * inv;
+		float v0[3] = {w0, w1, 1.f - w0 - w1};
+		int k0, k1;
+		if (!row_span(v0, edx, n, &k0, &k1))
+			continue;
+		w0 += (float)k0 * e0dx;
+		w1 += (float)k0 * e1dx;
+		uint8_t *row = G(s->target + (uint32_t)y * s->target_stride * 4u);
+		float *zrow = ztest ? s->depth + (uint32_t)y * s->depth_w : 0;
+#define ZTEST(x_, w0_, w1_)                                                                                    \
+		((!zrow || ztest_px(zrow + (x_), zc + (w0_) * (za - zc) + (w1_) * (zb - zc), zfunc, zwrite)) && !d->depth_only)
+		ST(st_px[flat ? 0 : sprite ? 1 : 2] += (uint64_t)(k1 - k0 + 1));
+		if (flat) {
+			uint32_t ia = 255u - ca, pr = cr * ca, pg = cg * ca, pb = cb * ca, pa = ca * ca;
+			for (int x = x0 + k0; x <= x0 + k1; ++x, w0 += e0dx, w1 += e1dx) {
+				float w2 = 1.f - w0 - w1;
+				if (w0 < 0.f || w1 < 0.f || w2 < 0.f || !ZTEST(x, w0, w1))
+					continue;
+				uint8_t *p = row + (uint32_t)x * 4u;
+				if (!alpha_blend || ca == 255u) {
+					p[0] = (uint8_t)cr;
+					p[1] = (uint8_t)cg;
+					p[2] = (uint8_t)cb;
+					p[3] = (uint8_t)ca;
+				} else if (ca) {
+					p[0] = (uint8_t)div255(pr + p[0] * ia);
+					p[1] = (uint8_t)div255(pg + p[1] * ia);
+					p[2] = (uint8_t)div255(pb + p[2] * ia);
+					p[3] = (uint8_t)div255(pa + p[3] * ia);
+				}
+			}
+			continue;
+		}
+		if (sprite) {
+			float U = (c->u + w0 * (a->u - c->u) + w1 * (b->u - c->u)) * ftw;
+			float V = (c->v + w0 * (a->v - c->v) + w1 * (b->v - c->v)) * fth;
+			for (int x = x0 + k0; x <= x0 + k1; ++x, w0 += e0dx, w1 += e1dx, U += dUdx, V += dVdx) {
+				float w2 = 1.f - w0 - w1;
+				if (w0 < 0.f || w1 < 0.f || w2 < 0.f || !ZTEST(x, w0, w1))
+					continue;
+				int tx = (int)U, ty = (int)V;
+				tx = tx < 0 ? 0 : tx >= (int)tw ? (int)tw - 1 : tx;
+				ty = ty < 0 ? 0 : ty >= (int)th ? (int)th - 1 : ty;
+				uint32_t t = rgba[(uint32_t)ty * tw + (uint32_t)tx];
+				uint32_t sr = t & 255u, sg = (t >> 8) & 255u, sb = (t >> 16) & 255u, sa = t >> 24;
+				if (!white) {
+					sr = div255(sr * cr);
+					sg = div255(sg * cg);
+					sb = div255(sb * cb);
+					sa = div255(sa * ca);
+				}
+				uint8_t *p = row + (uint32_t)x * 4u;
+				if (alpha_blend && sa != 255u) {
+					if (!sa)
+						continue;
+					uint32_t ia = 255u - sa;
+					p[0] = (uint8_t)div255(sr * sa + p[0] * ia);
+					p[1] = (uint8_t)div255(sg * sa + p[1] * ia);
+					p[2] = (uint8_t)div255(sb * sa + p[2] * ia);
+					p[3] = (uint8_t)div255(sa * sa + p[3] * ia);
+				} else {
+					p[0] = (uint8_t)sr;
+					p[1] = (uint8_t)sg;
+					p[2] = (uint8_t)sb;
+					p[3] = (uint8_t)sa;
+				}
+			}
+			continue;
+		}
+		if (fast >= 0) {
+			/* attribute / w and 1 / w are linear on screen: stepped along the row, one reciprocal a pixel */
+			float W = q[0][2] + w0 * (q[0][0] - q[0][2]) + w1 * (q[0][1] - q[0][2]);
+			float A[7];
+			for (int k = 0; k < 7; ++k)
+				A[k] = q[k][2] + w0 * (q[k][0] - q[k][2]) + w1 * (q[k][1] - q[k][2]);
+			for (int x = x0 + k0; x <= x0 + k1; ++x, w0 += e0dx, w1 += e1dx) {
+				float w2 = 1.f - w0 - w1;
+				if (w0 < 0.f || w1 < 0.f || w2 < 0.f || !ZTEST(x, w0, w1)) {
+					W += qd[0];
+					for (int k = 1; k < 7; ++k)
+						A[k] += qd[k];
+					continue;
+				}
+				float rw = 255.f / W;
+				int sr = (int)(A[1] * rw + 0.5f), sg = (int)(A[2] * rw + 0.5f), sb = (int)(A[3] * rw + 0.5f);
+				int sa = (int)(A[4] * rw + 0.5f);
+				sr = sr < 0 ? 0 : sr > 255 ? 255 : sr;
+				sg = sg < 0 ? 0 : sg > 255 ? 255 : sg;
+				sb = sb < 0 ? 0 : sb > 255 ? 255 : sb;
+				sa = sa < 0 ? 0 : sa > 255 ? 255 : sa;
+				if (rgba) {
+					float r1 = rw * (1.f / 255.f);
+					float tu = A[5] * r1 * utw, tv = A[6] * r1 * vth;
+					int tx = (int)(tu + 65536.f) - 65536, ty = (int)(tv + 65536.f) - 65536;
+					if (d->clamp) {
+						tx = tx < 0 ? 0 : tx >= (int)tw ? (int)tw - 1 : tx;
+						ty = ty < 0 ? 0 : ty >= (int)th ? (int)th - 1 : ty;
+					} else if (pow2) {
+						tx &= (int)tw - 1;
+						ty &= (int)th - 1;
+					} else {
+						tx = ((tx % (int)tw) + (int)tw) % (int)tw;
+						ty = ((ty % (int)th) + (int)th) % (int)th;
+					}
+					uint32_t t = rgba[(uint32_t)ty * tw + (uint32_t)tx];
+					sr = (int)div255((uint32_t)sr * (t & 255u));
+					sg = (int)div255((uint32_t)sg * ((t >> 8) & 255u));
+					sb = (int)div255((uint32_t)sb * ((t >> 16) & 255u));
+					sa = (int)div255((uint32_t)sa * (t >> 24));
+				}
+				uint8_t *px = row + (uint32_t)x * 4u;
+				uint32_t o[4];
+				uint32_t sv[4] = {(uint32_t)sr, (uint32_t)sg, (uint32_t)sb, (uint32_t)sa};
+				uint32_t ia = 255u - (uint32_t)sa;
+				for (int k = 0; k < 4; ++k) {
+					uint32_t dv = px[k], v;
+					switch (k < 3 ? fast : fast_a) {
+					case 4: v = 0; break;                                     /* ZERO, ZERO */
+					case 1: v = sv[k] + div255(dv * ia); break;               /* ONE, 1 - SRC_ALPHA */
+					case 2: v = div255(sv[k] * (uint32_t)sa + dv * ia); break; /* SRC_ALPHA, 1 - SRC_ALPHA */
+					case 3: v = sv[k] + dv; break;                            /* ONE, ONE */
+					default: v = sv[k]; break;                                /* replace */
+					}
+					o[k] = v > 255u ? 255u : v;
+				}
+				px[0] = (uint8_t)o[0];
+				px[1] = (uint8_t)o[1];
+				px[2] = (uint8_t)o[2];
+				if (write_alpha)
+					px[3] = (uint8_t)o[3];
+				W += qd[0];
+				for (int k = 1; k < 7; ++k)
+					A[k] += qd[k];
+			}
+			continue;
+		}
+		for (int x = x0 + k0; x <= x0 + k1; ++x, w0 += e0dx, w1 += e1dx) {
+			float w2 = 1.f - w0 - w1;
+			if (w0 < 0.f || w1 < 0.f || w2 < 0.f || !ZTEST(x, w0, w1))
+				continue;
+			float riw = 1.f / (w0 * iwa + w1 * iwb + w2 * iwc);
+			float k0w = w0 * iwa * riw, k1w = w1 * iwb * riw, k2w = w2 * iwc * riw;
+			float col[4] = {k0w * a->r + k1w * b->r + k2w * c->r, k0w * a->g + k1w * b->g + k2w * c->g,
+				k0w * a->b + k1w * b->b + k2w * c->b, k0w * a->a + k1w * b->a + k2w * c->a};
+			shade_pixel(d, x, y, col, k0w * a->u + k1w * b->u + k2w * c->u, k0w * a->v + k1w * b->v + k2w * c->v);
+		}
+	}
+}
+
+#undef ZTEST
+/* vertex programs whose colours are in the PS2's scale (0x80 is 1.0; GoW's particles keep them so, and their
+ * programs divide). Known by a value over 1.5 in any vertex, then kept: decided vertex by vertex, a particle fading
+ * out (all its values small) was taken at the Vita's scale and drawn as a white, nearly opaque cloud (the blotch that
+ * followed Kratos's blades). */
+static uint32_t g_ps2col[256];
+static bool ps2col_known(uint32_t vp)
+{
+	uint32_t i = (vp >> 4) * 2654435761u >> 24;
+	for (int k = 0; k < 256; ++k, i = (i + 1u) & 255u) {
+		if (g_ps2col[i] == vp)
+			return true;
+		if (!g_ps2col[i])
+			return false;
+	}
+	return false;
+}
+static void ps2col_mark(uint32_t vp)
+{
+	uint32_t i = (vp >> 4) * 2654435761u >> 24;
+	for (int k = 0; k < 255; ++k, i = (i + 1u) & 255u) {
+		if (g_ps2col[i] == vp)
+			return;
+		if (!g_ps2col[i]) {
+			g_ps2col[i] = vp;
+			xsdk_log_write("vita: vertex program %08X: colours in the PS2 scale", (unsigned)vp);
+			return;
+		}
+	}
+}
+
+static bool vertex_compute(DrawCtx *d, uint32_t vp, uint32_t index, const float m[16], const float ucol[4], Vtx *o)
+{
+	GxmSoftState *s = d->s;
+	uint32_t stream, offset, format, comps;
+	float p[4] = {0, 0, 0, 1}, col[4] = {1, 1, 1, 1}, uv[4] = {0, 0, 0, 0};
+	uint32_t nstreams = RD32(vp + 8);
+	if (!attr_of(vp, d->vp.pos_reg, &stream, &offset, &format, &comps) || stream >= nstreams)
+		return false;
+	uint32_t stride = RD16(vp + 16 + 16u * 8u + stream * 4u);
+	fetch(s->streams[stream] + index * stride + offset, format, comps, p);
+	if (comps < 4)
+		p[3] = 1.f;
+	bool flat_z = comps < 3; /* x, y only: a screen pass (clears); its z is the far plane */
+	if (attr_of(vp, d->vp.color_reg, &stream, &offset, &format, &comps) && stream < nstreams) {
+		stride = RD16(vp + 16 + 16u * 8u + stream * 4u);
+		fetch(s->streams[stream] + index * stride + offset, format, comps, col);
+		if (comps < 4)
+			col[3] = 1.f;
+	}
+	if (attr_of(vp, d->vp.uv_reg, &stream, &offset, &format, &comps) && stream < nstreams) {
+		stride = RD16(vp + 16 + 16u * 8u + stream * 4u);
+		fetch(s->streams[stream] + index * stride + offset, format, comps, uv);
+	}
+	/* colours in the PS2's scale (0x80 is 1.0; GoW's particles keep them so, and their vertex programs divide) */
+	bool ps2 = ps2col_known(vp);
+	if (!ps2 && (col[0] > 1.5f || col[1] > 1.5f || col[2] > 1.5f || col[3] > 1.5f)) {
+		ps2col_mark(vp);
+		ps2 = true;
+	}
+	if (ps2) {
+		/* most of GoW's programs reading input.color (the Android port's translations): rgb / 128, alpha / 255 */
+		for (int k = 0; k < 3; ++k)
+			col[k] *= 1.f / 128.f;
+		col[3] *= 1.f / 255.f;
+	}
+	for (int k = 0; k < 4; ++k)
+		col[k] *= ucol[k];
+	if (d->vp.vcolor_x2 && !ps2) {
+		/* GoW's programs with input.vertexcolor (a normalized byte at the PS2's scale): rgb min(2, 2 c), a min(1, c)
+		 * (the Android port's translations of them) */
+		for (int k = 0; k < 3; ++k)
+			col[k] = fminf(2.f * col[k], 2.f);
+		col[3] = fminf(col[3], 1.f);
+	}
+	float cx = p[0], cy = p[1], cz = p[2], cw = p[3];
+	if (d->vp.bones >= 0 && s->vertex_uniforms) {
+		/* GoW's vertex programs: up to two bones (weights w, 1 - w), then the projection, all as row vectors */
+		float bi[4] = {0, 0, 0, 0}, w = 1.f;
+		if (attr_of(vp, d->vp.bone_idx_reg, &stream, &offset, &format, &comps) && stream < nstreams) {
+			stride = RD16(vp + 16 + 16u * 8u + stream * 4u);
+			fetch(s->streams[stream] + index * stride + offset, format, comps, bi);
+			w = p[3];
+		}
+		float v[4] = {0, 0, 0, 0}, in[4] = {p[0], p[1], p[2], 1.f};
+		for (int b = 0; b < 2; ++b) {
+			float wb = b ? 1.f - w : w;
+			if (wb == 0.f)
+				continue;
+			const float *B = d->bonef[(uint32_t)bi[b] & 15u];
+			for (int j = 0; j < 4; ++j)
+				v[j] += wb * (in[0] * B[j] + in[1] * B[4 + j] + in[2] * B[8 + j] + in[3] * B[12 + j]);
+		}
+		float out[4] = {v[0], v[1], v[2], v[3]};
+		if (m)
+			for (int j = 0; j < 4; ++j)
+				out[j] = v[0] * m[j] + v[1] * m[4 + j] + v[2] * m[8 + j] + v[3] * m[12 + j];
+		cx = out[0];
+		cy = out[1];
+		cz = out[2];
+		cw = out[3];
+		if (d->vp.uv_xform >= 0) {
+			uint32_t U = s->vertex_uniforms + (uint32_t)d->vp.uv_xform * 4u;
+			float u = uv[0], vv = uv[1];
+			uv[0] = u * f32_of(RD32(U)) + vv * f32_of(RD32(U + 4)) + f32_of(RD32(U + 8));
+			uv[1] = u * f32_of(RD32(U + 12)) + vv * f32_of(RD32(U + 16)) + f32_of(RD32(U + 20));
+		}
+		m = 0;
+	}
+	if (m) {
+		/* row-major rows: out[i] = dot(row i, p) */
+		cx = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3] * p[3];
+		cy = m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7] * p[3];
+		cz = m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11] * p[3];
+		cw = m[12] * p[0] + m[13] * p[1] + m[14] * p[2] + m[15] * p[3];
+	}
+	if (fabsf(cw) < 1e-8f)
+		cw = 1e-8f;
+	float nx = cx / cw, ny = cy / cw;
+	float xs = s->viewport_set ? s->vp_xs : (float)s->target_width * 0.5f;
+	float xo = s->viewport_set ? s->vp_xo : (float)s->target_width * 0.5f;
+	float ys = s->viewport_set ? s->vp_ys : -(float)s->target_height * 0.5f;
+	float yo = s->viewport_set ? s->vp_yo : (float)s->target_height * 0.5f;
+	o->x = nx * xs + xo;
+	o->y = ny * ys + yo;
+	bool flat = flat_z && !m && d->vp.bones < 0;
+	o->z = flat ? 1.f : cz / cw;
+	o->w = cw;
+	{
+		/* the GPU's form: the viewport applied without the divide, so Xenos clips and interpolates in perspective */
+		bool vz = s->viewport_set && s->vp_zs != 0.f;
+		float zs = vz ? s->vp_zs : 1.f, zo = vz ? s->vp_zo : 0.f;
+		o->X = cx * xs + xo * cw;
+		o->Y = cy * ys + yo * cw;
+		if (flat) {
+			float wz = zs + zo;
+			o->Z = (wz > 0.999999f ? 0.999999f : wz < 0.f ? 0.f : wz) * cw;
+		} else {
+			o->Z = cz * zs + zo * cw;
+		}
+	}
+	/* a fragment program with no parameters writes the vertex colour; with a source factor of ONE (GoW's additive and
+	 * premultiplied particles) it is the colour times its alpha, which fades the particle out at its edges */
+	if (d->fp.nparams == 0 && d->blend && ((d->blend_info >> 16) & 15u) == 1u) {
+		col[0] *= col[3];
+		col[1] *= col[3];
+		col[2] *= col[3];
+	}
+	o->r = col[0];
+	o->g = col[1];
+	o->b = col[2];
+	o->a = col[3];
+	o->u = uv[0];
+	o->v = uv[1];
+	return true;
+}
+
+/* each vertex of a draw is transformed once: triangles share vertices (about three uses each in a mesh) */
+enum { VCACHE = 65536 };
+static Vtx g_vcache[VCACHE];
+static uint32_t g_vstamp[VCACHE], g_vgen;
+static bool g_vok[VCACHE];
+
+static bool vertex(DrawCtx *d, uint32_t vp, uint32_t index, const float m[16], const float ucol[4], Vtx *o)
+{
+	if (index >= VCACHE)
+		return vertex_compute(d, vp, index, m, ucol, o);
+	if (g_vstamp[index] != g_vgen) {
+		g_vstamp[index] = g_vgen;
+		g_vok[index] = vertex_compute(d, vp, index, m, ucol, &g_vcache[index]);
+	}
+	*o = g_vcache[index];
+	return g_vok[index];
+}
+
+/* ---- Xbox 360 button icons in place of the PlayStation ones ----
+ * GoW draws a button icon as three small meshes in one spot: a dark disc, a gloss layer (textured), then the white
+ * symbol, whose index count tells which one it is. The disc and gloss are held back; at the symbol, an Xbox button
+ * (coloured disc, white letter) is drawn in their place. A symbol not known yet keeps its own look and is logged. */
+static const uint8_t g_glyph5x7[4][7] = {
+	{0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, /* A */
+	{0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}, /* B */
+	{0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, /* X */
+	{0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}, /* Y */
+};
+static const uint32_t g_button_rgb[4] = {0x2EB82E, 0xD82A2A, 0x2A6FE0, 0xE8B60C}; /* A green, B red, X blue, Y yellow */
+
+static struct {
+	bool held;
+	float x0, y0, x1, y1;
+	uint32_t target;
+} g_icon;
+
+static void put_px(GxmSoftState *s, int x, int y, uint32_t rgb, uint32_t a)
+{
+	if (x < (int)s->clip_x0 || y < (int)s->clip_y0 || x >= (int)s->clip_x1 || y >= (int)s->clip_y1 ||
+		x >= (int)s->target_width || y >= (int)s->target_height || !a)
+		return;
+	uint8_t *p = G(s->target + ((uint32_t)y * s->target_stride + (uint32_t)x) * 4u);
+	uint32_t ia = 255u - a, c[3] = {rgb >> 16 & 255u, rgb >> 8 & 255u, rgb & 255u};
+	for (int k = 0; k < 3; ++k)
+		p[k] = (uint8_t)div255(c[k] * a + p[k] * ia);
+}
+
+/* the same button as an image, size x size, 0xAABBGGRR, for the GPU path (graphics/xenos/gxm_gpu.c) */
+void gxm_soft_button_image(int button, uint32_t *rgba, int size)
+{
+	float c = (float)size * 0.5f, r = (float)size * 0.5f - 1.f, rim = r * 0.14f;
+	float cell = r * 1.2f / 7.f, lx = c - cell * 2.5f, ly = c - cell * 3.5f;
+	for (int y = 0; y < size; ++y)
+		for (int x = 0; x < size; ++x) {
+			float dx = (float)x + 0.5f - c, dy = (float)y + 0.5f - c, dd = sqrtf(dx * dx + dy * dy);
+			float cover = fminf(fmaxf(r - dd + 0.5f, 0.f), 1.f);
+			uint32_t rgb = button < 0 || dd > r - rim ? 0x101010u : g_button_rgb[button];
+			if (button >= 0) {
+				int gx = (int)floorf(((float)x + 0.5f - lx) / cell), gy = (int)floorf(((float)y + 0.5f - ly) / cell);
+				if (gx >= 0 && gx < 5 && gy >= 0 && gy < 7 && (g_glyph5x7[button][gy] & (0x10u >> gx)))
+					rgb = 0xFFFFFFu;
+			}
+			uint32_t a = (uint32_t)(cover * 255.f + 0.5f);
+			rgba[y * size + x] = a << 24 | (rgb & 255u) << 16 | (rgb & 0xFF00u) | (rgb >> 16 & 255u);
+		}
+}
+
+static void draw_xbox_button(GxmSoftState *s, float x0, float y0, float x1, float y1, int button, float alpha)
+{
+#ifdef GOW_GPU
+	if (GPU_ON()) {
+		GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
+		gxm_gpu_button(x0, y0, x1, y1, button, alpha, &st);
+		return;
+	}
+#endif
+	float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+	float r = ((x1 - x0) + (y1 - y0)) * 0.25f;
+	if (r < 3.f)
+		r = 3.f;
+	uint32_t a = (uint32_t)(fminf(fmaxf(alpha, 0.f), 1.f) * 255.f + 0.5f);
+	for (int y = (int)floorf(cy - r - 1); y <= (int)ceilf(cy + r + 1); ++y)
+		for (int x = (int)floorf(cx - r - 1); x <= (int)ceilf(cx + r + 1); ++x) {
+			float dx = (float)x + 0.5f - cx, dy = (float)y + 0.5f - cy, dd = sqrtf(dx * dx + dy * dy);
+			float cover = fminf(fmaxf(r - dd + 0.5f, 0.f), 1.f);
+			if (cover <= 0.f)
+				continue;
+			/* dark rim, coloured face; -1: the game's own grey disc */
+			uint32_t rgb = button < 0 ? 0x101010u : dd > r - 1.5f ? 0x101010u : g_button_rgb[button];
+			put_px(s, x, y, rgb, (uint32_t)((float)a * cover));
+		}
+	if (button < 0)
+		return;
+	/* the letter: 5x7 cells scaled to about 60% of the disc's height */
+	float cell = r * 1.2f / 7.f;
+	float lx = cx - cell * 2.5f, ly = cy - cell * 3.5f;
+	for (int gy = 0; gy < 7; ++gy)
+		for (int gx = 0; gx < 5; ++gx) {
+			if (!(g_glyph5x7[button][gy] & (0x10u >> gx)))
+				continue;
+			for (int y = (int)floorf(ly + gy * cell); y < (int)ceilf(ly + (gy + 1) * cell); ++y)
+				for (int x = (int)floorf(lx + gx * cell); x < (int)ceilf(lx + (gx + 1) * cell); ++x)
+					put_px(s, x, y, 0xFFFFFFu, a);
+		}
+}
+
+/* the symbol's index count -> Xbox button (0 A, 1 B, 2 X, 3 Y); -1 not known (GoW I and II share the models) */
+static int button_of_symbol(uint32_t count)
+{
+	switch (count) {
+	case 30: return 0; /* cross -> A */
+	case 27: return 3; /* triangle -> Y */
+	case 24: return 2; /* square (an outline of four quads) -> X */
+	case 288: return 1; /* circle (a ring, on its own in the Moves list) -> B */
+	default: return -1;
+	}
+}
+
+#ifdef GOW_GPU
+/* ---- the controls screen (Pause > Options > Controls) redrawn for the Xbox 360 pad ----
+ * The game draws a PS Vita (flat-coloured meshes over a 4x4 white texture), leader lines and labels in its font. The
+ * screen is known by the Vita's body (a mesh of thousands of indices in its tan colour); while it shows, those draws
+ * are left out above the "Y = Back" line and the controls image (tools/make_xbox_ui.py: the Xbox controller with the
+ * game's actions) is drawn in their place, over the game's own backdrop (the dark overlay and the red omega). */
+static struct {
+	uint32_t seen, drawn, target, dark; /* dark: the frame the dark overlay over the whole screen was drawn in */
+} g_ctl;
+
+static bool ctl_box(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count, const float *mp,
+	const float ucol[4], float *lx, float *ly, float *hx, float *hy)
+{
+	bool u32 = index_type == 0x01000000u;
+	*lx = *ly = 1e9f;
+	*hx = *hy = -1e9f;
+	for (uint32_t i = 0; i < count && i < 12u; ++i) {
+		Vtx t;
+		uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+		if (!vertex(d, vp, ix, mp, ucol, &t))
+			return false;
+		*lx = fminf(*lx, t.x); *hx = fmaxf(*hx, t.x); *ly = fminf(*ly, t.y); *hy = fmaxf(*hy, t.y);
+	}
+	return true;
+}
+
+/* true: the draw belongs to the game's controls picture and is left out */
+static bool controls_screen(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
+	const float *mp, const float ucol[4])
+{
+	GxmSoftState *s = d->s;
+	uint32_t frame = gxm_gpu_frame();
+	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
+	bool flat = d->fp.textured && tw == 4u && th == 4u && !d->vp.model;
+	if (flat && count >= 4000u && fabsf(ucol[0] - 0.55f) < 0.03f && fabsf(ucol[1] - 0.40f) < 0.03f &&
+		fabsf(ucol[2] - 0.30f) < 0.03f) {
+		if (frame - g_ctl.seen > 2u)
+			xsdk_log_write("vita: the controls screen: drawn for the Xbox 360 pad");
+		g_ctl.seen = frame;
+		g_ctl.target = s->target;
+	}
+	if (frame - g_ctl.seen > 2u || s->target != g_ctl.target || d->vp.model)
+		return false;
+	float lx, ly, hx, hy;
+	bool box = count <= 96u && ctl_box(d, vp, index_type, indices, count, mp, ucol, &lx, &ly, &hx, &hy);
+	float bottom = (float)s->target_height * 0.86f; /* the "Y = Back" line stays */
+	bool drop = false;
+	if (flat) {
+		/* the Vita and the lines; not the dark overlay over the whole screen nor the faint omega (alpha < 1) */
+		bool whole = box && hx - lx > (float)s->target_width * 0.9f;
+		if (whole)
+			g_ctl.dark = frame;
+		/* the button icons' discs at the bottom stay */
+		drop = ucol[3] > 0.95f && !whole && !(box && ly >= bottom);
+	} else if (d->fp.textured && count == 6u && box) {
+		/* labels (the font's letters) and the icons on the Vita; the corner art (wide, at the edges) stays */
+		drop = hy < bottom && hx - lx < 64.f && hy - ly < 64.f;
+	}
+	/* drawn once a frame, after the dark overlay (drawn before it, the image was covered) */
+	if (drop && g_ctl.drawn != frame && g_ctl.dark == frame) {
+		g_ctl.drawn = frame;
+		GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
+		gxm_gpu_controls(0.f, 0.f, (float)s->target_width, (float)s->target_height, &st);
+	}
+	return drop;
+}
+#endif
+
+#ifdef GOW_GPU
+/* ---- the Vita's L / R keys as the Xbox LB / RB ----
+ * GoW draws the key as a dark rounded box (69 indices over the 4x4 white texture), a grey bevel (63 indices, a 64x8
+ * texture) and a letter of its font on top. The box and bevel are held back; at the letter, its place in the font
+ * (the in-game font's atlas: two L glyphs, two R glyphs) tells LB or RB. */
+static struct {
+	bool held, after; /* after: the key was drawn; its letter's other layers (the shadow, then the letter) follow */
+	float x0, y0, x1, y1;
+	uint32_t target;
+} g_key;
+
+static int key_of_uv(float u, float v)
+{
+	static const float rect[4][5] = {
+		{0.07f, 0.76f, 0.15f, 0.86f, 0}, {0.25f, 0.92f, 0.33f, 1.00f, 0}, /* L */
+		{0.24f, 0.22f, 0.34f, 0.32f, 1}, {0.37f, 0.68f, 0.46f, 0.77f, 1}, /* R */
+	};
+	for (int k = 0; k < 4; ++k)
+		if (u >= rect[k][0] && v >= rect[k][1] && u <= rect[k][2] && v <= rect[k][3])
+			return (int)rect[k][4];
+	return -1;
+}
+
+/* true when the draw is part of a Vita L / R key and was replaced */
+static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
+	const float *mp, const float ucol[4])
+{
+	GxmSoftState *s = d->s;
+	bool want = g_key.held || g_key.after;
+	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || (count == 6u && want))) {
+		g_key.after = false;
+		return false;
+	}
+	bool u32 = index_type == 0x01000000u;
+	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f, su = 0.f, sv = 0.f;
+	for (uint32_t i = 0; i < count; ++i) {
+		Vtx t;
+		uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+		if (!vertex(d, vp, ix, mp, ucol, &t))
+			return false;
+		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
+		su += t.u;
+		sv += t.v;
+	}
+	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
+	bool grey = fabsf(ucol[0] - ucol[1]) < 0.02f && fabsf(ucol[1] - ucol[2]) < 0.02f;
+	if (count == 69u && tw == 4u && th == 4u && grey && ucol[0] < 0.2f && hx - lx < 48.f && hy - ly < 24.f && hx > lx) {
+		g_key.held = true;
+		g_key.x0 = lx; g_key.y0 = ly; g_key.x1 = hx; g_key.y1 = hy;
+		g_key.target = s->target;
+		return true;
+	}
+	bool in_box = g_key.target == s->target && lx >= g_key.x0 - 3.f && hx <= g_key.x1 + 3.f &&
+		ly >= g_key.y0 - 3.f && hy <= g_key.y1 + 3.f;
+	if (g_key.after) {
+		if (count == 6u && in_box)
+			return true;
+		g_key.after = false;
+	}
+	bool inside = g_key.held && in_box;
+	if (count == 63u && tw == 64u && th == 8u && inside)
+		return true;
+	if (count == 6u && inside) {
+		g_key.held = false;
+		float u = su / (float)count, v = sv / (float)count;
+		int key = key_of_uv(u, v);
+		if (key < 0) {
+			static unsigned said;
+			if (said++ < 8u)
+				xsdk_log_write("vita: GXM: a Vita key with a letter at uv %.3f, %.3f not known (drawn as LB)", u, v);
+			key = 0;
+		}
+		GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
+		gxm_gpu_key(g_key.x0, g_key.y0, g_key.x1, g_key.y1, key, ucol[3], &st);
+		g_key.after = true;
+		return true;
+	}
+	return false;
+}
+#endif
+
+/* true when the draw is part of a PlayStation button icon and was replaced */
+static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
+	const float *mp, const float ucol[4])
+{
+	GxmSoftState *s = d->s;
+	if (!d->vp.skinned || d->vp.bone_idx_reg >= 0 || (count > 96 && count != 288u))
+		return false;
+	bool u32 = index_type == 0x01000000u;
+	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f;
+	for (uint32_t i = 0; i < count; ++i) {
+		Vtx t;
+		uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+		if (!vertex(d, vp, ix, mp, ucol, &t))
+			return false;
+		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
+	}
+	if (!(hx - lx < 48.f && hy - ly < 48.f && hx - lx > 4.f))
+		return false;
+	bool grey = ucol[0] < 0.12f && fabsf(ucol[0] - ucol[1]) < 0.01f && fabsf(ucol[1] - ucol[2]) < 0.01f;
+	/* the symbols are white (0.8 in some menus), neutral */
+	bool white = ucol[0] > 0.7f && fabsf(ucol[0] - ucol[1]) < 0.02f && fabsf(ucol[1] - ucol[2]) < 0.02f;
+	bool same_spot = g_icon.held && g_icon.target == s->target && fabsf(lx - g_icon.x0) < 4.f && fabsf(hy - g_icon.y1) < 4.f;
+	if (count == 90 && grey) {
+		g_icon.held = true; /* the disc */
+		g_icon.x0 = lx; g_icon.y0 = ly; g_icon.x1 = hx; g_icon.y1 = hy;
+		g_icon.target = s->target;
+		return true;
+	}
+	/* the gloss: a real texture (the disc and the symbol use a 4x4 white one); white in GoW II, grey in GoW I */
+	if (count == 90 && same_spot && (d->rgba || (GPU_ON() && d->fp.textured)) && d->tw > 8u)
+		return true;
+	if (white && !g_icon.held && count <= 96u && button_of_symbol(count) < 0 && hx - lx < 30.f && hy - ly < 30.f) {
+		static uint32_t said[16];
+		bool seen = false;
+		for (int k = 0; k < 16; ++k)
+			seen |= said[k] == count;
+		if (!seen) {
+			for (int k = 0; k < 16; ++k)
+				if (!said[k]) { said[k] = count; break; }
+			xsdk_log_write("vita: GXM: lone white symbol, %u indices, %.0fx%.0f at %.0f,%.0f, textured %d", (unsigned)count,
+				hx - lx, hy - ly, lx, ly, d->fp.textured);
+		}
+	}
+	/* a symbol on its own (no disc under it: the power-up menu's triangle): the Xbox button in its place */
+	if (white && !g_icon.held && (count <= 32u || count == 288u) && button_of_symbol(count) >= 0 && hx - lx < 24.f &&
+		hy - ly < 24.f) {
+		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, r = fmaxf(hx - lx, hy - ly) * 0.6f;
+		draw_xbox_button(s, cx - r, cy - r, cx + r, cy + r, button_of_symbol(count), ucol[3]);
+		return true;
+	}
+	if (white && g_icon.held && g_icon.target == s->target && lx >= g_icon.x0 - 2.f && hx <= g_icon.x1 + 2.f &&
+		ly >= g_icon.y0 - 2.f && hy <= g_icon.y1 + 2.f) {
+		int button = button_of_symbol(count);
+		g_icon.held = false;
+		if (button < 0) {
+			static uint32_t said[8];
+			bool seen = false;
+			for (int k = 0; k < 8; ++k)
+				seen |= said[k] == count;
+			if (!seen) {
+				for (int k = 0; k < 8; ++k)
+					if (!said[k]) { said[k] = count; break; }
+				xsdk_log_write("vita: GXM: button icon with %u indices not mapped yet", (unsigned)count);
+			}
+			/* its own disc again, then the symbol as the game draws it */
+			draw_xbox_button(s, g_icon.x0, g_icon.y0, g_icon.x1, g_icon.y1, -1, ucol[3]);
+			return false;
+		}
+		draw_xbox_button(s, g_icon.x0, g_icon.y0, g_icon.x1, g_icon.y1, button, ucol[3]);
+		return true;
+	}
+	return false;
+}
+
+/* the triangles of a draw, for the rows of d->band; the vertices are already transformed (the cache), so the threads
+ * only read shared state, and each writes its own rows */
+static void raster_draw(DrawCtx *dp, uint32_t vp, uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count,
+	const float *mp, const float *ucol)
+{
+	DrawCtx d_ = *dp;
+	DrawCtx *const d = &d_;
+	bool u32 = index_type == 0x01000000u;
+#define IDX(i) (u32 ? RD32(indices + (i) * 4u) : RD16(indices + (i) * 2u))
+	Vtx t[3];
+	/* SceGxmPrimitiveType lives in the top bits: triangles 0, lines 0x04000000, points 0x08000000,
+	 * strip 0x0C000000, fan 0x10000000, edges 0x14000000 */
+	switch (primitive >> 26) {
+	case 0: /* triangles */
+		for (uint32_t i = 0; i + 2 < count; i += 3)
+			if (vertex(d, vp, IDX(i), mp, ucol, &t[0]) && vertex(d, vp, IDX(i + 1), mp, ucol, &t[1]) &&
+				vertex(d, vp, IDX(i + 2), mp, ucol, &t[2]))
+				triangle(d, &t[0], &t[1], &t[2]);
+		break;
+	case 3: /* strip */
+		for (uint32_t i = 0; i + 2 < count; ++i)
+			if (vertex(d, vp, IDX(i), mp, ucol, &t[0]) && vertex(d, vp, IDX(i + 1), mp, ucol, &t[1]) &&
+				vertex(d, vp, IDX(i + 2), mp, ucol, &t[2])) {
+				if (i & 1)
+					triangle(d, &t[1], &t[0], &t[2]);
+				else
+					triangle(d, &t[0], &t[1], &t[2]);
+			}
+		break;
+	case 4: /* fan */
+		if (vertex(d, vp, IDX(0), mp, ucol, &t[0]))
+			for (uint32_t i = 1; i + 1 < count; ++i)
+				if (vertex(d, vp, IDX(i), mp, ucol, &t[1]) && vertex(d, vp, IDX(i + 1), mp, ucol, &t[2]))
+					triangle(d, &t[0], &t[1], &t[2]);
+		break;
+	default: {
+		static bool said;
+		if (!said) {
+			said = true;
+			xsdk_log_write("vita: GXM: primitive %u not drawn", (unsigned)primitive);
+		}
+		break;
+	}
+	}
+#undef IDX
+}
+
+/* worker threads: each takes one band of every large draw */
+/* on the Xbox 360 build (and in X360 Mobile) the extra threads gained nothing and are suspected in lost text: one */
+#if defined(__PPC__) || defined(__powerpc__)
+enum { RASTER_THREADS = 1 };
+#else
+enum { RASTER_THREADS = 4 };
+#endif
+static struct {
+	pthread_mutex_t lock;
+	pthread_cond_t go, done;
+	uint64_t gen;
+	int pending;
+	DrawCtx *d;
+	uint32_t vp, primitive, index_type, indices, count;
+	const float *mp, *ucol;
+	bool started;
+} g_pool = {.lock = PTHREAD_MUTEX_INITIALIZER, .go = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER};
+
+static void *raster_worker(void *arg)
+{
+	int band = (int)(intptr_t)arg;
+	uint64_t seen = 0;
+	for (;;) {
+		pthread_mutex_lock(&g_pool.lock);
+		while (g_pool.gen == seen)
+			pthread_cond_wait(&g_pool.go, &g_pool.lock);
+		seen = g_pool.gen;
+		pthread_mutex_unlock(&g_pool.lock);
+		DrawCtx d = *g_pool.d;
+		d.band = band;
+		d.nbands = RASTER_THREADS;
+		raster_draw(&d, g_pool.vp, g_pool.primitive, g_pool.index_type, g_pool.indices, g_pool.count, g_pool.mp,
+			g_pool.ucol);
+		pthread_mutex_lock(&g_pool.lock);
+		if (--g_pool.pending == 0)
+			pthread_cond_signal(&g_pool.done);
+		pthread_mutex_unlock(&g_pool.lock);
+	}
+	return 0;
+}
+
+static void raster_all(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count,
+	const float *mp, const float *ucol)
+{
+	/* transform every vertex first (the cache), on this thread */
+	bool u32 = index_type == 0x01000000u;
+	for (uint32_t i = 0; i < count; ++i) {
+		Vtx t;
+		vertex(d, vp, u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u), mp, ucol, &t);
+	}
+	if (!g_pool.started && RASTER_THREADS > 1) {
+		g_pool.started = true;
+		for (int i = 1; i < RASTER_THREADS; ++i) {
+			pthread_t t;
+			pthread_attr_t at;
+			pthread_attr_init(&at);
+			pthread_attr_setstacksize(&at, 256u << 10);
+			if (pthread_create(&t, &at, raster_worker, (void *)(intptr_t)i) != 0)
+				g_pool.started = false;
+			pthread_attr_destroy(&at);
+		}
+		if (!g_pool.started)
+			xsdk_log_write("vita: GXM: raster threads not started; drawing on one thread");
+		g_pool.started = true;
+	}
+	/* small draws (a few triangles of text) aren't worth waking the others for */
+	if (RASTER_THREADS == 1 || (count < 6 && primitive >> 26 == 0)) {
+		d->band = 0;
+		d->nbands = 1;
+		raster_draw(d, vp, primitive, index_type, indices, count, mp, ucol);
+		return;
+	}
+	pthread_mutex_lock(&g_pool.lock);
+	g_pool.d = d;
+	g_pool.vp = vp;
+	g_pool.primitive = primitive;
+	g_pool.index_type = index_type;
+	g_pool.indices = indices;
+	g_pool.count = count;
+	g_pool.mp = mp;
+	g_pool.ucol = ucol;
+	g_pool.pending = RASTER_THREADS - 1;
+	g_pool.gen++;
+	pthread_cond_broadcast(&g_pool.go);
+	pthread_mutex_unlock(&g_pool.lock);
+	d->band = 0;
+	d->nbands = RASTER_THREADS;
+	raster_draw(d, vp, primitive, index_type, indices, count, mp, ucol);
+	pthread_mutex_lock(&g_pool.lock);
+	while (g_pool.pending > 0)
+		pthread_cond_wait(&g_pool.done, &g_pool.lock);
+	pthread_mutex_unlock(&g_pool.lock);
+}
+
+#ifdef GOW_GPU
+/* a diagnostic switch the pad cycles (Back + LB, platform/xbox360/adaptation.c): 1 no premultiply, 2 meshes through
+ * the CPU-transform path, 4 leave out the models' second pass (depth LESS, no write) */
+unsigned gxm_gpu_debug;
+/* gpu_debug.txt beside the game's files: hex switch values, one after another for 60 frames each (logged), so one
+ * recording of the screen shows each */
+static void gpu_debug_update(void)
+{
+	static int count = -1;
+	static unsigned modes[16], last = ~0u, read_at;
+	if (gxm_gpu_frame() - read_at >= 300u) {
+		read_at = gxm_gpu_frame();
+		count = -1; /* the file again now and then: it can be changed while the game runs */
+		last = ~0u;
+	}
+	if (count < 0) {
+		char t[256];
+		count = 0;
+		if (gow_hle_app0_text("gpu_debug.txt", t, sizeof t)) {
+			char *e = t;
+			while (count < 16) {
+				char *q = e;
+				unsigned long v = strtoul(q, &e, 16);
+				if (e == q)
+					break;
+				modes[count++] = (unsigned)v;
+			}
+			static int said_count = -1;
+			if (said_count != count)
+				xsdk_log_write("vita: gpu_debug.txt: %d modes", count);
+			said_count = count;
+		}
+	}
+	if (!count) {
+		gxm_gpu_debug = 0;
+		return;
+	}
+	unsigned k = (gxm_gpu_frame() / 60u) % (unsigned)count;
+	if (k != last) {
+		last = k;
+		gxm_gpu_debug = modes[k];
+		xsdk_log_write("vita: gpu debug mode %X (frame %u)", gxm_gpu_debug, (unsigned)gxm_gpu_frame());
+	}
+}
+/* where the console's time goes in a draw (printed with graphics/xenos/gxm_gpu.c's frame stats) */
+#include <time.h>
+static struct {
+	uint32_t vp, verts, rebuilds;
+} g_rb[16]; /* vertex buffer rebuilds by vertex program (gxp), for the stats */
+static uint64_t g_rb_verts;
+static uint64_t g_t_ns[6], g_t_n[6]; /* 0 whole draw, 1 index check, 2 index convert, 3 vertex check, 4 vertex
+                                          convert, 5 fallback (CPU transform) */
+static inline uint64_t tns(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+void gxm_soft_stats(char *out, unsigned size, double frames)
+{
+	snprintf(out, size, "draw %.1f ms (%.0f), idx check %.1f (%.0f) conv %.1f (%.0f), vtx check %.1f (%.0f) conv %.1f (%.0f), "
+		"cpu path %.1f (%.0f)", g_t_ns[0] / 1e6 / frames, g_t_n[0] / frames, g_t_ns[1] / 1e6 / frames, g_t_n[1] / frames,
+		g_t_ns[2] / 1e6 / frames, g_t_n[2] / frames, g_t_ns[3] / 1e6 / frames, g_t_n[3] / frames, g_t_ns[4] / 1e6 / frames,
+		g_t_n[4] / frames, g_t_ns[5] / 1e6 / frames, g_t_n[5] / frames);
+	memset(g_t_ns, 0, sizeof g_t_ns);
+	memset(g_t_n, 0, sizeof g_t_n);
+	size_t len = strlen(out);
+	len += (size_t)snprintf(out + len, size - len, "; %.0f vertices converted:", g_rb_verts / frames);
+	for (int i = 0; i < 16 && g_rb[i].vp && len < size - 40u; ++i)
+		len += (size_t)snprintf(out + len, size - len, " %08X %.0fv/%.1f", (unsigned)g_rb[i].vp, g_rb[i].verts / frames,
+			g_rb[i].rebuilds / frames);
+	memset(g_rb, 0, sizeof g_rb);
+	g_rb_verts = 0;
+}
+#define TSTART(k) uint64_t t_##k = tns()
+#define TEND(k) (g_t_ns[k] += tns() - t_##k, g_t_n[k]++)
+
+/* ---- the GPU path: the draw's triangles, transformed here, rasterized by Xenos (graphics/xenos/gxm_gpu.c) ---- */
+enum { GPU_BATCH_V = 32768, GPU_BATCH_I = 65535 / 3 * 3 };
+static GxmGpuVertex g_gv[GPU_BATCH_V];
+static uint32_t g_gi[GPU_BATCH_I];
+static uint32_t g_slot[VCACHE], g_slot_gen[VCACHE], g_slot_g;
+
+typedef struct {
+	DrawCtx *d;
+	GxmGpuDraw dr;
+	uint32_t nv, ni;
+} GpuBatch;
+
+static void gpu_flush(GpuBatch *b)
+{
+	if (b->ni)
+		gxm_gpu_draw(&b->dr, g_gv, b->nv, g_gi, b->ni);
+	b->nv = b->ni = 0;
+	if (++g_slot_g == 0) {
+		memset(g_slot_gen, 0, sizeof g_slot_gen);
+		g_slot_g = 1;
+	}
+}
+
+static inline uint32_t gpu_pack(float v)
+{
+	return to8(v);
+}
+
+static void gpu_corner(GpuBatch *b, uint32_t index, const Vtx *t)
+{
+	uint32_t slot;
+	if (index < VCACHE && g_slot_gen[index] == g_slot_g) {
+		slot = g_slot[index];
+	} else {
+		slot = b->nv++;
+		GxmGpuVertex *o = &g_gv[slot];
+		o->x = t->X;
+		o->y = t->Y;
+		o->z = t->Z;
+		o->w = t->w;
+		o->rgba = gpu_pack(t->r) | gpu_pack(t->g) << 8 | gpu_pack(t->b) << 16 | gpu_pack(t->a) << 24;
+		o->u = t->u;
+		o->v = t->v;
+		if (index < VCACHE) {
+			g_slot[index] = slot;
+			g_slot_gen[index] = g_slot_g;
+		}
+	}
+	g_gi[b->ni++] = slot;
+}
+
+static void gpu_triangle(GpuBatch *b, const uint32_t ix[3], const Vtx *t0, const Vtx *t1, const Vtx *t2)
+{
+	GxmSoftState *s = b->d->s;
+	/* a vertex with no finite position (a broken or unloaded mesh) would hang a GPU (it lost X360 Mobile's device) */
+	const Vtx *tv[3] = {t0, t1, t2};
+	for (int k = 0; k < 3; ++k) {
+		float m = fabsf(tv[k]->X) + fabsf(tv[k]->Y) + fabsf(tv[k]->Z) + fabsf(tv[k]->w);
+		if (!(m < 1e18f) || !(fabsf(tv[k]->u) + fabsf(tv[k]->v) < 1e9f))
+			return;
+	}
+	if (t0->w > 1e-5f && t1->w > 1e-5f && t2->w > 1e-5f) {
+		/* in front of the camera: culled as the CPU path does (screen area, y down) */
+		float area = (t1->x - t0->x) * (t2->y - t0->y) - (t2->x - t0->x) * (t1->y - t0->y);
+		if (!(fabsf(area) >= 1e-6f))
+			return;
+		if ((s->cull == 1 && area > 0) || (s->cull == 2 && area < 0))
+			return;
+	} else if (t0->w <= 0.f && t1->w <= 0.f && t2->w <= 0.f) {
+		return; /* wholly behind */
+	}
+	if (b->nv + 3u > GPU_BATCH_V || b->ni + 3u > GPU_BATCH_I)
+		gpu_flush(b);
+	gpu_corner(b, ix[0], t0);
+	gpu_corner(b, ix[1], t1);
+	gpu_corner(b, ix[2], t2);
+}
+
+static void gpu_state(DrawCtx *d, GxmGpuDraw *dr)
+{
+	GxmSoftState *s = d->s;
+	dr->textured = d->fp.textured;
+	memcpy(dr->tex, s->textures[0], sizeof dr->tex);
+	dr->palette = s->texture_palette[0];
+	dr->clamp = d->clamp;
+	dr->blend = d->blend;
+	dr->blend_info = d->blend_info;
+	/* a model's solid pass (it writes depth) blended ONE, 1 - SA: its texture's alpha is gloss, not cover, and GoW's
+	 * shader writes it opaque; blended by that alpha, enemies came out see-through */
+	if (d->blend && d->vp.model && s->depth_write && ((d->blend_info >> 16) & 15u) == 1u &&
+		((d->blend_info >> 20) & 15u) == 5u && !(gxm_gpu_debug & 0x2000u))
+		dr->blend = false;
+	dr->depth_only = d->depth_only;
+	dr->alpha_ref = d->fp.alpha_test >= 0 ? d->alpha_ref : -1.f;
+	if (d->fp.yuv[0] && d->fp.yuv[1] && d->fp.yuv[2] && d->fp.yuv[3] && s->fragment_uniforms) {
+		/* a Bink movie frame: the three planes, and the constants that make colour of them */
+		dr->yuv = true;
+		{
+			/* the planes' bytes near their middle, once a while into a movie: is the colour in the data? */
+			static unsigned seen;
+			if (++seen == 120u) {
+				uint32_t avg[3] = {0, 0, 0}, lo[3] = {255, 255, 255}, hi[3] = {0, 0, 0};
+				const uint32_t *t3[3] = {s->textures[0], s->textures[1], s->textures[2]};
+				for (int k = 0; k < 3; ++k) {
+					uint32_t w = t3[k][2] & 0xFFFFu, h = t3[k][2] >> 16, st = t3[k][3] & 0xFFFFu;
+					uint32_t row = t3[k][0] + (h / 2u) * (st ? st : w);
+					for (uint32_t x = 0; x < 64u && x < w; ++x) {
+						uint32_t b = RD8(row + w / 4u + x);
+						avg[k] += b;
+						lo[k] = b < lo[k] ? b : lo[k];
+						hi[k] = b > hi[k] ? b : hi[k];
+					}
+				}
+				xsdk_log_write("vita: Bink planes mid-row: y %u (%u..%u), cr %u (%u..%u), cb %u (%u..%u)", avg[0] / 64u, lo[0],
+					hi[0], avg[1] / 64u, lo[1], hi[1], avg[2] / 64u, lo[2], hi[2]);
+			}
+		}
+		memcpy(dr->yuv_tex[0], s->textures[1], sizeof dr->yuv_tex[0]);
+		memcpy(dr->yuv_tex[1], s->textures[2], sizeof dr->yuv_tex[1]);
+		for (int k = 0; k < 5; ++k)
+			for (int j = 0; j < 4; ++j)
+				dr->yuv_c[k * 4 + j] = d->fp.yuv[k] ? f32_of(RD32(s->fragment_uniforms +
+					((uint32_t)d->fp.yuv[k] - 1u + (uint32_t)j) * 4u)) : (k == 4 ? 1.f : 0.f);
+		if (gxm_gpu_debug & 0x80000u) {
+			/* diagnostics: the packed planes as they are (red luma, green Cr, blue Cb) */
+			static const float raw[20] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1};
+			memcpy(dr->yuv_c, raw, sizeof raw);
+		}
+		if (gxm_gpu_debug & 0x100000u) {
+			/* diagnostics: only adj (0.5, 0.25, 0.75): a flat colour if it reaches the shader */
+			static const float flat[20] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.5f, 0.25f, 0.75f, 0, 1, 1, 1, 1};
+			memcpy(dr->yuv_c, flat, sizeof flat);
+		}
+		{
+			static unsigned said;
+			if (said++ % 300u == 0u && said < 3000u)
+				xsdk_log_write("vita: Bink constants: yscale %.3f %.3f %.3f crc %.3f %.3f %.3f cbc %.3f %.3f %.3f adj %.3f %.3f %.3f "
+					"consta %.3f %.3f %.3f %.3f", dr->yuv_c[0], dr->yuv_c[1], dr->yuv_c[2], dr->yuv_c[4], dr->yuv_c[5],
+					dr->yuv_c[6], dr->yuv_c[8], dr->yuv_c[9], dr->yuv_c[10], dr->yuv_c[12], dr->yuv_c[13], dr->yuv_c[14],
+					dr->yuv_c[16], dr->yuv_c[17], dr->yuv_c[18], dr->yuv_c[19]);
+		}
+	}
+	/* GoW's textured programs blended with a source factor of ONE weigh the colour by its alpha themselves: the font
+	 * (ONE, 1 - SA) and the additive particles (ONE, ONE), which without it piled up into white clouds */
+	/* not the models (bone indices: their textures' alpha is gloss, and weighing by it made Kratos and the enemies
+	 * see-through) */
+	{
+		uint32_t cs = (d->blend_info >> 16) & 15u, cd = (d->blend_info >> 20) & 15u;
+		dr->premultiply = !(gxm_gpu_debug & 1u) && d->fp.textured && d->blend && cs == 1u &&
+			(cd == 1u || (cd == 5u && !d->vp.model));
+	}
+	dr->depth_test = s->has_depth && (s->depth_func != 7 || s->depth_write);
+	dr->depth_func = s->depth_func;
+	dr->depth_write = s->depth_write;
+	dr->clip_x0 = s->clip_x0;
+	dr->clip_y0 = s->clip_y0;
+	dr->clip_x1 = s->clip_x1;
+	dr->clip_y1 = s->clip_y1;
+}
+
+static void gpu_submit(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index_type, uint32_t indices,
+	uint32_t count, const float *mp, const float *ucol)
+{
+	GpuBatch b = {.d = d};
+	gpu_state(d, &b.dr);
+	if (++g_slot_g == 0) {
+		memset(g_slot_gen, 0, sizeof g_slot_gen);
+		g_slot_g = 1;
+	}
+	bool u32 = index_type == 0x01000000u;
+#define IDX(i) (u32 ? RD32(indices + (i) * 4u) : RD16(indices + (i) * 2u))
+	Vtx t[3];
+	uint32_t ix[3];
+	switch (primitive >> 26) {
+	case 0:
+		for (uint32_t i = 0; i + 2 < count; i += 3) {
+			ix[0] = IDX(i), ix[1] = IDX(i + 1), ix[2] = IDX(i + 2);
+			if (vertex(d, vp, ix[0], mp, ucol, &t[0]) && vertex(d, vp, ix[1], mp, ucol, &t[1]) &&
+				vertex(d, vp, ix[2], mp, ucol, &t[2]))
+				gpu_triangle(&b, ix, &t[0], &t[1], &t[2]);
+		}
+		break;
+	case 3:
+		for (uint32_t i = 0; i + 2 < count; ++i) {
+			uint32_t a = IDX(i), c1 = IDX(i + 1), c2 = IDX(i + 2);
+			if (!(vertex(d, vp, a, mp, ucol, &t[0]) && vertex(d, vp, c1, mp, ucol, &t[1]) &&
+					vertex(d, vp, c2, mp, ucol, &t[2])))
+				continue;
+			if (i & 1) {
+				uint32_t sw[3] = {c1, a, c2};
+				gpu_triangle(&b, sw, &t[1], &t[0], &t[2]);
+			} else {
+				uint32_t ord[3] = {a, c1, c2};
+				gpu_triangle(&b, ord, &t[0], &t[1], &t[2]);
+			}
+		}
+		break;
+	case 4:
+		ix[0] = IDX(0);
+		if (vertex(d, vp, ix[0], mp, ucol, &t[0]))
+			for (uint32_t i = 1; i + 1 < count; ++i) {
+				ix[1] = IDX(i), ix[2] = IDX(i + 1);
+				if (vertex(d, vp, ix[1], mp, ucol, &t[1]) && vertex(d, vp, ix[2], mp, ucol, &t[2]))
+					gpu_triangle(&b, ix, &t[0], &t[1], &t[2]);
+			}
+		break;
+	default:
+		break;
+	}
+#undef IDX
+	gpu_flush(&b);
+}
+
+/* ---- the GPU path for GoW's vertex programs: the game's buffers cached on the GPU, transformed there ---- */
+static bool g_hash_all; /* guest_hash reads every word of a large buffer too */
+static uint32_t guest_hash(uint32_t a, uint32_t n, uint32_t h)
+{
+	if (!n || !gow_guest_range_valid(a, n))
+		return h ^ 0x5EEDu;
+	/* every word of a small buffer (UI and particles are rewritten each frame); a sample of a large one */
+	uint32_t step = n <= 16384u || g_hash_all ? 4u : 64u;
+	for (uint32_t off = 0; off + 4u <= n; off += step)
+		h = (h ^ RD32(a + off)) * 16777619u;
+	h = (h ^ (n >= 4u ? RD32(a + n - 4u) : RD8(a))) * 16777619u;
+	return h;
+}
+
+/* a large buffer's sampled hash misses a change between its samples (the game streams the ship's parts in and out
+ * of the same memory): kept, the GPU drew the old vertices or indices (parts of the ship missing, the sky showing
+ * through, stray zigzag edges). Every word is read once every 8 frames, a different eighth of the buffers each frame;
+ * true when that found a change. */
+static bool full_check_changed(GxmGpuBuf *b, uint32_t frame, uint32_t (*hash_all)(const void *), const void *arg)
+{
+	if (((frame + (b->key[0] >> 4) + b->key[1]) & 7u) != 0u)
+		return false;
+	g_hash_all = true;
+	uint32_t f = hash_all(arg) | 1u;
+	g_hash_all = false;
+	if (!b->full) {
+		b->full = f;
+		return false;
+	}
+	if (f == b->full)
+		return false;
+	static unsigned said;
+	if (said++ < 12u)
+		xsdk_log_write("vita: GXM: a buffer changed where its sampled hash did not look (%08X, %u bytes): sent again",
+			(unsigned)b->key[0], (unsigned)b->bytes);
+	return true;
+}
+
+typedef struct {
+	bool ok;
+	uint32_t base, stride, offset, format, comps;
+	const uint8_t *host; /* the first vertex's attribute in host memory, when the whole buffer lies in one slice */
+} Attr;
+
+/* an attribute of vertex v: straight from host memory for the formats GoW's buffers use (f32, f16, u8n, u8), else
+ * through fetch(); the generic path cost the console over a microsecond a vertex, and particles are rewritten each
+ * frame */
+static inline void read_attr(const Attr *a, uint32_t v, float out[4])
+{
+	if (!a->host) {
+		fetch(a->base + v * a->stride + a->offset, a->format, a->comps, out);
+		return;
+	}
+	const uint8_t *p = a->host + (size_t)v * a->stride;
+	uint32_t n = a->comps < 4u ? a->comps : 4u;
+	out[0] = out[1] = out[2] = 0.f;
+	out[3] = 1.f;
+	switch (a->format) {
+	case 9:
+		for (uint32_t i = 0; i < n; ++i) {
+			uint32_t w;
+			memcpy(&w, p + 4u * i, 4);
+			w = GOW_LE32(w);
+			memcpy(&out[i], &w, 4);
+		}
+		break;
+	case 8:
+		for (uint32_t i = 0; i < n; ++i)
+			out[i] = f16_of((uint16_t)(p[2u * i] | p[2u * i + 1u] << 8));
+		break;
+	case 4:
+		for (uint32_t i = 0; i < n; ++i)
+			out[i] = (float)p[i] * (1.f / 255.f);
+		break;
+	default: /* 0: u8 */
+		for (uint32_t i = 0; i < n; ++i)
+			out[i] = (float)p[i];
+		break;
+	}
+}
+
+static void attr_host(Attr *a, uint32_t n)
+{
+	a->host = 0;
+	if (!a->ok || !n || !(a->format == 9u || a->format == 8u || a->format == 4u || a->format == 0u))
+		return;
+	uint32_t first = a->base + a->offset, last = first + (n - 1u) * a->stride + 16u;
+	if (first >> 24 == last >> 24 && last > first && gow_guest_range_valid(first, last - first))
+		a->host = G(first);
+}
+
+static void attr_desc(GxmSoftState *s, uint32_t vp, int reg, Attr *a)
+{
+	uint32_t stream, nstreams = RD32(vp + 8);
+	a->host = 0;
+	a->ok = attr_of(vp, reg, &stream, &a->offset, &a->format, &a->comps) && stream < nstreams && stream < 4u;
+	if (a->ok) {
+		a->base = s->streams[stream];
+		a->stride = RD16(vp + 16 + 16u * 8u + stream * 4u);
+	}
+}
+
+static inline uint32_t fbits(float f)
+{
+	uint32_t u;
+	memcpy(&u, &f, 4);
+	return u;
+}
+
+/* every word of an index buffer / of a vertex buffer's attribute streams (full_check_changed) */
+static uint32_t idx_hash_all(const void *arg)
+{
+	const struct { uint32_t a, n; } *p = arg;
+	return guest_hash(p->a, p->n, 2166136261u);
+}
+struct VtxHashArg {
+	const Attr *as[5];
+	uint32_t n;
+};
+static uint32_t vtx_hash_all(const void *arg)
+{
+	const struct VtxHashArg *p = arg;
+	uint32_t h = 2166136261u, bases[5] = {0, 0, 0, 0, 0};
+	for (int k = 0; k < 5; ++k) {
+		bool dup = false;
+		for (int j = 0; j < k; ++j)
+			dup |= p->as[j]->ok && bases[j] == p->as[k]->base;
+		bases[k] = p->as[k]->ok ? p->as[k]->base : 0;
+		if (p->as[k]->ok && !dup)
+			h = guest_hash(p->as[k]->base, p->as[k]->stride * p->n, h);
+	}
+	return h;
+}
+
+static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index_type, uint32_t indices,
+	uint32_t count, const float *mp, const float *ucol)
+{
+	GxmSoftState *s = d->s;
+	uint32_t prim = primitive >> 26;
+	if (count < 3u || !(prim == 0u || prim == 3u || (prim == 4u && count <= 65535u)))
+		return false;
+	Attr pos, col, uv, bone, nrm;
+	attr_desc(s, vp, d->vp.pos_reg, &pos);
+	if (!pos.ok)
+		return false;
+	attr_desc(s, vp, d->vp.color_reg, &col);
+	attr_desc(s, vp, d->vp.uv_reg, &uv);
+	bool skinned = d->vp.bones >= 0 && s->vertex_uniforms;
+	attr_desc(s, vp, skinned ? d->vp.bone_idx_reg : -1, &bone);
+	attr_desc(s, vp, d->vp.normal_reg, &nrm);
+	uint32_t frame = gxm_gpu_frame();
+	bool u32 = index_type == 0x01000000u;
+#define IDX(i) (u32 ? RD32(indices + (i) * 4u) : RD16(indices + (i) * 2u))
+	/* the indices, as 32-bit words, and the largest */
+	uint32_t ikey[4] = {indices, count, index_type, 0x49445821u};
+	GxmGpuBuf *ib = gxm_gpu_buffer_find(ikey);
+	/* a buffer found unchanged 8 times in a row (a model's) is checked every 8th frame: reading every buffer each
+	 * frame cost the console more than drawing them; those the game rewrites (particles, UI) stay checked each frame */
+	/* checked again within a frame unless it has stayed the same a while: the game rewrites some buffers between two
+	 * draws of one frame (text, the HUD, particles), and those drew the first contents twice (flickering) */
+	if (!ib || ib->checked != frame || ib->stable < 16u) {
+		TSTART(1);
+		uint32_t h = guest_hash(indices, count * (u32 ? 4u : 2u), 2166136261u);
+		struct { uint32_t a, n; } ia = {indices, count * (u32 ? 4u : 2u)};
+		bool missed = ib && ib->hash == h && full_check_changed(ib, frame, idx_hash_all, &ia);
+		TEND(1);
+		if (ib && ib->hash == h && !missed) {
+			ib->checked = frame;
+			ib->stable++;
+		} else {
+			TSTART(2);
+			ib = gxm_gpu_buffer_alloc(ikey, count * 4u, h);
+			if (!ib)
+				return false;
+			uint32_t mx = 0;
+			for (uint32_t i = 0; i < count; ++i) {
+				uint32_t v = IDX(i);
+				ib->data[i] = v;
+				mx = v > mx ? v : mx;
+			}
+			ib->user = mx;
+			gxm_gpu_buffer_written(ib);
+			TEND(2);
+		}
+	}
+#undef IDX
+	uint32_t need = ib->user + 1u;
+	if (need > (1u << 20))
+		return false;
+	/* the vertices: the streams (and the program, whose attributes read them) */
+	uint32_t vkey[4] = {s->streams[0], s->streams[1] * 3u ^ s->streams[2] * 7u ^ s->streams[3] * 11u, vp,
+		0x56545821u};
+	GxmGpuBuf *vb = gxm_gpu_buffer_find(vkey);
+	uint32_t have = vb ? vb->user : 0u, n = need > have ? need : have;
+	uint32_t h = 0;
+	bool rebuild = !vb || have < need;
+	/* every buffer checked each frame: skipping the checks of those found unchanged a while left text and objects
+	 * stale (flickering) when the game rewrote them */
+	if (!rebuild && (vb->checked != frame || vb->stable < 16u)) {
+		TSTART(3);
+		h = 2166136261u;
+		const Attr *as[4] = {&pos, &col, &uv, &bone};
+		uint32_t bases[4] = {0, 0, 0, 0};
+		for (int k = 0; k < 4; ++k) {
+			bool dup = false;
+			for (int j = 0; j < k; ++j)
+				dup |= as[j]->ok && bases[j] == as[k]->base;
+			bases[k] = as[k]->ok ? as[k]->base : 0;
+			if (as[k]->ok && !dup)
+				h = guest_hash(as[k]->base, as[k]->stride * n, h);
+		}
+		struct VtxHashArg va = {{&pos, &col, &uv, &bone, &nrm}, n};
+		if (h == vb->hash && !full_check_changed(vb, frame, vtx_hash_all, &va)) {
+			vb->checked = frame;
+			vb->stable++;
+		} else {
+			rebuild = true;
+		}
+		TEND(3);
+	}
+	if (rebuild) {
+		TSTART(4);
+		if (!h) {
+			h = 2166136261u;
+			const Attr *as[4] = {&pos, &col, &uv, &bone};
+			uint32_t bases[4] = {0, 0, 0, 0};
+			for (int k = 0; k < 4; ++k) {
+				bool dup = false;
+				for (int j = 0; j < k; ++j)
+					dup |= as[j]->ok && bases[j] == as[k]->base;
+				bases[k] = as[k]->ok ? as[k]->base : 0;
+				if (as[k]->ok && !dup)
+					h = guest_hash(as[k]->base, as[k]->stride * n, h);
+			}
+		}
+		vb = gxm_gpu_buffer_alloc(vkey, n * GXM_MESH_VERTEX_BYTES, h);
+		if (!vb)
+			return false;
+		volatile uint32_t *o = vb->data;
+		uint32_t top_bone = 0;
+		attr_host(&pos, n);
+		attr_host(&col, n);
+		attr_host(&uv, n);
+		attr_host(&bone, n);
+		attr_host(&nrm, n);
+		bool ps2 = ps2col_known(vp);
+		for (uint32_t v = 0; v < n && col.ok && !ps2; ++v) {
+			float c[4] = {0, 0, 0, 0};
+			read_attr(&col, v, c);
+			if (c[0] > 1.5f || c[1] > 1.5f || c[2] > 1.5f || (col.comps >= 4 && c[3] > 1.5f)) {
+				ps2col_mark(vp);
+				ps2 = true;
+			}
+		}
+		float amin = 1.f;
+		for (uint32_t v = 0; v < n; ++v, o += GXM_MESH_VERTEX_BYTES / 4u) {
+			float p[4] = {0, 0, 0, 1}, c[4] = {1, 1, 1, 1}, t[4] = {0, 0, 0, 0}, bi[4] = {0, 0, 0, 0};
+			read_attr(&pos, v, p);
+			if (pos.comps < 4)
+				p[3] = 1.f;
+			for (int k = 0; k < 4; ++k)
+				if (!(fabsf(p[k]) < 1e18f))
+					p[k] = 0.f; /* a vertex not yet written (or broken) must not reach the GPU as NaN */
+			if (col.ok) {
+				read_attr(&col, v, c);
+				if (col.comps < 4)
+					c[3] = 1.f;
+			}
+			if (uv.ok)
+				read_attr(&uv, v, t);
+			float w = 1.f;
+			if (bone.ok) {
+				read_attr(&bone, v, bi);
+				w = p[3];
+			}
+			/* colours in the PS2's scale (0x80 is 1.0), as vertex_compute takes them */
+			if (ps2) {
+				for (int k = 0; k < 3; ++k)
+					c[k] *= 1.f / 128.f;
+				c[3] *= 1.f / 255.f; /* rgb / 128, alpha / 255, as most of the game's programs read input.color */
+			}
+			o[0] = fbits(p[0]), o[1] = fbits(p[1]), o[2] = fbits(p[2]), o[3] = fbits(p[3]);
+			o[4] = fbits(c[0]), o[5] = fbits(c[1]), o[6] = fbits(c[2]), o[7] = fbits(c[3]);
+			amin = c[3] < amin ? c[3] : amin;
+			o[8] = fbits(t[0]), o[9] = fbits(t[1]);
+			uint32_t b0 = (uint32_t)bi[0] & 15u, b1 = (uint32_t)bi[1] & 15u;
+			o[10] = fbits((float)b0), o[11] = fbits((float)b1);
+			top_bone = b0 > top_bone ? b0 : top_bone;
+			top_bone = b1 > top_bone ? b1 : top_bone;
+			o[12] = fbits(w);
+			float nv[4] = {0, 0, 1, 0};
+			if (nrm.ok)
+				read_attr(&nrm, v, nv);
+			o[13] = fbits(nv[0]), o[14] = fbits(nv[1]), o[15] = fbits(nv[2]);
+		}
+		vb->user = n;
+		vb->bones = top_bone + 1u;
+		{
+			uint32_t g = RD32(vp);
+			int k = 0;
+			while (k < 15 && g_rb[k].vp && g_rb[k].vp != g)
+				++k;
+			g_rb[k].vp = g;
+			g_rb[k].verts += n;
+			g_rb[k].rebuilds++;
+			g_rb_verts += n;
+		}
+		vb->alpha_min = amin;
+		gxm_gpu_buffer_written(vb);
+		TEND(4);
+	}
+	GxmGpuMesh m;
+	memset(&m, 0, sizeof m);
+	gpu_state(d, &m.st);
+	uint32_t base_fmt = s->textures[0][1] & 0xFF000000u;
+	bool smooth_alpha = d->fp.textured && (base_fmt == 0x86000000u || base_fmt == 0x87000000u); /* UBC2, UBC3 */
+	if (d->blend && !m.st.blend && (vb->alpha_min < 0.95f || smooth_alpha) && !(gxm_gpu_debug & 0x2000u)) {
+		/* gpu_state draws a model's depth-writing ONE, 1 - SA pass opaque: the bodies' textures (UBC1) carry no
+		 * cover in their alpha. One whose texture has a real alpha (UBC2/UBC3: the glow around the Blades of Chaos)
+		 * or whose vertices fade is a blended effect, weighed by its alpha as GoW's shader does: drawn opaque, it was
+		 * a white blotch on Kratos's hands */
+		m.st.blend = true;
+		m.st.premultiply = true;
+	}
+	bool fire;
+	{
+		/* the Blades of Chaos' fire: layers of a cloud texture with a real alpha (UBC3) on the blades' meshes, blended
+		 * and added over each other; at full strength they piled up into a white blotch on Kratos's hands. A third */
+		uint32_t cd = (d->blend_info >> 20) & 15u, cs = (d->blend_info >> 16) & 15u;
+		fire = smooth_alpha && d->vp.model && d->blend && cs == 1u && (cd == 1u || cd == 5u) && !(gxm_gpu_debug & 0x2000u);
+	}
+	m.prim = prim;
+	m.cull = s->cull;
+	m.vertices = vb;
+	m.indices = ib;
+	m.index_count = count;
+	m.matrix = mp != 0;
+	if (mp)
+		memcpy(m.rows, mp, sizeof m.rows);
+	m.skinned = skinned;
+	m.flat = pos.comps < 3 && !mp && !skinned;
+	m.premultiply = !(gxm_gpu_debug & 64u) && d->fp.nparams == 0 && d->blend && ((d->blend_info >> 16) & 15u) == 1u;
+	memcpy(m.ucol, ucol, sizeof m.ucol);
+	if (fire && (gxm_gpu_debug & 0x10000u)) /* diagnostics: the fire at a third */
+		for (int k = 0; k < 3; ++k)
+			m.ucol[k] *= 0.3f;
+	m.uvx[0] = 1.f, m.uvx[4] = 1.f;
+	if (skinned && d->vp.uv_xform >= 0) {
+		uint32_t U = s->vertex_uniforms + (uint32_t)d->vp.uv_xform * 4u;
+		for (int k = 0; k < 6; ++k)
+			m.uvx[k] = f32_of(RD32(U + (uint32_t)k * 4u));
+	}
+	m.vcolor_x2 = d->vp.vcolor_x2 && !ps2col_known(vp) && !(gxm_gpu_debug & 0x20000u);
+	if (!(gxm_gpu_debug & 0x40000u) && nrm.ok && d->vp.light_dir >= 0 && d->vp.light_color >= 0 && d->vp.ambient >= 0 && s->vertex_uniforms) {
+		/* GoW's lit programs: two lights (direction, colour), the ambient, the material, the emissive, the alpha's
+		 * factor (specular.w) and offset (emissive.w); see shaders/gxm_mesh.vert */
+		m.lit = true;
+		uint32_t U = s->vertex_uniforms;
+#define UNI(w) f32_of(RD32(U + (uint32_t)(w) * 4u))
+		int nl = d->vp.light_count >= 2 ? 2 : 1;
+		for (int l = 0; l < 2; ++l)
+			for (int j = 0; j < 3; ++j) {
+				m.light[l * 4 + j] = l < nl ? UNI(d->vp.light_dir + l * 4 + j) : 0.f;
+				m.light[8 + l * 4 + j] = l < nl ? UNI(d->vp.light_color + l * 4 + j) : 0.f;
+			}
+		for (int j = 0; j < 4; ++j) {
+			m.light[16 + j] = UNI(d->vp.ambient + j);
+			m.light[20 + j] = d->vp.material >= 0 ? UNI(d->vp.material + j) : 1.f;
+			m.light[24 + j] = d->vp.emissive >= 0 ? UNI(d->vp.emissive + j) : 0.f;
+		}
+		m.light[28] = d->vp.specular >= 0 ? UNI(d->vp.specular + 3) : 1.f;
+		m.light[29] = d->vp.emissive >= 0 ? UNI(d->vp.emissive + 3) : 0.f;
+#undef UNI
+		for (int k = 0; k < 32; ++k)
+			if (!(fabsf(m.light[k]) < 1e9f))
+				m.light[k] = 0.f;
+		{
+			static int said;
+			if (said++ < 6)
+				xsdk_log_write("vita: GXM: lit %08X: L0 %.2f %.2f %.2f C0 %.2f %.2f %.2f L1 %.2f %.2f %.2f C1 %.2f %.2f %.2f "
+					"A %.2f %.2f %.2f M %.2f %.2f %.2f E %.2f %.2f %.2f k %.2f e %.2f", (unsigned)RD32(vp), m.light[0],
+					m.light[1], m.light[2], m.light[8], m.light[9], m.light[10], m.light[4], m.light[5], m.light[6],
+					m.light[12], m.light[13], m.light[14], m.light[16], m.light[17], m.light[18], m.light[20], m.light[21],
+					m.light[22], m.light[24], m.light[25], m.light[26], m.light[28], m.light[29]);
+		}
+	}
+	m.vp[0] = s->viewport_set ? s->vp_xs : (float)s->target_width * 0.5f;
+	m.vp[1] = s->viewport_set ? s->vp_xo : (float)s->target_width * 0.5f;
+	m.vp[2] = s->viewport_set ? s->vp_ys : -(float)s->target_height * 0.5f;
+	m.vp[3] = s->viewport_set ? s->vp_yo : (float)s->target_height * 0.5f;
+	bool vz = s->viewport_set && s->vp_zs != 0.f;
+	m.vp[4] = vz ? s->vp_zs : 1.f;
+	m.vp[5] = vz ? s->vp_zo : 0.f;
+	if (skinned) {
+		/* the bones the vertices use, and no more: each skinned draw read and sent all 16 matrices */
+		/* read for every draw: small ones (the pause screen's icons and orbs, 96 indices or fewer) went with matrices
+		 * left from no draw at all, and garbage there lost X360 Mobile's GPU (the game closed on Start) */
+		uint32_t nb = vb->bones ? vb->bones : 16u, B = s->vertex_uniforms + (uint32_t)d->vp.bones * 4u;
+		if (nb > 16u)
+			nb = 16u;
+		for (uint32_t b = 0; b < nb; ++b)
+			for (uint32_t k = 0; k < 16u; ++k)
+				d->bonef[b][k] = f32_of(RD32(B + (b * 16u + k) * 4u));
+		m.bones = &d->bonef[0][0];
+		m.bone_count = nb;
+	}
+	{
+		/* everything the GPU transforms with must be finite: a NaN or a huge value in a vertex hangs some GPUs */
+		bool ok = true;
+		for (int k = 0; k < 16 && ok; ++k)
+			ok = fabsf(m.rows[k]) < 1e18f;
+		for (int k = 0; k < 6 && ok; ++k)
+			ok = fabsf(m.uvx[k]) < 1e9f && fabsf(m.vp[k]) < 1e9f;
+		for (int k = 0; k < 12 && ok; ++k)
+			ok = fabsf(m.light[k]) < 1e9f;
+		for (uint32_t k = 0; m.bones && k < m.bone_count * 16u && ok; ++k)
+			ok = fabsf(m.bones[k]) < 1e18f;
+		if (!ok) {
+			static unsigned said;
+			if (said++ < 8u)
+				xsdk_log_write("vita: GXM: a draw with non-finite transforms left out (vertex program %08X)",
+					(unsigned)RD32(vp));
+			return true;
+		}
+	}
+	gxm_gpu_draw_mesh(&m);
+	return true;
+}
+#endif
+
+void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count)
+{
+#ifdef GOW_GPU
+	TSTART(0);
+#endif
+	if (!s->target || !s->vertex_program || !s->fragment_program || !count)
+		return;
+	if (s->target_stride == 0 || s->target_width == 0)
+		return;
+	DrawCtx d = {.s = s};
+	d.vp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0};
+	d.fp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0};
+	uint32_t vp = s->vertex_program, fp = s->fragment_program;
+	uint32_t vgxp = RD32(vp), fgxp = RD32(fp);
+	inspect_cached(vgxp, &d.vp, false);
+	inspect_cached(fgxp, &d.fp, true);
+	{
+		/* each program pair once: what the rasterizer made of it */
+		static uint32_t seen[512][2], last[2];
+		bool known = last[0] == vgxp && last[1] == fgxp;
+		for (int k = 0; k < 512 && !known; ++k)
+			if (seen[k][0] == vgxp && seen[k][1] == fgxp)
+				known = true;
+		last[0] = vgxp;
+		last[1] = fgxp;
+		if (!known) {
+			for (int k = 0; k < 512; ++k)
+				if (!seen[k][0]) {
+					seen[k][0] = vgxp;
+					seen[k][1] = fgxp;
+					break;
+				}
+			char names[512];
+			size_t n = 0;
+			uint32_t progs[2] = {RD32(vp), RD32(fp)};
+			for (int pi = 0; pi < 2; ++pi) {
+				uint32_t gxp = progs[pi];
+				if (!gxp || RD32(gxp) != 0x00505847u)
+					continue;
+				uint32_t cnt = RD32(gxp + 0x24), base = gxp + 0x28 + RD32(gxp + 0x28);
+				n += (size_t)snprintf(names + n, sizeof names - n, pi ? " | FP:" : "VP:");
+				for (uint32_t i = 0; i < cnt && n < sizeof names - 40; ++i) {
+					char nm[48];
+					param_name(base + 16u * i, nm, sizeof nm);
+					n += (size_t)snprintf(names + n, sizeof names - n, " %s(c%u r%u)", nm,
+						(unsigned)(RD16(base + 16u * i + 4) & 15u), (unsigned)RD32(base + 16u * i + 12));
+				}
+			}
+			/* each program's FNV-1a 64 of its binary: the name of its translation in the Android port's shader cache */
+			uint64_t fh[2] = {0, 0};
+			for (int pi = 0; pi < 2; ++pi) {
+				uint32_t gxp = progs[pi];
+				if (!gxp || RD32(gxp) != 0x00505847u)
+					continue;
+				uint64_t h = 0xCBF29CE484222325ull;
+				for (uint32_t i = 0, size = RD32(gxp + 8); i < size && i < (1u << 20); ++i)
+					h = (h ^ RD8(gxp + i)) * 0x100000001B3ull;
+				fh[pi] = h;
+			}
+			xsdk_log_write("vita: GXM program pair %08X/%08X spv %016llx/%016llx blend %08X:%s", (unsigned)progs[0],
+				(unsigned)progs[1], (unsigned long long)fh[0], (unsigned long long)fh[1], (unsigned)RD32(fp + 4), names);
+		}
+	}
+	/* skinned models need their bone matrices applied by the vertex program: the software path can't, and drew them
+	 * as screen-sized garbage at seconds a frame. They wait for the GPU path; 2D (menus, text, HUD) is drawn. */
+#ifdef GOW_GXM_TRACE
+	if (d.vp.skinned) {
+		static int dumped;
+		if (dumped < 400 && s->vertex_uniforms && (dumped++ % 100) == 0) {
+			uint32_t gxp = vgxp, n = RD32(gxp + 0x24), base = gxp + 0x28 + RD32(gxp + 0x28);
+			for (uint32_t i = 0; i < n; ++i) {
+				char nm[48];
+				param_name(base + 16u * i, nm, sizeof nm);
+				fprintf(stderr, "  param %s cat %u type %u comps %u array %u res %u\n", nm, RD16(base + 16u * i + 4) & 15u,
+					(RD16(base + 16u * i + 4) >> 4) & 15u, (RD16(base + 16u * i + 4) >> 8) & 15u, RD32(base + 16u * i + 8),
+					RD32(base + 16u * i + 12));
+			}
+			uint32_t na = RD32(vp + 4), ns = RD32(vp + 8);
+			for (uint32_t i = 0; i < na; ++i) {
+				uint32_t a = vp + 16 + i * 8u;
+				fprintf(stderr, "  attr stream %u off %u fmt %u comps %u reg %u\n", RD16(a), RD16(a + 2), RD8(a + 4), RD8(a + 5), RD16(a + 6));
+			}
+			for (uint32_t i = 0; i < ns; ++i)
+				fprintf(stderr, "  stream %u stride %u\n", i, RD16(vp + 16 + 16u * 8u + i * 4u));
+			uint32_t idx0 = index_type == 0x01000000u ? RD32(indices) : RD16(indices);
+			uint32_t stride = RD16(vp + 16 + 16u * 8u);
+			fprintf(stderr, "  vertex %u bytes:", idx0);
+			for (uint32_t k = 0; k < stride && k < 48; ++k)
+				fprintf(stderr, " %02x", RD8(s->streams[0] + idx0 * stride + k));
+			for (uint32_t v = 0; v < 6 && ns > 1; ++v) {
+				uint32_t iv = index_type == 0x01000000u ? RD32(indices + v * 4u) : RD16(indices + v * 2u);
+				uint32_t st1 = RD16(vp + 16 + 16u * 8u + 4u);
+				fprintf(stderr, "\n  v%u pos w %.3f s1:", iv, f32_of(RD32(s->streams[0] + iv * stride + 12)));
+				for (uint32_t k = 0; k < st1; ++k)
+					fprintf(stderr, " %02x", RD8(s->streams[1] + iv * st1 + k));
+			}
+			fprintf(stderr, "\n  uniforms:");
+			for (uint32_t k = 0; k < 24 + 48; ++k)
+				fprintf(stderr, "%s%.3f", k % 4 ? " " : " | ", f32_of(RD32(s->vertex_uniforms + k * 4u)));
+			fprintf(stderr, "\n");
+		}
+	}
+#endif
+	ST(st_skip[0] += 0);
+	if (d.vp.skinned && d.vp.bones < 0) {
+		ST(st_skip[0]++);
+		return;
+	}
+	/* GoW's fog composite reads the scene's depth as a texture (format 0x15000000), which isn't emulated: drawn
+	 * from a white depth it covered the whole scene (Kratos included) in fog colour. Left out until it is. */
+	if (d.fp.fog) {
+		ST(st_skip[1]++);
+		return;
+	}
+	/* a draw reading the scene's depth as a texture (format 0x15000000: soft particles and the like) isn't emulated;
+	 * drawn with a white texture it left white blobs */
+	if (d.fp.textured && (s->textures[0][1] & 0xFF000000u) == 0x15000000u) {
+		ST(st_skip[1]++);
+		return;
+	}
+	/* GoW's stencil shadows: volumes into the stencil (colour mask none), then a screen pass that subtracts the shadow
+	 * where the stencil was marked. Without stencil that pass darkened the whole screen (the first level came out
+	 * black): left out until stencil is emulated. */
+	{
+		uint32_t bi = RD32(fp + 4), cfn = (bi >> 8) & 15u;
+		if (RD32(fp + 8) && (cfn == 2u || cfn == 3u) && d.fp.nparams == 0) {
+			ST(st_skip[1]++);
+			return;
+		}
+	}
+	d.blend_info = RD32(fp + 4);
+	/* the colour write mask (low bits of the blend info, when the program has one): none means a depth/stencil-only
+	 * draw, which paints nothing */
+	if (RD32(fp + 8) && (d.blend_info & 0xFu) == 0) {
+		if (!(GPU_ON() ? s->has_depth : s->depth && s->depth_w) || !s->depth_write) {
+			ST(st_skip[2]++);
+			return;
+		}
+		d.depth_only = true;
+	}
+	d.blend = RD32(fp + 8) != 0;
+#ifdef GOW_GXM_TRACE
+	if (getenv("GOW_NO_RASTER") && getenv("GOW_NO_DECODE"))
+		return; /* host profiling: the game and the HLE alone */
+#endif
+	if (d.fp.textured) {
+		d.rgba = GPU_ON() ? 0 : decoded(s->textures[0], s->texture_palette[0]);
+		d.tw = s->textures[0][2] & 0xFFFFu;
+		d.th = s->textures[0][2] >> 16;
+		d.clamp = ((s->textures[0][3] >> 16) & 4u) != 0;
+		if (!d.tw || !d.th)
+			d.rgba = 0;
+	}
+	/* add, src ONE, dst ZERO for colour and alpha: a plain write */
+	if (d.blend && (d.blend_info & 0xFFFFFF00u) == 0x01011100u)
+		d.blend = false;
+	d.alpha_ref = d.fp.alpha_test >= 0 && s->fragment_uniforms
+		? f32_of(RD32(s->fragment_uniforms + (uint32_t)d.fp.alpha_test * 4u)) : 0.f;
+	if (d.fp.alpha_test >= 0 && (d.alpha_ref != d.alpha_ref || d.alpha_ref > 1.f))
+		d.alpha_ref = 0.f;
+	if (d.fp.alpha_test < 0 && d.vp.alpha_test >= 0 && s->vertex_uniforms) {
+		/* GoW's vertex programs carry the PS2's alpha test (gps_alphatest) to the fragment program */
+		float v[4];
+		for (int k = 0; k < 4; ++k)
+			v[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d.vp.alpha_test + (uint32_t)k) * 4u));
+		static float seen[16][4];
+		static int nseen;
+		bool known = false;
+		for (int i = 0; i < nseen; ++i)
+			known |= !memcmp(seen[i], v, sizeof v);
+		if (!known && nseen < 16) {
+			memcpy(seen[nseen++], v, sizeof v);
+			xsdk_log_write("vita: GXM: gps_alphatest %.4f %.4f %.4f %.4f (vertex program %08X, blend %08X, depth write %d)",
+				v[0], v[1], v[2], v[3], (unsigned)RD32(vp), (unsigned)d.blend_info, s->depth_write);
+		}
+		/* x the PS2's test (ATST: 0 never, 1 always, 2 less, 3 lequal, 4 equal, 5 gequal, 6 greater, 7 notequal), y
+		 * the reference: the passes it cuts (the fire around the blades, the ropes and nets of the scenery) were drawn
+		 * whole without it. The shader discards alpha <= ref (greater); gequal a hair under; the rest are left. */
+		int func = (int)(v[0] + 0.5f);
+		float ref = v[1];
+		if (!(gxm_gpu_debug & 0x8000u) && ref == ref && ref > 0.f && ref < 1.f && (func == 5 || func == 6)) {
+			d.fp.alpha_test = 0;
+			d.alpha_ref = func == 5 ? ref - 1.f / 512.f : ref;
+		}
+	}
+	float m[16], ucol[4] = {1, 1, 1, 1};
+	const float *mp = 0;
+	if (d.vp.matrix >= 0 && s->vertex_uniforms) {
+		for (int k = 0; k < 16; ++k)
+			m[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d.vp.matrix + (uint32_t)k) * 4u));
+		mp = m;
+	}
+	if (d.vp.color_uniform >= 0 && s->vertex_uniforms)
+		for (int k = 0; k < 4; ++k)
+			ucol[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d.vp.color_uniform + (uint32_t)k) * 4u));
+
+	/* a fragment program's constant colour (the menu's clear and fade quads take theirs from gps_vColor) or alpha
+	 * multiplies what the vertices bring; fragment uniform buffers hold f32 here */
+	if (d.fp.frag_color >= 0 && s->fragment_uniforms)
+		for (int k = 0; k < 4; ++k)
+			ucol[k] *= f32_of(RD32(s->fragment_uniforms + ((uint32_t)d.fp.frag_color + (uint32_t)k) * 4u));
+	if (d.fp.frag_alpha >= 0 && s->fragment_uniforms)
+		ucol[3] *= f32_of(RD32(s->fragment_uniforms + (uint32_t)d.fp.frag_alpha * 4u));
+	bool u32 = index_type == 0x01000000u;
+	(void)u32; /* the trace build's */
+#ifdef GOW_GXM_TRACE
+	{
+		static uint32_t nd;
+		if (++nd % 1356u == 0) {
+			fprintf(stderr, "stats/1356 draws: tris %llu, px flat %llu sprite %llu generic %llu, decode %llu px %.0f ms, skipped: no bones %llu fog %llu mask0 %llu\n",
+				(unsigned long long)st_tri_drawn, (unsigned long long)st_px[0], (unsigned long long)st_px[1],
+				(unsigned long long)st_px[2], (unsigned long long)g_decode_px, g_decode_ns / 1e6,
+				(unsigned long long)st_skip[0], (unsigned long long)st_skip[1], (unsigned long long)st_skip[2]);
+			st_skip[0] = st_skip[1] = st_skip[2] = 0;
+			g_decode_px = g_decode_ns = 0;
+			st_tri_drawn = st_px[0] = st_px[1] = st_px[2] = 0;
+		}
+	}
+#endif
+	if (++g_vgen == 0) {
+		memset(g_vstamp, 0, sizeof g_vstamp);
+		g_vgen = 1;
+	}
+	/* on the GPU, a large draw reads only the bones its vertices use (gpu_mesh); the CPU's paths read them all */
+	if (d.vp.bones >= 0 && s->vertex_uniforms && (!GPU_ON() || count <= 96u || count == 288u)) {
+		uint32_t B = s->vertex_uniforms + (uint32_t)d.vp.bones * 4u;
+		for (int b = 0; b < 16; ++b)
+			for (int k = 0; k < 16; ++k)
+				d.bonef[b][k] = f32_of(RD32(B + (uint32_t)(b * 16 + k) * 4u));
+	}
+#ifdef GOW_GXM_TRACE
+	if (getenv("GOW_SKIP_COUNT") && count == (uint32_t)atoi(getenv("GOW_SKIP_COUNT")))
+		return;
+#endif
+#ifdef GOW_GPU
+	if (GPU_ON() && controls_screen(&d, vp, index_type, indices, count, mp, ucol))
+		return;
+	if (GPU_ON() && replace_key_icon(&d, vp, index_type, indices, count, mp, ucol))
+		return;
+#endif
+	if (replace_button_icon(&d, vp, index_type, indices, count, mp, ucol))
+		return;
+#ifdef GOW_GXM_TRACE
+	{
+		/* triangles by vertex program, per frame: where the work is */
+		static struct { uint32_t vp, draws, tris, prim; int skinned, bones, blend; } tab[256];
+		static uint32_t last_frame, frames;
+		uint32_t tris = (primitive >> 26) == 0 ? count / 3u : count > 2 ? count - 2u : 0u;
+		int k = 0;
+		while (k < 255 && tab[k].vp && tab[k].vp != vgxp)
+			++k;
+		tab[k].vp = vgxp;
+		tab[k].draws++;
+		tab[k].tris += tris;
+		tab[k].prim = primitive >> 26;
+		tab[k].skinned = d.vp.skinned;
+		tab[k].bones = d.vp.bones;
+		tab[k].blend = d.blend;
+		if (g_frame != last_frame) {
+			last_frame = g_frame;
+			if (++frames % 60u == 0) {
+				uint64_t all = 0, alld = 0;
+				for (int i = 0; i < 256 && tab[i].vp; ++i)
+					all += tab[i].tris, alld += tab[i].draws;
+				fprintf(stderr, "tris/frame %.0f draws/frame %.0f (frame %u)\n", all / 60.0, alld / 60.0, (unsigned)g_frame);
+				for (int n = 0; n < 10; ++n) {
+					int best = -1;
+					for (int i = 0; i < 256 && tab[i].vp; ++i)
+						if (tab[i].tris && (best < 0 || tab[i].tris > tab[best].tris))
+							best = i;
+					if (best < 0)
+						break;
+					fprintf(stderr, "  vp %08X prim %u skinned %d bones %d blend %d: %.0f tris %.1f draws\n", (unsigned)tab[best].vp,
+						(unsigned)tab[best].prim, tab[best].skinned, tab[best].bones, tab[best].blend, tab[best].tris / 60.0,
+						tab[best].draws / 60.0);
+					tab[best].tris = 0;
+				}
+				memset(tab, 0, sizeof tab);
+			}
+		}
+	}
+#endif
+#ifdef GOW_GXM_TRACE
+	{
+		/* host profiling: no drawing at all, as on the console where the GPU draws */
+		static int no_raster = -1;
+		if (no_raster < 0)
+			no_raster = getenv("GOW_NO_RASTER") != 0;
+		if (no_raster)
+			return;
+	}
+#endif
+#ifdef GOW_GPU
+	if (GPU_ON()) {
+		gpu_debug_update();
+		if ((gxm_gpu_debug & 0x1000u) && gxm_gpu_frame() % 150u == 0u) {
+			/* diagnostics: every draw of the frame */
+			static uint32_t lf, nl;
+			if (lf != gxm_gpu_frame()) {
+				lf = gxm_gpu_frame();
+				nl = 0;
+			}
+			if (nl++ < 400u) {
+				float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f;
+				bool u32i = index_type == 0x01000000u;
+				for (uint32_t i = 0; i < count && i < 64u; ++i) {
+					Vtx tv;
+					uint32_t ix = u32i ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+					if (vertex(&d, vp, ix, mp, ucol, &tv)) {
+						lx = fminf(lx, tv.x); hx = fmaxf(hx, tv.x); ly = fminf(ly, tv.y); hy = fmaxf(hy, tv.y);
+					}
+				}
+				xsdk_log_write("vita: draw: f %u #%u vgxp %08X tex %d %08X h %08X %ux%u n %u prim %u blend %08X/%d ucol %.2f %.2f %.2f %.2f box %.0f,%.0f-%.0f,%.0f tgt %08X",
+					(unsigned)gxm_gpu_frame(), (unsigned)nl, (unsigned)RD32(vp), d.fp.textured, (unsigned)s->textures[0][0],
+					d.fp.textured ? (unsigned)gxm_soft_texture_hash(s->textures[0], s->texture_palette[0]) : 0u,
+					(unsigned)(s->textures[0][2] & 0xFFFFu), (unsigned)(s->textures[0][2] >> 16), (unsigned)count,
+					(unsigned)(primitive >> 26), (unsigned)d.blend_info, d.blend, ucol[0], ucol[1], ucol[2], ucol[3], lx, ly, hx,
+					hy, (unsigned)s->target);
+			}
+		}
+		if ((gxm_gpu_debug & 0x800u) && d.fp.textured && gxm_gpu_frame() % 150u == 0u) {
+			/* diagnostics: the frame's large textures and where they land (finding a screen's art) */
+			static uint32_t logged_frame, n_logged;
+			if (logged_frame != gxm_gpu_frame()) {
+				logged_frame = gxm_gpu_frame();
+				n_logged = 0;
+			}
+			uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
+			if (tw * th >= 64u * 64u && n_logged < 300u) {
+				float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f;
+				bool u32i = index_type == 0x01000000u;
+				for (uint32_t i = 0; i < count && i < 12u; ++i) {
+					Vtx tv;
+					uint32_t ix = u32i ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+					if (vertex(&d, vp, ix, mp, ucol, &tv)) {
+						lx = fminf(lx, tv.x); hx = fmaxf(hx, tv.x); ly = fminf(ly, tv.y); hy = fmaxf(hy, tv.y);
+					}
+				}
+				if (count > 6u || hx - lx > 40.f || hy - ly > 40.f) {
+				++n_logged;
+				xsdk_log_write("vita: tex draw: frame %u tex %08X hash %08X fmt %08X %ux%u count %u vgxp %08X model %d box %.0f,%.0f-%.0f,%.0f target %08X",
+					(unsigned)gxm_gpu_frame(), (unsigned)s->textures[0][0],
+					(unsigned)gxm_soft_texture_hash(s->textures[0], s->texture_palette[0]), (unsigned)s->textures[0][1], (unsigned)tw,
+					(unsigned)th, (unsigned)count, (unsigned)RD32(vp), d.vp.model, lx, ly, hx, hy, (unsigned)s->target);
+				}
+			}
+		}
+		if (gxm_gpu_debug & 0xF8u) {
+			uint32_t cs = (d.blend_info >> 16) & 15u, cd = (d.blend_info >> 20) & 15u;
+			bool add = d.blend && cs == 1u && cd == 1u;
+			if (((gxm_gpu_debug & 8u) && add) || ((gxm_gpu_debug & 16u) && add && d.vp.model) ||
+				((gxm_gpu_debug & 32u) && d.blend && cd == 5u && !s->depth_write) ||
+				((gxm_gpu_debug & 128u) && d.blend && !add && cd != 5u)) {
+				TEND(0);
+				return;
+			}
+		}
+		if (gxm_gpu_debug & 0x4000u) {
+			uint32_t cs = (d.blend_info >> 16) & 15u, cd = (d.blend_info >> 20) & 15u;
+			if (d.blend && d.vp.model && s->depth_write && cs == 1u && cd == 5u) {
+				TEND(0);
+				return;
+			}
+		}
+		if ((gxm_gpu_debug & 4u) && s->depth_func == 1u && !s->depth_write) {
+			TEND(0);
+			return;
+		}
+		/* small draws that aren't models (the letters of text, a quad each; icons, the HUD) go the CPU-transform way:
+		 * on X360 Mobile, drawn through the mesh program, the last of a scene's letters came and went from frame to
+		 * frame (the menu's text flickered), and through this path they stay; their few vertices cost nothing */
+		/* not a Bink movie frame: its three planes are packed on the mesh path (the CPU-transform one sampled the
+		 * luma plane alone, and the movies came out magenta) */
+		bool movie = d.fp.yuv[0] && d.fp.yuv[1] && d.fp.yuv[2] && d.fp.yuv[3];
+		bool small2d = !d.vp.model && count <= 64u && !movie && !(gxm_gpu_debug & 0x400u);
+		if ((gxm_gpu_debug & 2u) || small2d || !gpu_mesh(&d, vp, primitive, index_type, indices, count, mp, ucol)) {
+			TSTART(5);
+			if (d.vp.bones >= 0 && s->vertex_uniforms && count > 96u) {
+				uint32_t B = s->vertex_uniforms + (uint32_t)d.vp.bones * 4u;
+				for (int b = 0; b < 16; ++b)
+					for (int k = 0; k < 16; ++k)
+						d.bonef[b][k] = f32_of(RD32(B + (uint32_t)(b * 16 + k) * 4u));
+			}
+			gpu_submit(&d, vp, primitive, index_type, indices, count, mp, ucol);
+			TEND(5);
+		}
+		TEND(0);
+		return;
+	}
+#endif
+#ifdef GOW_GXM_TRACE
+	{
+		static int traced, seen_draws;
+		static int from = -1;
+		if (from < 0)
+			from = getenv("GOW_TRACE_FROM") ? atoi(getenv("GOW_TRACE_FROM")) : 0;
+		bool hit = true;
+		float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f;
+		if (getenv("GOW_TRACE_AT")) {
+			int tx = 0, ty = 0;
+			sscanf(getenv("GOW_TRACE_AT"), "%d,%d", &tx, &ty);
+			for (uint32_t i = 0; i < count && i < 4096; ++i) {
+				Vtx tv;
+				uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+				if (vertex_compute(&d, vp, ix, mp, ucol, &tv)) {
+					lx = fminf(lx, tv.x); hx = fmaxf(hx, tv.x); ly = fminf(ly, tv.y); hy = fmaxf(hy, tv.y);
+				}
+			}
+			if (tx < 0)
+				hit = (hx - lx) < 40.f && (hy - ly) < 40.f && hx > lx && count <= 600;
+			else
+			hit = lx <= tx && tx <= hx && ly <= ty && ty <= hy && count < 3000 && !(lx < 5.f && hx > 700.f);
+		}
+		if (getenv("GOW_TRACE_TEX")) {
+			char want[16];
+			snprintf(want, sizeof want, "%08X", (unsigned)s->textures[0][0]);
+			static int nt;
+			if (strstr(getenv("GOW_TRACE_TEX"), want) && nt++ < 60) {
+				float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f, z0 = 1e9f, z1 = -1e9f, wmin = 1e9f;
+				int ok = 0;
+				for (uint32_t i = 0; i < count; ++i) {
+					Vtx tv;
+					uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+					if (!vertex_compute(&d, vp, ix, mp, ucol, &tv))
+						continue;
+					ok++;
+					bx0 = fminf(bx0, tv.x); bx1 = fmaxf(bx1, tv.x); by0 = fminf(by0, tv.y); by1 = fmaxf(by1, tv.y);
+					z0 = fminf(z0, tv.z); z1 = fmaxf(z1, tv.z); wmin = fminf(wmin, tv.w);
+				}
+				fprintf(stderr, "tex %s draw#%u vp %08X count %u ok %d box %.0f,%.0f-%.0f,%.0f z %.4f..%.4f wmin %.2f dfunc %u dwrite %d depth %ux%u vpz %.3f %.3f blend %08X/%d ucol %.2f %.2f %.2f %.2f\n",
+					want, (unsigned)seen_draws, (unsigned)vgxp, (unsigned)count, ok, bx0, by0, bx1, by1, z0, z1, wmin,
+					(unsigned)s->depth_func, s->depth_write, (unsigned)s->depth_w, (unsigned)s->depth_h, s->vp_zo, s->vp_zs,
+					(unsigned)RD32(fp + 4), (int)RD32(fp + 8), ucol[0], ucol[1], ucol[2], ucol[3]);
+			}
+		}
+		if (getenv("GOW_DUMP_GXP")) {
+			/* a program's .gxp to a file, once (its size at +8) */
+			char want[16];
+			snprintf(want, sizeof want, "%08X", (unsigned)vgxp);
+			static char done[4096];
+			for (int pass = 0; pass < 2; ++pass) {
+			uint32_t g = pass ? fgxp : vgxp;
+			snprintf(want, sizeof want, "%08X", (unsigned)g);
+			if (strstr(getenv("GOW_DUMP_GXP"), want) && !strstr(done, want) && strlen(done) < 4000) {
+				strcat(done, want);
+				uint32_t size = RD32(g + 8);
+				char path[64];
+				snprintf(path, sizeof path, "gxp_%s.bin", want);
+				FILE *f = fopen(path, "wb");
+				for (uint32_t i = 0; f && i < size && i < 65536u; ++i)
+					fputc(RD8(g + i), f);
+				if (f)
+					fclose(f);
+			}
+			}
+		}
+		static int icons;
+		if (hit && getenv("GOW_TRACE_AT") && d.vp.color_uniform >= 0 && s->vertex_uniforms && icons++ < 20000) {
+			fprintf(stderr, "icon draw frame %u streams %08X idx %08X vu %08X at %.0f,%.0f size %.0fx%.0f vp %08X count %u tex %08X %ux%u matcol %.3f %.3f %.3f %.3f ucol %.3f %.3f %.3f %.3f\n",
+				(unsigned)g_frame, (unsigned)s->streams[0], (unsigned)indices, (unsigned)s->vertex_uniforms,
+				lx, ly, hx - lx, hy - ly, (unsigned)vgxp, (unsigned)count, (unsigned)s->textures[0][0],
+				(unsigned)(s->textures[0][2] & 0xFFFFu), (unsigned)(s->textures[0][2] >> 16),
+				f32_of(RD32(s->vertex_uniforms + (uint32_t)d.vp.color_uniform * 4u)),
+				f32_of(RD32(s->vertex_uniforms + (uint32_t)d.vp.color_uniform * 4u + 4)),
+				f32_of(RD32(s->vertex_uniforms + (uint32_t)d.vp.color_uniform * 4u + 8)),
+				f32_of(RD32(s->vertex_uniforms + (uint32_t)d.vp.color_uniform * 4u + 12)), ucol[0], ucol[1], ucol[2], ucol[3]);
+		}
+		static int from_frame = -1;
+		if (from_frame < 0)
+			from_frame = getenv("GOW_TRACE_FRAME") ? atoi(getenv("GOW_TRACE_FRAME")) : 0;
+		if (hit && (int)g_frame >= from_frame && ++seen_draws > from && traced < 400) {
+			traced++;
+			Vtx tv;
+			fprintf(stderr, "dfunc %u dwrite %d hasdepth %d cull %u vpset %d zs %.3f zo %.3f ",
+				(unsigned)s->depth_func, s->depth_write, s->has_depth || s->depth, (unsigned)s->cull, s->viewport_set,
+				s->vp_zs, s->vp_zo);
+			fprintf(stderr, "draw vp %08X fp %08X blend %08X/%u prim %u count %u tex %08X fmt %08X %ux%u flags %X stride %u target %08X %ux%u\n",
+				(unsigned)vgxp, (unsigned)fgxp, (unsigned)d.blend_info, (unsigned)d.blend,
+				(unsigned)(primitive >> 26), (unsigned)count, (unsigned)s->textures[0][0], (unsigned)s->textures[0][1],
+				(unsigned)(s->textures[0][2] & 0xFFFFu), (unsigned)(s->textures[0][2] >> 16),
+				(unsigned)(s->textures[0][3] >> 16), (unsigned)(s->textures[0][3] & 0xFFFFu), (unsigned)s->target,
+				(unsigned)s->target_width, (unsigned)s->target_height);
+			uint32_t nv_trace = getenv("GOW_TRACE_NV") ? (uint32_t)atoi(getenv("GOW_TRACE_NV")) : 6u;
+			for (uint32_t i = 0; i < count && i < nv_trace; ++i) {
+				uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+				if (vertex(&d, vp, ix, mp, ucol, &tv))
+					fprintf(stderr, "  v%u: %.1f %.1f w %.2f uv %.3f %.3f col %.3f %.3f %.3f %.3f\n", (unsigned)ix, tv.x, tv.y,
+						tv.w, tv.u, tv.v, tv.r, tv.g, tv.b, tv.a);
+			}
+		}
+	}
+#endif
+#define IDX(i) (u32 ? RD32(indices + (i) * 4u) : RD16(indices + (i) * 2u))
+#ifdef GOW_GXM_TRACE
+	uint32_t probe_before = 0, probe_addr = 0;
+	if (getenv("GOW_PROBE") && (!getenv("GOW_TRACE_FRAME") || (int)g_frame >= atoi(getenv("GOW_TRACE_FRAME")))) {
+		int px = 0, py = 0;
+		sscanf(getenv("GOW_PROBE"), "%d,%d", &px, &py);
+		if ((uint32_t)px < s->target_width && (uint32_t)py < s->target_height) {
+			probe_addr = s->target + ((uint32_t)py * s->target_stride + (uint32_t)px) * 4u;
+			probe_before = RD32(probe_addr);
+		}
+	}
+#endif
+	raster_all(&d, vp, primitive, index_type, indices, count, mp, ucol);
+#ifdef GOW_GXM_TRACE
+	if (probe_addr) {
+		uint32_t after = RD32(probe_addr);
+		if (after != probe_before && (after & 0xFF) > 230 && ((after >> 8) & 0xFF) > 230 && ((after >> 16) & 0xFF) > 230) {
+			static int n;
+			if (n < 30 && vgxp == 0x139FA5E0u) {
+				for (uint32_t i = 0; i < 6; ++i) {
+					Vtx tv;
+					uint32_t ix = index_type == 0x01000000u ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+					if (vertex_compute(&d, vp, ix, mp, ucol, &tv))
+						fprintf(stderr, "  vtx col %.3f %.3f %.3f %.3f\n", tv.r, tv.g, tv.b, tv.a);
+				}
+			}
+			if (n++ < 30)
+				fprintf(stderr, "probe white by vp %08X fp %08X blend %08X count %u tex %08X fmt %08X %ux%u textured %d rgba %p ucol %.2f %.2f %.2f %.2f frame %u\n",
+					(unsigned)vgxp, (unsigned)fgxp, (unsigned)d.blend_info, (unsigned)count, (unsigned)s->textures[0][0],
+					(unsigned)s->textures[0][1], (unsigned)(s->textures[0][2] & 0xFFFF), (unsigned)(s->textures[0][2] >> 16),
+					d.fp.textured, (void *)d.rgba, ucol[0], ucol[1], ucol[2], ucol[3], (unsigned)g_frame);
+		}
+	}
+#endif
+#undef IDX
+}

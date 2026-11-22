@@ -1,0 +1,1275 @@
+#include "gxm_gpu.h"
+
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "gow_collection_shaders.h"
+#include "xsdk/gpu.h"
+#include "xsdk/log.h"
+#include "xsdk/present.h"
+#include "xsdk/shader.h"
+#include "xsdk/texture.h"
+
+/* ---- the lock: the game's threads draw, the platform's thread presented before the game did ---- */
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_ready, g_active;
+static uint32_t g_display_w, g_display_h;
+static uint32_t g_frame = 1; /* presented frames */
+#include <time.h>
+static uint64_t now_ns(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+/* where the time goes: draws (ring writes and state), waits on the ring, texture uploads, presenting */
+static uint64_t g_ns_draw, g_ns_ring_wait, g_ns_upload, g_ns_present, g_uploads, g_tris;
+
+void gxm_gpu_lock(void) { pthread_mutex_lock(&g_lock); }
+void gxm_gpu_unlock(void) { pthread_mutex_unlock(&g_lock); }
+bool gxm_gpu_active(void) { return __atomic_load_n(&g_active, __ATOMIC_ACQUIRE); }
+bool gxm_gpu_ready(void) { return g_ready; }
+
+/* GPU memory is written with volatile 32-bit stores only (xsdk docs/PITFALLS.md) */
+static inline uint32_t bits_of(float f)
+{
+	uint32_t u;
+	memcpy(&u, &f, 4);
+	return u;
+}
+
+/* ---- the ring of vertices and indices: chunks, each fenced before it's written again ---- */
+enum { RING_CHUNK = 2u << 20, RING_CHUNKS = 8, RING_BYTES = RING_CHUNK * RING_CHUNKS };
+static volatile uint32_t *g_ring;
+static uint32_t g_ring_gpu, g_ring_pos, g_chunk_fence[RING_CHUNKS];
+
+/* bytes (multiple of 4, at most a chunk) of the ring, never across a chunk's end; NULL if the GPU didn't catch up */
+static volatile uint32_t *ring_alloc(uint32_t bytes, uint32_t *gpu_address)
+{
+	bytes = (bytes + 63u) & ~63u;
+	if (bytes > RING_CHUNK)
+		return 0;
+	uint32_t chunk = g_ring_pos / RING_CHUNK;
+	if (g_ring_pos + bytes > (chunk + 1u) * RING_CHUNK) {
+		/* the next chunk: what was queued in this one is fenced; the next is written once the GPU passed its fence */
+		g_chunk_fence[chunk] = xsdk_gpu_fence();
+		chunk = (chunk + 1u) % RING_CHUNKS;
+		g_ring_pos = chunk * RING_CHUNK;
+		if (g_chunk_fence[chunk] && !xsdk_gpu_fence_done(g_chunk_fence[chunk])) {
+			uint64_t t0 = now_ns();
+			NTSTATUS status = xsdk_gpu_wait(g_chunk_fence[chunk], 2000);
+			g_ns_ring_wait += now_ns() - t0;
+			if (!NT_SUCCESS(status)) {
+				xsdk_log_write("gow: GPU: the vertex ring's wait failed: 0x%08X", (unsigned)status);
+				return 0;
+			}
+		}
+		g_chunk_fence[chunk] = 0;
+	}
+	volatile uint32_t *p = g_ring + g_ring_pos / 4u;
+	*gpu_address = g_ring_gpu + g_ring_pos;
+	g_ring_pos += bytes;
+	return p;
+}
+
+/* ---- the shaders and fixed states ---- */
+static XsdkShader g_vs, g_ps, g_vs_mesh, g_ps_yuv;
+static XsdkRasterState g_raster[3]; /* cull none, clockwise, counter-clockwise (on screen) */
+static XsdkSamplerState g_sampler[2]; /* wrap, clamp */
+static XsdkDepthStencilState g_depth[2][8][2]; /* test, func, write */
+static XsdkTexture g_white;
+static XsdkTexture g_buttons[5];
+static XsdkTexture g_controls_tex; /* the controls screen (tools/make_xbox_ui.py) */
+static bool g_have_controls;
+static XsdkTexture g_keys[2]; /* LB, RB */
+static bool g_have_keys;
+static bool g_have_buttons;
+
+static const XsdkVertexElement g_layout[] = {
+	{.usage = XSDK_USAGE_POSITION, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 0},
+	{.usage = XSDK_USAGE_COLOR, .format = XSDK_VERTEX_UBYTE4N, .offset_bytes = 16},
+	{.usage = XSDK_USAGE_TEXCOORD, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 20},
+};
+enum { VERTEX_BYTES = 28 };
+static const XsdkVertexElement g_mesh_layout[] = {
+	{.usage = XSDK_USAGE_POSITION, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 0},
+	{.usage = XSDK_USAGE_COLOR, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 16},
+	{.usage = XSDK_USAGE_TEXCOORD, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 32},
+	{.usage = XSDK_USAGE_TEXCOORD, .usage_index = 1, .format = XSDK_VERTEX_FLOAT3, .offset_bytes = 40},
+	{.usage = XSDK_USAGE_TEXCOORD, .usage_index = 2, .format = XSDK_VERTEX_FLOAT3, .offset_bytes = 52},
+};
+
+/* ---- the texture pool: one block of GPU memory, in 4 KiB pages ---- */
+enum { PAGE = 4096u, MAX_EXTENTS = 4096, MAX_PENDING = 4096 };
+static volatile uint32_t *g_pool;
+static uint32_t g_pool_gpu;
+static uint32_t g_pool_bytes;
+static struct {
+	uint32_t off, size;
+} g_free[MAX_EXTENTS];
+static int g_free_n;
+static struct {
+	uint32_t off, size, frame;
+} g_pending[MAX_PENDING];
+static int g_pending_n;
+
+static void pool_release(uint32_t off, uint32_t size)
+{
+	int i = 0;
+	while (i < g_free_n && g_free[i].off < off)
+		++i;
+	/* merge with the extents before and after */
+	if (i > 0 && g_free[i - 1].off + g_free[i - 1].size == off) {
+		g_free[i - 1].size += size;
+		if (i < g_free_n && off + size == g_free[i].off) {
+			g_free[i - 1].size += g_free[i].size;
+			memmove(&g_free[i], &g_free[i + 1], (size_t)(g_free_n - i - 1) * sizeof g_free[0]);
+			--g_free_n;
+		}
+		return;
+	}
+	if (i < g_free_n && off + size == g_free[i].off) {
+		g_free[i].off = off;
+		g_free[i].size += size;
+		return;
+	}
+	if (g_free_n >= MAX_EXTENTS)
+		return; /* lost: the pool is too fragmented to track */
+	memmove(&g_free[i + 1], &g_free[i], (size_t)(g_free_n - i) * sizeof g_free[0]);
+	g_free[i].off = off;
+	g_free[i].size = size;
+	++g_free_n;
+}
+
+/* memory the GPU may still read (drawn in the last frames): free once those frames are shown */
+static void pool_free_later(uint32_t off, uint32_t size)
+{
+	if (g_pending_n >= MAX_PENDING) {
+		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+		for (int i = 0; i < g_pending_n; ++i)
+			pool_release(g_pending[i].off, g_pending[i].size);
+		g_pending_n = 0;
+	}
+	g_pending[g_pending_n].off = off;
+	g_pending[g_pending_n].size = size;
+	g_pending[g_pending_n].frame = g_frame;
+	++g_pending_n;
+}
+
+static void pool_collect(bool all)
+{
+	int k = 0;
+	for (int i = 0; i < g_pending_n; ++i) {
+		if (all || g_pending[i].frame + 3u <= g_frame)
+			pool_release(g_pending[i].off, g_pending[i].size);
+		else
+			g_pending[k++] = g_pending[i];
+	}
+	g_pending_n = k;
+}
+
+static bool pool_alloc(uint32_t size, uint32_t *off)
+{
+	size = (size + PAGE - 1u) & ~(PAGE - 1u);
+	for (int i = 0; i < g_free_n; ++i)
+		if (g_free[i].size >= size) {
+			*off = g_free[i].off;
+			g_free[i].off += size;
+			g_free[i].size -= size;
+			if (!g_free[i].size) {
+				memmove(&g_free[i], &g_free[i + 1], (size_t)(g_free_n - i - 1) * sizeof g_free[0]);
+				--g_free_n;
+			}
+			return true;
+		}
+	return false;
+}
+
+/* ---- textures the game loads: decoded by gxm_soft.c, uploaded once, checked once a frame ---- */
+enum { TEX_SETS = 512, TEX_WAYS = 8 };
+typedef struct {
+	uint32_t key[5];
+	XsdkTexture tex;
+	uint32_t off, size;
+	uint32_t hash, checked, used;
+	uint32_t rewrites; /* times found changed: a texture rewritten often (a movie's, a render's) gets no mip levels */
+	bool live;
+} GpuTex;
+static GpuTex g_tex[TEX_SETS][TEX_WAYS];
+
+static uint32_t key_hash(const uint32_t k[5])
+{
+	uint32_t h = 2166136261u;
+	for (int i = 0; i < 5; ++i)
+		h = (h ^ k[i]) * 16777619u;
+	return h ^ (h >> 15);
+}
+
+static void tex_drop(GpuTex *t)
+{
+	if (t->live)
+		pool_free_later(t->off, t->size);
+	t->live = false;
+}
+
+enum { BUF_SETS = 1024, BUF_WAYS = 4 };
+static GxmGpuBuf g_buf[BUF_SETS][BUF_WAYS];
+
+static void buf_drop(GxmGpuBuf *b)
+{
+	if (b->live)
+		pool_free_later(b->gpu - g_pool_gpu, (b->bytes + PAGE - 1u) & ~(PAGE - 1u));
+	b->live = false;
+}
+
+/* the least recently used texture or buffer not drawn in the last frames goes, to make room */
+static bool tex_evict_one(void)
+{
+	GpuTex *lru = 0;
+	for (int s = 0; s < TEX_SETS; ++s)
+		for (int w = 0; w < TEX_WAYS; ++w) {
+			GpuTex *t = &g_tex[s][w];
+			if (t->live && t->used + 3u <= g_frame && (!lru || t->used < lru->used))
+				lru = t;
+		}
+	GxmGpuBuf *blru = 0;
+	for (int s = 0; s < BUF_SETS; ++s)
+		for (int w = 0; w < BUF_WAYS; ++w) {
+			GxmGpuBuf *b = &g_buf[s][w];
+			if (b->live && b->used + 3u <= g_frame && (!blru || b->used < blru->used))
+				blru = b;
+		}
+	if (blru && (!lru || blru->used < lru->used)) {
+		buf_drop(blru);
+		return true;
+	}
+	if (!lru)
+		return false;
+	tex_drop(lru);
+	return true;
+}
+
+/* pool memory, making room as textures do; false: none even after waiting for the GPU */
+static bool pool_get(uint32_t bytes, uint32_t *off)
+{
+	bool got = pool_alloc(bytes, off);
+	while (!got && tex_evict_one()) {
+		pool_collect(false);
+		got = pool_alloc(bytes, off);
+	}
+	if (!got) {
+		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+		pool_collect(true);
+		got = pool_alloc(bytes, off);
+		while (!got && tex_evict_one()) {
+			pool_collect(true);
+			got = pool_alloc(bytes, off);
+		}
+	}
+	return got;
+}
+
+static uint32_t *g_upload;
+static uint32_t g_upload_texels;
+
+/* set around a texture_of call for a Bink frame: its chroma planes (the texture is the three planes packed) */
+static const uint32_t *g_yuv_cr, *g_yuv_cb;
+static const float *g_yuv_k; /* its constants to decode the frame to colours on the CPU (unused: 0, packed planes;
+                              * the GPU combines them, see shaders/gxm_yuv.frag) */
+
+static uint32_t tex_hash_of(const uint32_t tex[4], uint32_t palette)
+{
+	uint32_t h = gxm_soft_texture_hash(tex, palette);
+	if (g_yuv_cr)
+		h ^= gxm_soft_texture_hash(g_yuv_cr, 0) * 31u ^ gxm_soft_texture_hash(g_yuv_cb, 0) * 7u;
+	return h;
+}
+
+static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
+{
+	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
+	if (!tex[0] || !w || !h || w > 4096u || h > 4096u)
+		return &g_white;
+	if (g_yuv_cr)
+		palette = g_yuv_cr[0] ^ g_yuv_cb[0] * 3u ^ 0x59555600u; /* the packed planes: a key of their own */
+	uint32_t key[5] = {tex[0], tex[1], tex[2], tex[3], palette};
+	GpuTex *set = g_tex[key_hash(key) % TEX_SETS], *t = 0, *victim = &set[0];
+	for (int i = 0; i < TEX_WAYS; ++i) {
+		if (set[i].live && !memcmp(set[i].key, key, sizeof key)) {
+			t = &set[i];
+			break;
+		}
+		if (!set[i].live || (victim->live && (victim->used == g_frame || set[i].used < victim->used) &&
+				set[i].used != g_frame))
+			victim = &set[i];
+	}
+	uint32_t rewrites = 0;
+	if (t) {
+		t->used = g_frame;
+		if (t->checked == g_frame)
+			return &t->tex;
+		t->checked = g_frame;
+		uint32_t hash = tex_hash_of(tex, palette);
+		if (hash == t->hash)
+			return &t->tex;
+		/* rewritten (still loading, or streamed): uploaded again into memory of its own, the old freed later */
+		rewrites = t->rewrites + 1u;
+		tex_drop(t);
+		victim = t;
+	} else {
+		tex_drop(victim);
+	}
+	/* mip levels, as the Vita samples them: without, textures drawn small (distant scenery, particles) came out as
+	 * scattered, flickering texels. A texture rewritten as it's used (a movie frame) gets its base level only; one
+	 * rewritten a few times (streamed in as a level loads) keeps them (without, the scenery shimmered). */
+	uint32_t levels = 1;
+	if (rewrites < 4u && !g_yuv_cr)
+		for (uint32_t m = w > h ? w : h; m > 1u && levels < 12u; m >>= 1)
+			++levels;
+	XsdkTexture nt;
+	if (!NT_SUCCESS(xsdk_texture_init(&nt, XSDK_FORMAT_A8R8G8B8, w, h, levels, true)))
+		return &g_white;
+	uint32_t off = 0;
+	if (!pool_get(nt.size_bytes, &off)) {
+		static unsigned said;
+		if (said++ < 8u)
+			xsdk_log_write("gow: GPU: no texture memory for %ux%u (drawn white)", (unsigned)w, (unsigned)h);
+		return &g_white;
+	}
+	uint64_t up0 = now_ns();
+	if (w * h > g_upload_texels) {
+		free(g_upload);
+		g_upload = malloc((size_t)w * h * 4u);
+		g_upload_texels = g_upload ? w * h : 0;
+		if (!g_upload) {
+			pool_release(off, (nt.size_bytes + PAGE - 1u) & ~(PAGE - 1u));
+			return &g_white;
+		}
+	}
+	if (g_yuv_cr ? !gxm_soft_decode_yuv(tex, g_yuv_cr, g_yuv_cb, g_yuv_k, g_upload) : !gxm_soft_decode_texture(tex, palette, g_upload)) {
+		pool_release(off, (nt.size_bytes + PAGE - 1u) & ~(PAGE - 1u));
+		return &g_white;
+	}
+	/* 0xAABBGGRR to the format's 0xAARRGGBB */
+	for (uint32_t i = 0, n = w * h; i < n; ++i) {
+		uint32_t c = g_upload[i];
+		g_upload[i] = (c & 0xFF00FF00u) | (c & 0xFFu) << 16 | (c >> 16 & 0xFFu);
+	}
+	xsdk_texture_attach(&nt, g_pool + off / 4u);
+	xsdk_texture_upload(&nt, 0, g_upload, w * 4u);
+	for (uint32_t level = 1, lw = w, lh = h; level < nt.levels; ++level) {
+		/* each level a 2x2 box of the one above, in place (each written texel lies before those still to read) */
+		uint32_t nw = lw > 1u ? lw / 2u : 1u, nh = lh > 1u ? lh / 2u : 1u;
+		for (uint32_t y = 0; y < nh; ++y)
+			for (uint32_t x = 0; x < nw; ++x) {
+				uint32_t x0 = x * 2u < lw ? x * 2u : lw - 1u, x1 = x * 2u + 1u < lw ? x * 2u + 1u : x0;
+				uint32_t y0 = y * 2u < lh ? y * 2u : lh - 1u, y1 = y * 2u + 1u < lh ? y * 2u + 1u : y0;
+				uint32_t a = g_upload[y0 * lw + x0], b = g_upload[y0 * lw + x1], c = g_upload[y1 * lw + x0],
+					d = g_upload[y1 * lw + x1], o = 0;
+				for (int sh = 0; sh < 32; sh += 8)
+					o |= (((a >> sh & 255u) + (b >> sh & 255u) + (c >> sh & 255u) + (d >> sh & 255u) + 2u) / 4u) << sh;
+				g_upload[y * nw + x] = o;
+			}
+		lw = nw;
+		lh = nh;
+		xsdk_texture_upload(&nt, level, g_upload, lw * 4u);
+	}
+	xsdk_gpu_invalidate(nt.address, nt.size_bytes);
+	memcpy(victim->key, key, sizeof key);
+	victim->tex = nt;
+	victim->off = off;
+	victim->size = (nt.size_bytes + PAGE - 1u) & ~(PAGE - 1u);
+	victim->hash = tex_hash_of(tex, palette);
+	victim->checked = victim->used = g_frame;
+	victim->rewrites = rewrites;
+	victim->live = true;
+	g_ns_upload += now_ns() - up0;
+	++g_uploads;
+	return &victim->tex;
+}
+
+/* ---- render targets: a GXM colour surface each, in eDRAM while drawn, resolved into a texture ---- */
+enum { MAX_RTS = 16 };
+typedef struct {
+	uint32_t addr, w, h, aw, ah;
+	XsdkTexture tex;
+	bool made, content;
+	uint32_t color_tile, depth_tile;
+	uint32_t used;
+} Rt;
+static Rt g_rts[MAX_RTS];
+static Rt *g_cur;
+static uint32_t g_edram_next;
+
+static Rt *rt_of(uint32_t addr)
+{
+	for (int i = 0; i < MAX_RTS; ++i)
+		if (g_rts[i].made && g_rts[i].addr == addr)
+			return &g_rts[i];
+	return 0;
+}
+
+/* diagnostics: draws with no scene to go to, presents that waited for a scene, scenes, mesh draws */
+static uint32_t g_lost, g_waited, g_nscenes, g_meshes, g_draws2d;
+
+/* where draws stand: what was last set, so a draw sets only what changed (a resolve or a target clears it) */
+static struct {
+	bool valid;
+	int prog, raster;
+	bool yuv;
+	const XsdkTexture *tex;
+	uint32_t tex_address; /* the slot's texture is replaced in place (rewritten, evicted): its memory tells */
+	int sampler;
+	float alpha_ref;
+	float premul;
+	uint32_t blend_key;
+	int depth_key;
+	uint32_t scissor[4];
+} g_set;
+
+static void state_reset(void) { memset(&g_set, 0, sizeof g_set); }
+
+static void set_target(Rt *rt)
+{
+	xsdk_gpu_set_target_at(rt->aw, rt->ah, rt->color_tile, rt->depth_tile);
+	state_reset();
+}
+
+/* eDRAM, in blocks: a colour block for each surface drawn, a depth block for each depth surface (and size). Depth
+ * follows the game's depth surface, not the colour surface: GoW draws a frame over several colour surfaces sharing
+ * one depth surface, loading what the scene before left (a block per colour surface lost it, and the water and rain
+ * drawn after the models showed through them). Blocks are taken upward; when eDRAM is full, all are let go. */
+enum { MAX_BLOCKS = 48 };
+static struct {
+	uint32_t kind, key, w, h, tile, tiles;
+	bool live;
+} g_ed[MAX_BLOCKS];
+
+static void edram_forget_all(void)
+{
+	memset(g_ed, 0, sizeof g_ed);
+	g_edram_next = 0;
+}
+
+/* kind 0 colour (key: the surface), 1 depth (key: the depth surface) */
+static bool edram_block(uint32_t kind, uint32_t key, uint32_t w, uint32_t h, uint32_t tiles, uint32_t *tile, bool *fresh)
+{
+	int free_slot = -1;
+	for (int i = 0; i < MAX_BLOCKS; ++i) {
+		if (g_ed[i].live && g_ed[i].kind == kind && g_ed[i].key == key && g_ed[i].w == w && g_ed[i].h == h) {
+			*tile = g_ed[i].tile;
+			*fresh = false;
+			return true;
+		}
+		if (!g_ed[i].live && free_slot < 0)
+			free_slot = i;
+	}
+	if (free_slot < 0 || g_edram_next + tiles > XSDK_EDRAM_TILES)
+		return false;
+	g_ed[free_slot] = (typeof(g_ed[0])){kind, key, w, h, g_edram_next, tiles, true};
+	*tile = g_edram_next;
+	*fresh = true;
+	g_edram_next += tiles;
+	return true;
+}
+
+/* GXM blend factor (gxm_soft.c's factor_i) to Xenos */
+static uint32_t xfactor(uint32_t f)
+{
+	static const uint32_t map[10] = {XSDK_BLEND_ZERO, XSDK_BLEND_ONE, XSDK_BLEND_SRC_COLOR,
+		XSDK_BLEND_ONE_MINUS_SRC_COLOR, XSDK_BLEND_SRC_ALPHA, XSDK_BLEND_ONE_MINUS_SRC_ALPHA, XSDK_BLEND_DST_COLOR,
+		XSDK_BLEND_ONE_MINUS_DST_COLOR, XSDK_BLEND_DST_ALPHA, XSDK_BLEND_ONE_MINUS_DST_ALPHA};
+	return f < 10u ? map[f] : XSDK_BLEND_ONE;
+}
+
+static uint32_t xop(uint32_t func)
+{
+	switch (func) {
+	case 2: return XSDK_BLEND_OP_SUBTRACT;
+	case 3: return XSDK_BLEND_OP_REVERSE_SUBTRACT;
+	case 4: return XSDK_BLEND_OP_MIN;
+	case 5: return XSDK_BLEND_OP_MAX;
+	default: return XSDK_BLEND_OP_ADD;
+	}
+}
+
+/* key: bit 31 blending, the GXM blend info's factors and functions, then the Xenos write mask */
+static void set_blend(bool blend, uint32_t info, uint32_t mask)
+{
+	uint32_t key = (blend ? 0x80000000u | (info & 0x7FFFFF00u) : 0u) | mask | 0x40000000u;
+	if (g_set.valid && g_set.blend_key == key)
+		return;
+	g_set.blend_key = key;
+	XsdkBlend b = {.color_source = XSDK_BLEND_ONE, .color_dest = XSDK_BLEND_ZERO, .color_op = XSDK_BLEND_OP_ADD,
+		.alpha_source = XSDK_BLEND_ONE, .alpha_dest = XSDK_BLEND_ZERO, .alpha_op = XSDK_BLEND_OP_ADD,
+		.write_mask = mask};
+	if (blend) {
+		uint32_t cf = (info >> 8) & 15u, af = (info >> 12) & 15u;
+		if (cf) {
+			b.color_source = xfactor((info >> 16) & 15u);
+			b.color_dest = xfactor((info >> 20) & 15u);
+			b.color_op = xop(cf);
+		}
+		if (af) {
+			b.alpha_source = xfactor((info >> 24) & 15u);
+			b.alpha_dest = xfactor((info >> 28) & 15u);
+			b.alpha_op = xop(af);
+		}
+	}
+	XsdkBlendState st;
+	xsdk_gpu_blend_state(&st, &b);
+	xsdk_gpu_set_blend(&st);
+}
+
+static void set_depth(bool test, uint32_t func, bool write)
+{
+	int key = test ? 1 + (int)(func & 7u) * 2 + (write ? 1 : 0) : 0;
+	if (g_set.valid && g_set.depth_key == key)
+		return;
+	g_set.depth_key = key;
+	xsdk_gpu_set_depth_stencil(&g_depth[test][func & 7u][write]);
+}
+
+static void set_scissor(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+	if (!g_cur)
+		return;
+	if (x1 > g_cur->aw) x1 = g_cur->aw;
+	if (y1 > g_cur->ah) y1 = g_cur->ah;
+	if (x0 >= x1 || y0 >= y1) {
+		x0 = y0 = 0;
+		x1 = y1 = 1;
+	}
+	uint32_t s[4] = {x0, y0, x1, y1};
+	if (g_set.valid && !memcmp(g_set.scissor, s, sizeof s))
+		return;
+	memcpy(g_set.scissor, s, sizeof s);
+	xsdk_gpu_set_scissor(x0, y0, x1 - x0, y1 - y0);
+}
+
+static void set_raster(int k)
+{
+	if (g_set.valid && g_set.raster == k)
+		return;
+	g_set.raster = k;
+	xsdk_gpu_set_raster(&g_raster[k]);
+}
+
+/* prog 1: pre-transformed vertices (gxm_draw.vert), 2: GoW's vertex programs (gxm_mesh.vert) */
+static float g_premul_next; /* the next set_program's premultiply flag (apply_state sets it) */
+static void set_program_of(int prog, const XsdkTexture *tex, int sampler, float alpha_ref)
+{
+	float premul = g_premul_next;
+	g_premul_next = 0.f;
+	if (!g_set.valid || g_set.prog != prog || g_set.yuv) {
+		g_set.yuv = false;
+		xsdk_gpu_set_shaders(prog == 2 ? &g_vs_mesh : &g_vs, &g_ps);
+		xsdk_built_shader_set_literals(prog == 2 ? &gxm_mesh_vert : &gxm_draw_vert);
+		xsdk_built_shader_set_literals(&gxm_draw_frag);
+		g_set.prog = prog;
+	}
+	if (!g_set.valid || g_set.tex != tex || g_set.tex_address != (uint32_t)tex->address || g_set.sampler != sampler) {
+		xsdk_gpu_set_texture(GXM_DRAW_FRAG_SAMPLER_0_0, tex, &g_sampler[sampler]);
+		g_set.tex = tex;
+		g_set.tex_address = (uint32_t)tex->address;
+		g_set.sampler = sampler;
+	}
+	if (!g_set.valid || g_set.alpha_ref != alpha_ref || g_set.premul != premul) {
+		float ref[4] = {alpha_ref, premul, 0, 0};
+		xsdk_gpu_set_pixel_constants(GXM_DRAW_FRAG_PUSH, ref, GXM_DRAW_FRAG_PUSH_REGISTERS);
+		g_set.alpha_ref = alpha_ref;
+		g_set.premul = premul;
+	}
+}
+
+static void set_program(const XsdkTexture *tex, int sampler, float alpha_ref)
+{
+	if (g_set.valid)
+		set_raster(0);
+	set_program_of(1, tex, sampler, alpha_ref);
+}
+
+/* vertices (target pixels times w) into the ring as clip space for a target aw x ah; pixel centres are D3D9's on
+ * Xenos and GL's on the Vita, so everything moves half a pixel up and left */
+static bool put_triangles(const GxmGpuVertex *v, uint32_t nv, const uint32_t *idx, uint32_t ni, float us, float vs)
+{
+	uint32_t va, ia;
+	volatile uint32_t *vp = ring_alloc(nv * VERTEX_BYTES, &va);
+	if (!vp)
+		return false;
+	volatile uint32_t *ip = ring_alloc(ni * 4u, &ia);
+	if (!ip)
+		return false;
+	const float sx = 2.f / (float)g_cur->aw, sy = 2.f / (float)g_cur->ah;
+	for (uint32_t i = 0; i < nv; ++i) {
+		const GxmGpuVertex *s = &v[i];
+		float w = s->w;
+		vp[0] = bits_of((s->x - 0.5f * w) * sx - w);
+		vp[1] = bits_of(w - (s->y - 0.5f * w) * sy);
+		vp[2] = bits_of(0.5f * (s->z + w)); /* window depth -1..1 to Xenos's 0..1 (see gxm_gpu_draw_mesh) */
+		vp[3] = bits_of(w);
+		vp[4] = s->rgba;
+		vp[5] = bits_of(s->u * us);
+		vp[6] = bits_of(s->v * vs);
+		vp += 7;
+	}
+	for (uint32_t i = 0; i < ni; ++i)
+		ip[i] = idx[i];
+	xsdk_gpu_invalidate(va, nv * VERTEX_BYTES);
+	xsdk_gpu_invalidate(ia, ni * 4u);
+	xsdk_gpu_set_vertices(0, va, nv * VERTEX_BYTES);
+	xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, ia, ni, true);
+	if (!g_set.valid)
+		g_set.raster = 0; /* the target's: none */
+	g_set.valid = true;
+	return true;
+}
+
+/* a rectangle in target pixels (z the window depth) */
+static void quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, float z, uint32_t rgba)
+{
+	GxmGpuVertex q[4] = {
+		{x0, y0, z, 1.f, rgba, u0, v0},
+		{x1, y0, z, 1.f, rgba, u1, v0},
+		{x0, y1, z, 1.f, rgba, u0, v1},
+		{x1, y1, z, 1.f, rgba, u1, v1},
+	};
+	static const uint32_t idx[6] = {0, 1, 2, 2, 1, 3};
+	put_triangles(q, 4, idx, 6, 1.f, 1.f);
+}
+
+/* ---- set-up ---- */
+static bool make_texture(XsdkTexture *t, uint32_t w, uint32_t h, const uint32_t *rgba)
+{
+	if (!NT_SUCCESS(xsdk_texture_create(t, XSDK_FORMAT_A8R8G8B8, w, h, 1, true)))
+		return false;
+	uint32_t *argb = malloc((size_t)w * h * 4u);
+	if (!argb)
+		return false;
+	for (uint32_t i = 0; i < w * h; ++i) {
+		uint32_t c = rgba[i];
+		argb[i] = (c & 0xFF00FF00u) | (c & 0xFFu) << 16 | (c >> 16 & 0xFFu);
+	}
+	xsdk_texture_upload(t, 0, argb, w * 4u);
+	free(argb);
+	xsdk_gpu_invalidate(t->address, t->size_bytes);
+	return true;
+}
+
+bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
+{
+	gxm_gpu_lock();
+	g_display_w = display_width;
+	g_display_h = display_height;
+	NTSTATUS st = xsdk_shader_load(&g_vs, gxm_draw_vert.container, gxm_draw_vert.container_bytes);
+	if (NT_SUCCESS(st))
+		st = xsdk_shader_load(&g_ps, gxm_draw_frag.container, gxm_draw_frag.container_bytes);
+	if (NT_SUCCESS(st))
+		st = xsdk_shader_set_vertex_layout(&g_vs, g_layout, 3, (const uint32_t[]){VERTEX_BYTES});
+	if (NT_SUCCESS(st))
+		st = xsdk_shader_load(&g_ps_yuv, gxm_yuv_frag.container, gxm_yuv_frag.container_bytes);
+	if (NT_SUCCESS(st))
+		st = xsdk_shader_load(&g_vs_mesh, gxm_mesh_vert.container, gxm_mesh_vert.container_bytes);
+	if (NT_SUCCESS(st))
+		st = xsdk_shader_set_vertex_layout(&g_vs_mesh, g_mesh_layout, 5, (const uint32_t[]){GXM_MESH_VERTEX_BYTES});
+	if (!NT_SUCCESS(st)) {
+		xsdk_log_write("gow: GPU: the GXM shaders didn't load: 0x%08X (CPU rasterizer kept)", (unsigned)st);
+		gxm_gpu_unlock();
+		return false;
+	}
+	g_ring = xsdk_gpu_alloc(RING_BYTES);
+	static const uint32_t pools[] = {64u << 20, 48u << 20, 32u << 20, 24u << 20, 16u << 20};
+	for (unsigned i = 0; i < sizeof pools / sizeof pools[0] && !g_pool; ++i) {
+		g_pool = xsdk_gpu_alloc(pools[i]);
+		g_pool_bytes = g_pool ? pools[i] : 0;
+	}
+	uint32_t white = 0xFFFFFFFFu;
+	if (!g_ring || !g_pool || !make_texture(&g_white, 1, 1, &white)) {
+		xsdk_log_write("gow: GPU: no GPU memory for the GXM path (CPU rasterizer kept)");
+		gxm_gpu_unlock();
+		return false;
+	}
+	g_ring_gpu = xsdk_gpu_address(g_ring);
+	g_pool_gpu = xsdk_gpu_address(g_pool);
+	for (int k = 0; k < 3; ++k) {
+		/* on screen (y down, as the Vita's): 1 culls clockwise triangles, 2 counter-clockwise ones */
+		XsdkRaster r = {.cull = k == 0 ? XSDK_CULL_NONE : k == 1 ? XSDK_CULL_FRONT : XSDK_CULL_BACK,
+			.front_clockwise = true, .fill = XSDK_FILL_SOLID};
+		xsdk_gpu_raster_state(&g_raster[k], &r);
+	}
+	g_free[0].off = 0;
+	g_free[0].size = g_pool_bytes;
+	g_free_n = 1;
+	for (int c = 0; c < 2; ++c) {
+		XsdkSampler s = {.mag_filter = XSDK_FILTER_LINEAR, .min_filter = XSDK_FILTER_LINEAR,
+			.mip_filter = XSDK_FILTER_LINEAR, .address_u = c ? XSDK_ADDRESS_CLAMP : XSDK_ADDRESS_WRAP,
+			.address_v = c ? XSDK_ADDRESS_CLAMP : XSDK_ADDRESS_WRAP};
+		xsdk_texture_sampler_state(&g_sampler[c], &s);
+	}
+	for (int t = 0; t < 2; ++t)
+		for (int f = 0; f < 8; ++f)
+			for (int w = 0; w < 2; ++w) {
+				XsdkDepthStencil d = {.depth_test = t != 0, .depth_write = t && w, .depth_compare = (uint32_t)f};
+				xsdk_gpu_depth_stencil_state(&g_depth[t][f][w], &d);
+			}
+	/* the Xbox buttons: A, B, X, Y from the UI art (tools/make_xbox_ui.py); the plain dark disc drawn */
+	{
+		extern const unsigned gow_xbox_button_size;
+		extern const uint32_t gow_xbox_buttons[];
+		enum { BS = 64 };
+		uint32_t n = gow_xbox_button_size;
+		uint32_t *img = malloc(BS * BS * 4);
+		g_have_buttons = img != 0;
+		for (int b = 0; b < 4 && img; ++b) {
+			memcpy(img, gow_xbox_buttons + (size_t)b * n * n, (size_t)n * n * 4u);
+			g_have_buttons &= make_texture(&g_buttons[b], n, n, img);
+		}
+		if (img) {
+			gxm_soft_button_image(-1, img, BS);
+			g_have_buttons &= make_texture(&g_buttons[4], BS, BS, img);
+		}
+		free(img);
+		extern const unsigned gow_xbox_key_w, gow_xbox_key_h;
+		extern const uint32_t gow_xbox_keys[];
+		g_have_keys = make_texture(&g_keys[0], gow_xbox_key_w, gow_xbox_key_h, gow_xbox_keys) &&
+			make_texture(&g_keys[1], gow_xbox_key_w, gow_xbox_key_h, gow_xbox_keys + gow_xbox_key_w * gow_xbox_key_h);
+		extern const unsigned gow_xbox_controls_w, gow_xbox_controls_h;
+		extern const uint32_t gow_xbox_controls[];
+		g_have_controls = make_texture(&g_controls_tex, gow_xbox_controls_w, gow_xbox_controls_h, gow_xbox_controls);
+		xsdk_log_write("gow: GPU: controls screen image %ux%u %s", gow_xbox_controls_w, gow_xbox_controls_h,
+			g_have_controls ? "ready" : "not made (no memory)");
+	}
+	g_ready = true;
+	xsdk_log_write("gow: GPU: GXM draws on Xenos (texture pool %u MiB, vertex ring %u MiB)",
+		(unsigned)(g_pool_bytes >> 20), (unsigned)(RING_BYTES >> 20));
+	gxm_gpu_unlock();
+	return true;
+}
+
+/* ---- scenes ---- */
+void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint32_t depth_key, bool load,
+	float background)
+{
+	if (!g_ready || !target || !width || !height || width > 2048u || height > 2048u)
+		return;
+	gxm_gpu_lock();
+	__atomic_store_n(&g_active, true, __ATOMIC_RELEASE);
+	Rt *rt = rt_of(target);
+	uint32_t aw = (width + 31u) & ~31u, ah = (height + 31u) & ~31u;
+	if (rt && (rt->w != width || rt->h != height)) {
+		/* the surface was made again at another size: its texture too (the GPU may still read the old one) */
+		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+		xsdk_texture_free(&rt->tex);
+		rt->made = false;
+		rt = 0;
+	}
+	if (!rt) {
+		Rt *slot = 0;
+		for (int i = 0; i < MAX_RTS && !slot; ++i)
+			if (!g_rts[i].made)
+				slot = &g_rts[i];
+		if (!slot) {
+			slot = &g_rts[0];
+			for (int i = 1; i < MAX_RTS; ++i)
+				if (g_rts[i].used < slot->used)
+					slot = &g_rts[i];
+			xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+			xsdk_texture_free(&slot->tex);
+			slot->made = false;
+		}
+		memset(slot, 0, sizeof *slot);
+		if (!NT_SUCCESS(xsdk_texture_create(&slot->tex, XSDK_FORMAT_A8R8G8B8, aw, ah, 1, true))) {
+			xsdk_log_write("gow: GPU: no memory for a %ux%u render target", (unsigned)width, (unsigned)height);
+			g_cur = 0;
+			gxm_gpu_unlock();
+			return;
+		}
+		slot->addr = target;
+		slot->w = width;
+		slot->h = height;
+		slot->aw = aw;
+		slot->ah = ah;
+		slot->made = true;
+		rt = slot;
+		xsdk_log_write("gow: GPU: render target %08X, %ux%u", (unsigned)target, (unsigned)width, (unsigned)height);
+	}
+	rt->used = g_frame;
+	g_cur = rt;
+	++g_nscenes;
+	uint32_t tiles = xsdk_gpu_target_tiles(aw, ah), ctile = 0, dtile = 0;
+	bool cfresh = true, dfresh = true;
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		/* no depth surface: a scratch depth block (depth is off for such scenes) */
+		if (edram_block(0, target, aw, ah, tiles, &ctile, &cfresh) &&
+			edram_block(1, depth_key ? depth_key : 0xFFFFFFFFu, aw, ah, tiles, &dtile, &dfresh))
+			break;
+		edram_forget_all();
+	}
+	rt->color_tile = ctile;
+	rt->depth_tile = dtile;
+	bool restore = cfresh && rt->content; /* what the surface held, drawn back into eDRAM */
+	if (dfresh)
+		load = false; /* nothing kept to load */
+	bool depth = depth_key != 0;
+	set_target(rt);
+	set_scissor(0, 0, aw, ah);
+	if (restore) {
+		/* what the surface held: drawn back into eDRAM */
+		set_blend(false, 0, XSDK_WRITE_ALL);
+		set_depth(false, 0, false);
+		set_program(&rt->tex, 1, -1.f);
+		quad(0, 0, (float)aw, (float)ah, 0.f, 0.f, 1.f, 1.f, 0.f, 0xFFFFFFFFu);
+	}
+	if (depth && !load) {
+		/* the depth clear: a screen of the background depth, written always, no colour */
+		float z = background < 0.f ? 0.f : background > 1.f ? 1.f : background;
+		set_blend(false, 0, 0);
+		set_depth(true, XSDK_COMPARE_ALWAYS, true);
+		set_program(&g_white, 0, -1.f);
+		quad(0, 0, (float)aw, (float)ah, 0.f, 0.f, 1.f, 1.f, z, 0xFFFFFFFFu);
+	}
+	gxm_gpu_unlock();
+}
+
+static bool present_locked(uint32_t base, uint32_t width, uint32_t height);
+/* a present waiting for the scene being drawn to end (gxm_gpu_present) */
+static struct {
+	bool on;
+	uint32_t base, width, height;
+} g_present_wait;
+void gxm_gpu_end_scene(void)
+{
+	if (!g_ready)
+		return;
+	gxm_gpu_lock();
+	if (g_cur) {
+		/* the surface into its texture; eDRAM kept as it is, so the next scene on it goes on from there */
+		xsdk_gpu_set_resolve_clears(false, false);
+		xsdk_gpu_resolve_texture(&g_cur->tex, 0);
+		g_cur->content = true;
+		/* a resolve leaves no target behind: set again for whatever draws next */
+		set_target(g_cur);
+	}
+	g_cur = 0;
+	if (g_present_wait.on) {
+		g_present_wait.on = false;
+		present_locked(g_present_wait.base, g_present_wait.width, g_present_wait.height);
+	}
+	gxm_gpu_unlock();
+}
+
+/* GXM's colour mask (R 8, G 4, B 2, A 1) to Xenos's (R 1, G 2, B 4, A 8) */
+static uint32_t xmask(uint32_t m)
+{
+	return (m & 8u ? XSDK_WRITE_RED : 0u) | (m & 4u ? XSDK_WRITE_GREEN : 0u) | (m & 2u ? XSDK_WRITE_BLUE : 0u) |
+		(m & 1u ? XSDK_WRITE_ALPHA : 0u);
+}
+
+static void apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **tex, float *us, float *vs)
+{
+	*us = *vs = 1.f;
+	const XsdkTexture *t = &g_white;
+	if (d->textured) {
+		Rt *rt = rt_of(d->tex[0]);
+		uint32_t tw = d->tex[2] & 0xFFFFu, th = d->tex[2] >> 16;
+		if (rt && rt->content) {
+			/* a surface drawn earlier: its texture, the coordinates scaled from the GXM texture's size. Also when it's
+			 * the surface being drawn: its texture holds it as the last scene left it, which is what the Vita's scene
+			 * reads (guest memory never receives the GPU's pixels, so reading it there showed stale frames) */
+			t = &rt->tex;
+			*us = tw ? (float)tw / (float)rt->aw : 1.f;
+			*vs = th ? (float)th / (float)rt->ah : 1.f;
+		} else {
+			/* a texture inside a surface but not at its start (a part of it): not read from the GPU yet; said once */
+			for (int i = 0; i < MAX_RTS; ++i) {
+				Rt *o = &g_rts[i];
+				if (o->made && d->tex[0] > o->addr && d->tex[0] < o->addr + o->w * o->h * 4u) {
+					static uint32_t said[16];
+					int k = 0;
+					while (k < 16 && said[k] && said[k] != d->tex[0])
+						++k;
+					if (k < 16 && !said[k]) {
+						said[k] = d->tex[0];
+						xsdk_log_write("gow: GPU: texture %08X (%ux%u, format %08X) lies inside render target %08X",
+							(unsigned)d->tex[0], (unsigned)tw, (unsigned)th, (unsigned)d->tex[1], (unsigned)o->addr);
+					}
+				}
+			}
+			t = texture_of(d->tex, d->palette);
+		}
+	}
+	*tex = t;
+	if (d->yuv) {
+		/* Bink: its own pixel shader; the three planes packed into one texture */
+		g_yuv_cr = d->yuv_tex[0];
+		g_yuv_cb = d->yuv_tex[1];
+		t = texture_of(d->tex, 0);
+		g_yuv_cr = g_yuv_cb = 0;
+		g_yuv_k = 0;
+		*tex = t;
+		set_blend(d->blend, d->blend_info, d->blend ? xmask(d->blend_info & 0xFu) : XSDK_WRITE_ALL);
+		set_depth(d->depth_test, d->depth_func, d->depth_write);
+		set_scissor(d->clip_x0, d->clip_y0, d->clip_x1, d->clip_y1);
+		if (!g_set.valid || g_set.prog != prog || !g_set.yuv) {
+			xsdk_gpu_set_shaders(prog == 2 ? &g_vs_mesh : &g_vs, &g_ps_yuv);
+			xsdk_built_shader_set_literals(prog == 2 ? &gxm_mesh_vert : &gxm_draw_vert);
+			xsdk_built_shader_set_literals(&gxm_yuv_frag);
+			g_set.prog = prog;
+			g_set.yuv = true;
+		}
+		if (prog == 1)
+			set_raster(0);
+		xsdk_gpu_set_texture(GXM_YUV_FRAG_SAMPLER_0_0, t, &g_sampler[1]);
+		xsdk_gpu_set_pixel_constants(GXM_YUV_FRAG_PUSH, d->yuv_c, GXM_YUV_FRAG_PUSH_REGISTERS);
+		g_set.tex = 0;
+		g_set.alpha_ref = -12345.f; /* the movie's constants are over the alpha reference's register */
+		return;
+	}
+	uint32_t mask = d->depth_only ? 0u : d->blend ? xmask(d->blend_info & 0xFu) : XSDK_WRITE_ALL;
+	set_blend(d->blend, d->blend_info, mask);
+	set_depth(d->depth_test, d->depth_func, d->depth_write);
+	set_scissor(d->clip_x0, d->clip_y0, d->clip_x1, d->clip_y1);
+	g_premul_next = d->premultiply ? 1.f : 0.f;
+	if (prog == 1)
+		set_program(t, d->clamp ? 1 : 0, d->alpha_ref);
+	else
+		set_program_of(prog, t, d->clamp ? 1 : 0, d->alpha_ref);
+}
+
+static void apply_state(const GxmGpuDraw *d, const XsdkTexture **tex, float *us, float *vs)
+{
+	apply_state_of(1, d, tex, us, vs);
+}
+
+void gxm_gpu_draw(const GxmGpuDraw *d, const GxmGpuVertex *v, uint32_t nv, const uint32_t *idx, uint32_t ni)
+{
+	if (!g_ready || !nv || ni < 3u)
+		return;
+	gxm_gpu_lock();
+	uint64_t t0 = now_ns();
+	if (g_cur) {
+		const XsdkTexture *t;
+		float us, vs;
+		apply_state(d, &t, &us, &vs);
+		if (!put_triangles(v, nv, idx, ni, us, vs))
+			++g_lost;
+		g_tris += ni / 3u;
+		++g_draws2d;
+	} else {
+		++g_lost;
+	}
+	g_ns_draw += now_ns() - t0;
+	gxm_gpu_unlock();
+}
+
+void gxm_gpu_button(float x0, float y0, float x1, float y1, int button, float alpha, const GxmGpuDraw *state)
+{
+	if (!g_ready || !g_have_buttons)
+		return;
+	gxm_gpu_lock();
+	if (g_cur) {
+		/* the image is the disc's square; a little larger than the box, as the CPU path draws it */
+		float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, r = ((x1 - x0) + (y1 - y0)) * 0.25f;
+		if (r < 3.f)
+			r = 3.f;
+		r = r * 1.2f + 1.f; /* the art's buttons have a rim and shadow around the disc */
+		set_blend(true, 0x54541100u,XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE); /* SA, 1 - SA, add */
+		set_depth(false, 0, false);
+		set_scissor(state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1);
+		set_program(&g_buttons[button < 0 ? 4 : button & 3], 1, -1.f);
+		uint32_t a = (uint32_t)((alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha) * 255.f + 0.5f);
+		quad(cx - r, cy - r, cx + r, cy + r, 0.f, 0.f, 1.f, 1.f, 0.f, a << 24 | 0xFFFFFFu);
+	}
+	gxm_gpu_unlock();
+}
+
+void gxm_gpu_key(float x0, float y0, float x1, float y1, int key, float alpha, const GxmGpuDraw *state)
+{
+	if (!g_ready || !g_have_keys)
+		return;
+	gxm_gpu_lock();
+	if (g_cur) {
+		/* the art is 2:1 with a shadow around: centred on the Vita key's box, a little larger */
+		float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, hh = (y1 - y0) * 0.8f + 2.f, hw = hh * 2.f;
+		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE);
+		set_depth(false, 0, false);
+		set_scissor(state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1);
+		set_program(&g_keys[key & 1], 1, -1.f);
+		uint32_t a = (uint32_t)((alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha) * 255.f + 0.5f);
+		quad(cx - hw, cy - hh, cx + hw, cy + hh, 0.f, 0.f, 1.f, 1.f, 0.f, a << 24 | 0xFFFFFFu);
+	}
+	gxm_gpu_unlock();
+}
+
+void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *state)
+{
+	if (!g_ready || !g_have_controls)
+		return;
+	gxm_gpu_lock();
+	if (g_cur) {
+		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE); /* SA, 1 - SA, add */
+		set_depth(false, 0, false);
+		set_scissor(state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1);
+		set_program(&g_controls_tex, 1, -1.f);
+		quad(x0, y0, x1, y1, 0.f, 0.f, 1.f, 1.f, 0.f, 0xFFFFFFFFu);
+	}
+	gxm_gpu_unlock();
+}
+
+/* the present itself, the lock held */
+static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
+{
+	Rt *rt = rt_of(base);
+	if (!rt || !rt->content) {
+		return false;
+	}
+	uint32_t address;
+	uint64_t p0 = now_ns();
+	NTSTATUS st = xsdk_present_begin(&address, 1000);
+	if (!NT_SUCCESS(st)) {
+		static unsigned said;
+		if (said++ < 8u)
+			xsdk_log_write("gow: GPU: xsdk_present_begin failed: 0x%08X", (unsigned)st);
+		return false;
+	}
+	/* the display target takes eDRAM from tile 0: the surfaces there are drawn back from their textures */
+	edram_forget_all();
+	xsdk_gpu_set_target(g_display_w, g_display_h);
+	state_reset();
+	Rt display = {.aw = g_display_w, .ah = g_display_h};
+	g_cur = &display;
+	set_blend(false, 0, XSDK_WRITE_ALL);
+	set_depth(false, 0, false);
+	set_scissor(0, 0, g_display_w, g_display_h);
+	set_program(&rt->tex, 1, -1.f);
+	uint32_t w = width && width <= rt->w ? width : rt->w, h = height && height <= rt->h ? height : rt->h;
+	quad(0, 0, (float)g_display_w, (float)g_display_h, 0.f, 0.f, (float)w / (float)rt->aw, (float)h / (float)rt->ah,
+		0.f, 0xFFFFFFFFu);
+	xsdk_gpu_set_resolve_clears(true, true);
+	xsdk_gpu_resolve(address, g_display_w, g_display_h, 0xFF000000u);
+	xsdk_present_end();
+	g_ns_present += now_ns() - p0;
+	g_cur = 0;
+	state_reset();
+	++g_frame;
+	{
+		static uint64_t last;
+		uint64_t now = now_ns();
+		if (!last)
+			last = now;
+		if (now - last > 5000000000ull) {
+			double frames = 1.0;
+			static uint32_t last_frame;
+			frames = g_frame - last_frame ? (double)(g_frame - last_frame) : 1.0;
+			last_frame = g_frame;
+			xsdk_log_write("gow: GPU: per frame: draw %.1f ms (ring wait %.1f), uploads %.1f ms (%.1f), present %.1f ms, "
+				"%.0f triangles; %.1f scenes, %.1f meshes, %.1f 2d draws, %u lost, %u presents waited", g_ns_draw / 1e6 / frames,
+				g_ns_ring_wait / 1e6 / frames, g_ns_upload / 1e6 / frames, g_uploads / frames, g_ns_present / 1e6 / frames,
+				g_tris / frames, g_nscenes / frames, g_meshes / frames, g_draws2d / frames, (unsigned)g_lost,
+				(unsigned)g_waited);
+			g_lost = g_waited = g_nscenes = g_meshes = g_draws2d = 0;
+			g_ns_draw = g_ns_ring_wait = g_ns_upload = g_ns_present = g_uploads = g_tris = 0;
+			char line[640];
+			gxm_soft_stats(line, sizeof line, frames);
+			xsdk_log_write("gow: GXM per frame: %s", line);
+			last = now;
+		}
+	}
+	pool_collect(false);
+	return true;
+}
+
+/* sceDisplaySetFrameBuf comes from the game's display thread, at times while another thread's scene is being drawn:
+ * presenting then took eDRAM from that scene and left it without a target, and the rest of its draws (the menu's
+ * text, drawn last) were lost, a different number of letters each frame. It waits for the scene's end. */
+bool gxm_gpu_present(uint32_t base, uint32_t width, uint32_t height)
+{
+	if (!g_ready)
+		return false;
+	gxm_gpu_lock();
+	bool ok = true;
+	if (g_cur) {
+		++g_waited;
+		g_present_wait.on = true;
+		g_present_wait.base = base;
+		g_present_wait.width = width;
+		g_present_wait.height = height;
+	} else {
+		g_present_wait.on = false;
+		ok = present_locked(base, width, height);
+	}
+	gxm_gpu_unlock();
+	return ok;
+}
+
+/* ---- cached buffers ---- */
+uint32_t gxm_gpu_frame(void) { return g_frame; }
+
+/* a key's place: the BUF_WAYS slots of four sets in a row. A draw of text is a letter, each with buffers of its own:
+ * with a set's four slots taken in a frame, a new buffer pushed out one the frame still used (the draw's own index
+ * buffer at times), and letters went missing */
+enum { BUF_SPAN = 4 };
+static GxmGpuBuf *buf_slot(const uint32_t key[4], int i)
+{
+	uint32_t set = key_hash((const uint32_t[5]){key[0], key[1], key[2], key[3], 0x42554621u}) % BUF_SETS;
+	return &g_buf[(set + (uint32_t)(i / BUF_WAYS)) % BUF_SETS][i % BUF_WAYS];
+}
+
+GxmGpuBuf *gxm_gpu_buffer_find(const uint32_t key[4])
+{
+	gxm_gpu_lock();
+	GxmGpuBuf *found = 0;
+	for (int i = 0; i < BUF_WAYS * BUF_SPAN && !found; ++i) {
+		GxmGpuBuf *b = buf_slot(key, i);
+		if (b->live && !memcmp(b->key, key, sizeof b->key))
+			found = b;
+	}
+	if (found)
+		found->used = g_frame;
+	gxm_gpu_unlock();
+	return found;
+}
+
+GxmGpuBuf *gxm_gpu_buffer_alloc(const uint32_t key[4], uint32_t bytes, uint32_t hash)
+{
+	if (!g_ready || !bytes || bytes > (g_pool_bytes >> 2))
+		return 0;
+	gxm_gpu_lock();
+	GxmGpuBuf *victim = 0, *same = 0;
+	for (int i = 0; i < BUF_WAYS * BUF_SPAN; ++i) {
+		GxmGpuBuf *b = buf_slot(key, i);
+		if (b->live && !memcmp(b->key, key, sizeof b->key)) {
+			same = b;
+			break;
+		}
+		/* a free slot first, then the least recently used one not used this frame */
+		if (!b->live) {
+			if (!victim || victim->live)
+				victim = b;
+		} else if (b->used != g_frame && (!victim || (victim->live && (victim->used == g_frame || b->used < victim->used)))) {
+			victim = b;
+		}
+	}
+	if (same)
+		victim = same;
+	if (!victim) {
+		/* all used this frame: a buffer of its own outside the table can't be had, so the oldest goes */
+		victim = buf_slot(key, 0);
+		for (int i = 1; i < BUF_WAYS * BUF_SPAN; ++i)
+			if (buf_slot(key, i)->used < victim->used)
+				victim = buf_slot(key, i);
+	}
+	buf_drop(victim);
+	uint32_t off;
+	if (!pool_get(bytes, &off)) {
+		static unsigned said;
+		if (said++ < 8u)
+			xsdk_log_write("gow: GPU: no memory for a %u-byte vertex or index buffer", (unsigned)bytes);
+		gxm_gpu_unlock();
+		return 0;
+	}
+	memcpy(victim->key, key, sizeof victim->key);
+	victim->data = g_pool + off / 4u;
+	victim->gpu = g_pool_gpu + off;
+	victim->bytes = bytes;
+	victim->hash = hash;
+	victim->checked = victim->used = g_frame;
+	victim->user = 0;
+	victim->stable = 0;
+	victim->bones = 0;
+	victim->alpha_min = 1.f;
+	victim->full = 0;
+	victim->live = true;
+	gxm_gpu_unlock();
+	return victim;
+}
+
+void gxm_gpu_buffer_written(GxmGpuBuf *b)
+{
+	gxm_gpu_lock();
+	xsdk_gpu_invalidate(b->gpu, b->bytes);
+	gxm_gpu_unlock();
+}
+
+void gxm_gpu_draw_mesh(const GxmGpuMesh *m)
+{
+	if (!g_ready || !m->vertices || !m->indices || m->index_count < 3u)
+		return;
+	gxm_gpu_lock();
+	uint64_t t0 = now_ns();
+	++g_meshes;
+	if (!g_cur) {
+		++g_lost;
+		gxm_gpu_unlock();
+		return;
+	}
+	{
+		extern unsigned gxm_gpu_debug; /* gxm_soft.c's diagnostic switch: 0x100 every state set again each draw */
+		if (gxm_gpu_debug & 0x100u)
+			state_reset();
+	}
+	const XsdkTexture *t;
+	float us, vs;
+	apply_state_of(2, &m->st, &t, &us, &vs);
+	set_raster(m->cull == 1 ? 1 : m->cull == 2 ? 2 : 0);
+	enum { REGS = 83, SMALL = 19 };
+	static float c[REGS * 4];
+	memcpy(c, m->rows, sizeof m->rows);
+	memcpy(c + 16, m->ucol, 16);
+	c[20] = m->matrix ? 1.f : 0.f;
+	c[21] = m->skinned ? 1.f : 0.f;
+	c[22] = m->flat ? 1.f : 0.f;
+	c[23] = m->premultiply ? 1.f : 0.f;
+	/* the viewport to clip space for this target, half a pixel up and left (Xenos's pixel centres are D3D9's) */
+	float aw = (float)g_cur->aw, ah = (float)g_cur->ah;
+	c[24] = 2.f * m->vp[0] / aw;
+	c[25] = 2.f * (m->vp[1] - 0.5f) / aw - 1.f;
+	c[26] = -2.f * m->vp[2] / ah;
+	c[27] = 1.f - 2.f * (m->vp[3] - 0.5f) / ah;
+	float fz = m->vp[4] + m->vp[5];
+	/* GXM's window depth may run from -1 (GoW's viewport is GL's): Xenos clips below 0, which cut away the nearer
+	 * half of Kratos. Every depth goes through z' = (z + 1) / 2, which keeps their order and equalities. */
+	c[28] = 0.5f * m->vp[4];
+	c[29] = 0.5f * (m->vp[5] + 1.f);
+	c[30] = 0.5f * ((fz > 0.999999f ? 0.999999f : fz < -1.f ? -1.f : fz) + 1.f);
+	c[31] = 0.f;
+	c[32] = m->uvx[0], c[33] = m->uvx[1], c[34] = m->uvx[2], c[35] = 0.f;
+	c[36] = m->uvx[3], c[37] = m->uvx[4], c[38] = m->uvx[5], c[39] = 0.f;
+	c[40] = us, c[41] = vs, c[42] = m->lit ? 1.f : 0.f, c[43] = m->vcolor_x2 ? 1.f : 0.f;
+	memcpy(c + 44, m->light, sizeof m->light);
+	uint32_t nb = m->skinned && m->bones ? (m->bone_count && m->bone_count <= 16u ? m->bone_count : 16u) : 0u;
+	if (nb)
+		memcpy(c + SMALL * 4, m->bones, nb * 16u * sizeof(float));
+	xsdk_gpu_set_vertex_constants(GXM_MESH_VERT_UNIFORM_0_0, c, SMALL + nb * 4u);
+	xsdk_gpu_set_vertices(0, m->vertices->gpu, m->vertices->bytes);
+	uint32_t n = m->index_count, ia = m->indices->gpu;
+	switch (m->prim) {
+	case 0:
+		for (uint32_t off = 0; off + 3u <= n;) {
+			uint32_t k = n - off > 65535u / 3u * 3u ? 65535u / 3u * 3u : (n - off) / 3u * 3u;
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, ia + off * 4u, k, true);
+			off += k;
+		}
+		break;
+	case 3:
+		for (uint32_t off = 0; off + 2u < n;) {
+			uint32_t k = n - off > 65534u ? 65534u : n - off;
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_STRIP, ia + off * 4u, k, true);
+			if (off + k >= n)
+				break;
+			off += k - 2u; /* even: the strip's winding goes on as it was */
+		}
+		break;
+	case 4:
+		if (n <= 65535u)
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_FAN, ia, n, true);
+		break;
+	default:
+		break;
+	}
+	g_set.valid = true;
+	g_tris += n / 3u;
+	g_ns_draw += now_ns() - t0;
+	gxm_gpu_unlock();
+}

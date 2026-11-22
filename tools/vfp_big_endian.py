@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Copy recompiled C for a big-endian host (Xbox 360), fixing the VFP register view.
+
+rt.h keeps the VFP/NEON registers as a union: s[64] and f[64] (single precision) over d[32] and fd[32] (double). The
+Vita and the generated code take S(2k) as the low half of D(k), which is where it lies on a little-endian host. On the
+big-endian Xenon the low half of d[k] is s[2k + 1], so every constant single-register index is swapped with its
+pair: ".s[N]" -> ".s[N^1]", ".f[N]" -> ".f[N^1]". The d[] and fd[] views are untouched. The memcpy that move NEON lanes
+between d registers and arrays become VFP_GETV / VFP_SETV (rt.h).
+
+usage: vfp_big_endian.py <in dir> <out dir> <file> [<file> ...]   (paths relative to <in dir>)
+"""
+import os
+import re
+import sys
+
+PATTERN = re.compile(r"\.(s|f)\[(\d+)\]")
+# element copies between d registers and temporary arrays (vmovl, vshll, vext, vector arithmetic...) and lane loads and
+# stores: memcpy takes the host's byte order, so on big-endian they go through rt.h's VFP_GETV / VFP_SETV (arrays) and
+# VFP_STB / VFP_LDB (bytes k.. of a register's image), which move lanes by value. A register is c->vfp.d[N] or V.d[N]
+# (the copy a function keeps in locals).
+REG = r"&(?:c->vfp|V)\.d\[\d+\]"
+ARR = r"\w+(?: \+ \d+)?"
+GET = re.compile(r"memcpy\((" + ARR + r"), (" + REG + r"), (\d+)\)")
+SET = re.compile(r"memcpy\((" + REG + r"), (" + ARR + r"), (\d+)\)")
+STB = re.compile(r"memcpy\((G\([^()]*\)|" + ARR + r"), \(\(uint8_t \*\)(" + REG + r")\) \+ (\w+), (\d+)\)")
+LDB = re.compile(r"memcpy\(\(\(uint8_t \*\)(" + REG + r")\) \+ (\w+), (G\([^()]*\)|" + ARR + r"), (\d+)\)")
+
+
+def convert(text):
+    text = PATTERN.sub(lambda m: ".%s[%d]" % (m.group(1), int(m.group(2)) ^ 1), text)
+    text = GET.sub(r"VFP_GETV(\1, \2, \3)", text)
+    text = SET.sub(r"VFP_SETV(\1, \2, \3)", text)
+    text = STB.sub(r"VFP_STB(\1, \2, \3, \4)", text)
+    return LDB.sub(r"VFP_LDB(\1, \2, \3, \4)", text)
+
+
+def main(argv):
+    if len(argv) < 4:
+        raise SystemExit(__doc__)
+    src, dst = argv[1], argv[2]
+    for name in argv[3:]:
+        with open(os.path.join(src, name), encoding="utf-8") as f:
+            text = f.read()
+        out = os.path.join(dst, name)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        new = convert(text)
+        # rewrite only when it changes, so the build doesn't redo untouched files
+        if os.path.exists(out):
+            with open(out, encoding="utf-8") as f:
+                if f.read() == new:
+                    continue
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(new)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

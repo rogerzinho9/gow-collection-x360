@@ -1,0 +1,660 @@
+/* Vita HLE: semaphores, event flags, controller, touch, motion, display, AppUtil, Sysmodule, RTC, thread queries. */
+#ifdef GOW_GPU
+#include "../../graphics/xenos/gxm_gpu.h"
+#endif
+#include "vita_runtime.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "../../memory/guest_memory.h"
+#include "xsdk/log.h"
+
+#if defined(__PPC__) || defined(__powerpc__)
+#include "xsdk/thread.h"
+#endif
+
+#define SCE_KERNEL_ERROR_UNKNOWN_UID 0x80020001u
+#define SCE_KERNEL_ERROR_WAIT_TIMEOUT 0x80028005u
+#define SCE_KERNEL_ERROR_EVF_COND 0x8002802Eu
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_changed = PTHREAD_COND_INITIALIZER; /* any semaphore or event flag changed */
+
+/* ---- semaphores and event flags: one table, one lock, one condition (simple and correct; rarely hot) ---- */
+typedef struct {
+	bool used, is_flag;
+	uint32_t uid;
+	char name[32];
+	int32_t count, max;   /* semaphore */
+	uint32_t bits;        /* event flag */
+} Sync;
+
+#define MAX_SYNCS 256
+static Sync g_syncs[MAX_SYNCS];
+static uint32_t g_next_uid = 0x40020001u;
+
+static void guest_name(uint32_t address, char *out, size_t size)
+{
+	size_t n = 0;
+	for (; address && n + 1 < size; ++n) {
+		uint8_t ch = RD8(address + (uint32_t)n);
+		if (!ch)
+			break;
+		out[n] = (char)ch;
+	}
+	out[n] = 0;
+}
+
+static Sync *sync_new(bool is_flag, uint32_t name)
+{
+	for (int i = 0; i < MAX_SYNCS; ++i)
+		if (!g_syncs[i].used) {
+			Sync *s = &g_syncs[i];
+			memset(s, 0, sizeof *s);
+			s->used = true;
+			s->is_flag = is_flag;
+			s->uid = g_next_uid;
+			g_next_uid += 2;
+			guest_name(name, s->name, sizeof s->name);
+			return s;
+		}
+	gow_vita_stop("out of semaphores/event flags");
+}
+
+static Sync *sync_get(uint32_t uid, bool is_flag)
+{
+	for (int i = 0; i < MAX_SYNCS; ++i)
+		if (g_syncs[i].used && g_syncs[i].uid == uid && g_syncs[i].is_flag == is_flag)
+			return &g_syncs[i];
+	return 0;
+}
+
+static bool wait_until(struct timespec *deadline)
+{
+	if (!deadline) {
+		pthread_cond_wait(&g_changed, &g_lock);
+		return true;
+	}
+	return pthread_cond_timedwait(&g_changed, &g_lock, deadline) == 0;
+}
+
+static struct timespec *deadline_from(uint32_t timeout_ptr, struct timespec *ts)
+{
+	if (!timeout_ptr)
+		return 0;
+	uint32_t us = RD32(timeout_ptr);
+	clock_gettime(CLOCK_REALTIME, ts);
+	ts->tv_sec += us / 1000000u;
+	ts->tv_nsec += (long)(us % 1000000u) * 1000;
+	if (ts->tv_nsec >= 1000000000L) {
+		ts->tv_sec++;
+		ts->tv_nsec -= 1000000000L;
+	}
+	return ts;
+}
+
+/* sceKernelCreateSema(name, attr, init, max, opt) */
+static void h_create_sema(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Sync *s = sync_new(false, A0);
+	s->count = (int32_t)A2;
+	s->max = (int32_t)A3;
+	uint32_t uid = s->uid;
+	pthread_mutex_unlock(&g_lock);
+	RET(uid);
+}
+
+/* sceKernelWaitSema(uid, need, timeout*) */
+static void h_wait_sema(Cpu *c)
+{
+	struct timespec ts, *dl = deadline_from(A2, &ts);
+	int32_t need = (int32_t)(A1 ? A1 : 1u);
+	pthread_mutex_lock(&g_lock);
+	Sync *s = sync_get(A0, false);
+	uint32_t r = 0;
+	while (s && s->count < need) {
+		if (!wait_until(dl)) {
+			r = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+			break;
+		}
+		s = sync_get(A0, false);
+	}
+	if (!s)
+		r = SCE_KERNEL_ERROR_UNKNOWN_UID;
+	else if (!r)
+		s->count -= need;
+	pthread_mutex_unlock(&g_lock);
+	RET(r);
+}
+
+static void h_signal_sema(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Sync *s = sync_get(A0, false);
+	if (s) {
+		s->count += (int32_t)A1;
+		if (s->max > 0 && s->count > s->max)
+			s->count = s->max;
+		pthread_cond_broadcast(&g_changed);
+	}
+	pthread_mutex_unlock(&g_lock);
+	RET(s ? 0 : SCE_KERNEL_ERROR_UNKNOWN_UID);
+}
+
+static void h_delete_sync(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	for (int i = 0; i < MAX_SYNCS; ++i)
+		if (g_syncs[i].used && g_syncs[i].uid == A0)
+			g_syncs[i].used = false;
+	pthread_cond_broadcast(&g_changed);
+	pthread_mutex_unlock(&g_lock);
+	RET(0);
+}
+
+/* sceKernelCreateEventFlag(name, attr, init bits, opt) */
+static void h_create_evf(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Sync *s = sync_new(true, A0);
+	s->bits = A2;
+	uint32_t uid = s->uid;
+	pthread_mutex_unlock(&g_lock);
+	RET(uid);
+}
+
+static void h_set_evf(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Sync *s = sync_get(A0, true);
+	if (s) {
+		s->bits |= A1;
+		pthread_cond_broadcast(&g_changed);
+	}
+	pthread_mutex_unlock(&g_lock);
+	RET(s ? 0 : SCE_KERNEL_ERROR_UNKNOWN_UID);
+}
+
+static void h_clear_evf(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Sync *s = sync_get(A0, true);
+	if (s)
+		s->bits &= A1; /* the Vita's clear takes the bits to keep */
+	pthread_mutex_unlock(&g_lock);
+	RET(s ? 0 : SCE_KERNEL_ERROR_UNKNOWN_UID);
+}
+
+/* sceKernelWaitEventFlag(uid, pattern, mode, result*, timeout*): mode bit 0 OR (else AND), 2 clear all, 4 clear the
+ * pattern */
+static void h_wait_evf(Cpu *c)
+{
+	uint32_t uid = A0, pattern = A1, mode = A2, result = A3, timeout = SARG(0);
+	struct timespec ts, *dl = deadline_from(timeout, &ts);
+	pthread_mutex_lock(&g_lock);
+	Sync *s = sync_get(uid, true);
+	uint32_t r = 0;
+	for (;;) {
+		if (!s) {
+			r = SCE_KERNEL_ERROR_UNKNOWN_UID;
+			break;
+		}
+		bool hit = (mode & 1u) ? (s->bits & pattern) != 0 : (s->bits & pattern) == pattern;
+		if (hit)
+			break;
+		if (!wait_until(dl)) {
+			r = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+			break;
+		}
+		s = sync_get(uid, true);
+	}
+	if (s && result)
+		WR32(result, s->bits);
+	if (s && !r) {
+		if (mode & 2u)
+			s->bits = 0;
+		else if (mode & 4u)
+			s->bits &= ~pattern;
+	}
+	pthread_mutex_unlock(&g_lock);
+	RET(r);
+}
+
+/* ---- controller, touch, motion ---- */
+/* sceCtrlPeekBufferPositive(port, SceCtrlData *, count): timestamp u64, buttons u32, lx ly rx ry u8, 12 pressure
+ * bytes, 4 reserved: 32 bytes */
+static uint32_t g_buttons; /* set by the platform layer (Xbox pad) */
+
+static uint32_t g_buttons_latched; /* pressed since the game last read the pad */
+
+void gow_hle_ctrl_set_buttons(uint32_t buttons)
+{
+	uint32_t old = __atomic_exchange_n(&g_buttons, buttons, __ATOMIC_RELAXED);
+	__atomic_or_fetch(&g_buttons_latched, buttons & ~old, __ATOMIC_RELAXED);
+}
+
+uint64_t gow_hle_now_us(void);
+static uint64_t now_us(void) { return gow_hle_now_us(); }
+
+static uint32_t g_sticks = 0x80808080u; /* lx | ly << 8 | rx << 16 | ry << 24 */
+
+void gow_hle_ctrl_set_sticks(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry)
+{
+	__atomic_store_n(&g_sticks, (uint32_t)lx | (uint32_t)ly << 8 | (uint32_t)rx << 16 | (uint32_t)ry << 24,
+		__ATOMIC_RELAXED);
+}
+
+static void h_ctrl_peek(Cpu *c)
+{
+	uint32_t data = A1, n = A2 ? A2 : 1u;
+	/* a press shorter than one of the game's frames (it reads the pad once a frame, and frames are slow here) is
+	 * still seen once */
+	uint32_t buttons = __atomic_load_n(&g_buttons, __ATOMIC_RELAXED) |
+		__atomic_exchange_n(&g_buttons_latched, 0u, __ATOMIC_RELAXED);
+	uint32_t sticks = __atomic_load_n(&g_sticks, __ATOMIC_RELAXED);
+	for (uint32_t k = 0; k < n; ++k) {
+		uint32_t d = data + k * 32u;
+		for (uint32_t i = 0; i < 32; i += 4)
+			WR32(d + i, 0);
+		WR64(d, now_us());
+		/* L and R also as the extended modes' L1 / R1 bits and the pressure bytes (lt, rt, l1, r1 at +20): the
+		 * pause screen's tabs did not move with L / R alone */
+		uint32_t bx = buttons | (buttons & 0x100u ? 0x400u : 0u) | (buttons & 0x200u ? 0x800u : 0u);
+		WR32(d + 8, bx);
+		WR8(d + 20, buttons & 0x100u ? 255u : 0u);
+		WR8(d + 21, buttons & 0x200u ? 255u : 0u);
+		WR8(d + 22, buttons & 0x100u ? 255u : 0u);
+		WR8(d + 23, buttons & 0x200u ? 255u : 0u);
+		WR8(d + 12, (uint8_t)sticks);
+		WR8(d + 13, (uint8_t)(sticks >> 8));
+		WR8(d + 14, (uint8_t)(sticks >> 16));
+		WR8(d + 15, (uint8_t)(sticks >> 24));
+	}
+	RET(n);
+}
+
+/* sceTouchGetPanelInfo(port, info*): zeroed panel */
+static void h_touch_panel_info(Cpu *c)
+{
+	for (uint32_t i = 0; i < 0x20; i += 4)
+		WR32(A1 + i, 0);
+	WR16(A1 + 4, 1919);
+	WR16(A1 + 6, 1087);
+	RET(0);
+}
+
+/* touches the Xbox 360 pad stands in for (platform/xbox360/adaptation.c): bit 0 the front screen, bit 1 the rear
+ * panel; each a touch in the panel's middle */
+static uint32_t g_touch;
+
+void gow_hle_touch_set(bool front, bool rear)
+{
+	__atomic_store_n(&g_touch, (front ? 1u : 0u) | (rear ? 2u : 0u), __ATOMIC_RELAXED);
+}
+
+/* sceTouchPeek / sceTouchRead(port 0 front, 1 rear, SceTouchData *, count): timestamp, status, report count, then
+ * 8 reports of 16 bytes {id, force, x, y (16 bits each), reserved, info} (144 in all); the front is 1920x1088, the rear 1920 x 108..889 */
+static void h_touch_peek(Cpu *c)
+{
+	uint32_t n = A2 ? A2 : 1u;
+	bool on = (__atomic_load_n(&g_touch, __ATOMIC_RELAXED) >> (A0 ? 1 : 0)) & 1u;
+	for (uint32_t k = 0; k < n; ++k) {
+		uint32_t d = A1 + k * 144u;
+		for (uint32_t i = 0; i < 144; i += 4)
+			WR32(d + i, 0);
+		WR64(d, now_us());
+		if (on) {
+			WR32(d + 12, 1);       /* one report */
+			WR8(d + 16, 1);        /* id */
+			WR8(d + 17, 128);      /* force */
+			WR16(d + 18, 960);     /* x */
+			WR16(d + 20, A0 ? 500 : 544); /* y */
+		}
+	}
+	RET(n);
+}
+
+static void h_motion_state(Cpu *c)
+{
+	for (uint32_t i = 0; i < 0x80; i += 4)
+		WR32(A0 + i, 0);
+	RET(0);
+}
+
+/* ---- display ---- */
+/* sceDisplaySetFrameBuf(SceDisplayFrameBuf *, sync): size, base, pitch, pixelformat, width, height */
+static uint32_t g_fb_base, g_fb_pitch, g_fb_width, g_fb_height, g_fb_format;
+static uint64_t g_vblank_count;
+static uint32_t g_fb_id;
+static uint32_t g_fb_seen[8];
+
+/* the game's clock: never earlier than a reading already handed out. The console's monotonic clock read on another
+ * hardware thread (the game's threads are spread over five) can come out a little behind; GoW's timers then ran
+ * backwards for a frame (its menu replayed the text's fade-in again and again: the letters flickered) */
+static uint64_t g_clock_last;
+static uint32_t g_clock_back;
+uint64_t gow_hle_now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	uint64_t t = (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+	uint64_t last = __atomic_load_n(&g_clock_last, __ATOMIC_RELAXED);
+	for (;;) {
+		if (t <= last) {
+			if (t + 1000u < last && __atomic_fetch_add(&g_clock_back, 1u, __ATOMIC_RELAXED) < 10u)
+				xsdk_log_write("vita: clock read %llu us behind an earlier reading", (unsigned long long)(last - t));
+			return last;
+		}
+		if (__atomic_compare_exchange_n(&g_clock_last, &last, t, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			return t;
+	}
+}
+
+uint32_t gow_hle_display_frame_id(void) { return __atomic_load_n(&g_fb_id, __ATOMIC_ACQUIRE); }
+
+bool gow_hle_display_is_framebuffer(uint32_t base)
+{
+	for (int i = 0; i < 8; ++i)
+		if (g_fb_seen[i] == base)
+			return base != 0;
+	return false;
+}
+
+bool gow_hle_display_frame(uint32_t *base, uint32_t *pitch, uint32_t *width, uint32_t *height)
+{
+	*base = __atomic_load_n(&g_fb_base, __ATOMIC_ACQUIRE);
+	*pitch = g_fb_pitch;
+	*width = g_fb_width;
+	*height = g_fb_height;
+	return *base != 0;
+}
+
+static void h_display_set_framebuf(Cpu *c)
+{
+	if (A0) {
+		g_fb_pitch = RD32(A0 + 8);
+		g_fb_format = RD32(A0 + 12);
+		g_fb_width = RD32(A0 + 16);
+		g_fb_height = RD32(A0 + 20);
+		uint32_t base = RD32(A0 + 4);
+		if (!gow_hle_display_is_framebuffer(base))
+			for (int i = 0; i < 8; ++i)
+				if (!g_fb_seen[i]) {
+					g_fb_seen[i] = base;
+					break;
+				}
+		/* a frame whose drawing was skipped (behind time) holds an older picture: keep showing the last one */
+		if (gow_hle_gxm_surface_skipped(base)) {
+			RET(0);
+			return;
+		}
+		static bool said;
+		if (!said) {
+			said = true;
+			xsdk_log_write("vita: sceDisplaySetFrameBuf: first frame at 0x%08X, %ux%u pitch %u format 0x%X",
+				(unsigned)base, (unsigned)g_fb_width, (unsigned)g_fb_height, (unsigned)g_fb_pitch,
+				(unsigned)g_fb_format);
+		}
+#ifdef GOW_GPU
+		/* drawn by Xenos: shown from its render target's texture (graphics/xenos/gxm_gpu.c) */
+		if (gxm_gpu_active()) {
+			gxm_gpu_present(base, g_fb_width, g_fb_height);
+			__atomic_store_n(&g_fb_base, base, __ATOMIC_RELEASE);
+			__atomic_add_fetch(&g_fb_id, 1, __ATOMIC_RELEASE);
+			RET(0);
+			return;
+		}
+#endif
+		/* the frame is copied out: with frames skipped, the game draws into buffers it believes are no longer on
+		 * screen, so the screen shows a copy of its own (three in turn, so the slow scaling copy to the 360's screen
+		 * is not reading one while it is rewritten) */
+		static uint32_t snap[3], snap_size, snap_next;
+		uint32_t size = g_fb_pitch * g_fb_height * 4u;
+		/* a region of their own: the games take the whole heap */
+		static bool snap_region_tried;
+		if (!snap_region_tried) {
+			snap_region_tried = true;
+			if (gow_guest_region_create("display", 0x60000000u, 9u << 20, 9u << 20)) {
+				snap[0] = 0x60000000u;
+				snap[1] = 0x60300000u;
+				snap[2] = 0x60600000u;
+				snap_size = 3u << 20;
+			}
+		}
+		if (size > snap_size)
+			size = 0;
+		if (size && gow_guest_range_valid(base, size)) {
+			uint32_t dst = snap[snap_next];
+			snap_next = (snap_next + 1u) % 3u;
+			uint32_t row = g_fb_pitch * 4u, bytes = g_fb_width * 4u;
+			for (uint32_t y = 0; y < g_fb_height; ++y)
+				memcpy(G(dst + y * row), G(base + y * row), bytes); /* rows of 4 KiB-aligned buffers: one slice */
+			base = dst;
+		}
+		__atomic_store_n(&g_fb_base, base, __ATOMIC_RELEASE);
+		__atomic_add_fetch(&g_fb_id, 1, __ATOMIC_RELEASE);
+	}
+	RET(0);
+}
+
+static void sleep_ms(uint32_t ms)
+{
+#if defined(__PPC__) || defined(__powerpc__)
+	xsdk_thread_sleep(ms);
+#else
+	struct timespec ts = {ms / 1000u, (long)(ms % 1000u) * 1000000L};
+	nanosleep(&ts, 0);
+#endif
+}
+
+/* vblanks on the game's clock: each wait moves it on by the vblanks asked for (60 Hz), and sleeps until real time
+ * catches up with it. A frame that ran late doesn't sleep (a fixed sleep added 16 ms to every slow frame); the game
+ * is then behind, and hle_gxm.c skips drawing frames until it catches up. Never more than a quarter second of
+ * debt, so a long stall (loading) isn't paid back afterwards. */
+static pthread_mutex_t g_clock_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_game_clock_us;
+
+uint64_t gow_hle_display_behind_us(void)
+{
+	pthread_mutex_lock(&g_clock_lock);
+	uint64_t now = gow_hle_now_us(), clock = g_game_clock_us;
+	pthread_mutex_unlock(&g_clock_lock);
+	return clock && now > clock ? now - clock : 0;
+}
+
+static void wait_vblanks(uint32_t n)
+{
+	pthread_mutex_lock(&g_clock_lock);
+	uint64_t now = gow_hle_now_us();
+	if (!g_game_clock_us)
+		g_game_clock_us = now;
+	g_game_clock_us += 16667u * n;
+	if (now > g_game_clock_us + 250000u)
+		g_game_clock_us = now - 250000u;
+	uint64_t due = g_game_clock_us;
+	pthread_mutex_unlock(&g_clock_lock);
+	if (due > now) {
+		uint32_t ms = (uint32_t)((due - now) / 1000u);
+		if (ms)
+			sleep_ms(ms);
+	}
+	__atomic_add_fetch(&g_vblank_count, n, __ATOMIC_RELAXED);
+}
+
+static void h_display_wait_vblank(Cpu *c)
+{
+	wait_vblanks(1);
+	RET(0);
+}
+
+static void h_display_wait_vblank_multi(Cpu *c)
+{
+	wait_vblanks(A0 ? A0 : 1u);
+	RET(0);
+}
+
+static void h_display_get_vcount(Cpu *c)
+{
+	RET((uint32_t)__atomic_load_n(&g_vblank_count, __ATOMIC_RELAXED));
+}
+
+/* ---- AppUtil, Sysmodule, AppMgr ---- */
+/* sceAppUtilSystemParamGetInt(id, value*): 1 language, 2 enter button, 3 date format, 4 time format, ... */
+static void h_apputil_param_int(Cpu *c)
+{
+	uint32_t v = 0;
+	switch (A0) {
+	case 1: v = 1; break; /* English (US) */
+	case 2: v = 1; break; /* enter = cross */
+	default: v = 0; break;
+	}
+	WR32(A1, v);
+	RET(0);
+}
+
+static void h_apputil_init(Cpu *c)
+{
+	/* SceAppUtilInitParam (64 bytes) and SceAppUtilBootParam (40) are the game's: nothing to report back */
+	if (A1)
+		for (uint32_t i = 0; i < 40; i += 4)
+			WR32(A1 + i, 0);
+	RET(0);
+}
+
+static void h_sysmodule_is_loaded(Cpu *c)
+{
+	RET(0); /* loaded */
+}
+
+void (*gow_vita_load_exec_hook)(const char *path);
+
+static void h_load_exec(Cpu *c)
+{
+	char path[128];
+	guest_name(A0, path, sizeof path);
+	xsdk_log_write("vita: sceAppMgrLoadExec(%s)", path);
+	if (gow_vita_load_exec_hook)
+		gow_vita_load_exec_hook(path); /* doesn't return when it can */
+	gow_vita_stop("the menu chose a game: sceAppMgrLoadExec(%s)", path);
+}
+
+/* ---- RTC ---- */
+static uint64_t rtc_tick(void)
+{
+	/* microseconds since 0001-01-01 */
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u + 62135596800ull * 1000000u;
+}
+
+static void h_rtc_current_tick(Cpu *c)
+{
+	if (A0)
+		WR64(A0, rtc_tick());
+	RET(0);
+}
+
+static void h_rtc_tick_resolution(Cpu *c)
+{
+	RET(1000000u);
+}
+
+static void h_rtc_get_time64(Cpu *c)
+{
+	/* (tick*, time64 out*) -> seconds since 1970 */
+	uint64_t t = RD64(A0);
+	WR64(A1, (t - 62135596800ull * 1000000u) / 1000000u);
+	RET(0);
+}
+
+static void h_system_time_wide(Cpu *c)
+{
+	uint64_t t = now_us();
+	c->r[0] = (uint32_t)t;
+	c->r[1] = (uint32_t)(t >> 32);
+}
+
+/* ---- thread queries ---- */
+static void h_get_process_id(Cpu *c) { RET(0x10001u); }
+static void h_thread_priority(Cpu *c) { RET(0x10000100u); }
+static void h_affinity(Cpu *c) { RET(0x70000u); }
+static void h_ok(Cpu *c) { RET(0); }
+static void h_one(Cpu *c) { RET(1); }
+
+/* sceKernelGetThreadInfo(uid, SceKernelThreadInfo *): size at +0 says how much to fill */
+static void h_thread_info(Cpu *c)
+{
+	uint32_t size = RD32(A1);
+	for (uint32_t i = 4; i + 4 <= size && i < 0x100u; i += 4)
+		WR32(A1 + i, 0);
+	RET(0);
+}
+
+static void h_assert(Cpu *c)
+{
+	gow_vita_stop("sceDbgAssertionHandler (lr 0x%08X)", (unsigned)c->r[14]);
+}
+
+const GowHleEntry gow_hle_sys[] = {
+	{"sceKernelCreateSema", h_create_sema},
+	{"sceKernelWaitSema", h_wait_sema},
+	{"sceKernelSignalSema", h_signal_sema},
+	{"sceKernelDeleteSema", h_delete_sync},
+	{"sceKernelCloseSema", h_ok},
+	{"sceKernelCreateEventFlag", h_create_evf},
+	{"sceKernelSetEventFlag", h_set_evf},
+	{"sceKernelClearEventFlag", h_clear_evf},
+	{"sceKernelWaitEventFlag", h_wait_evf},
+	{"sceKernelDeleteEventFlag", h_delete_sync},
+	{"sceCtrlSetSamplingMode", h_ok},
+	{"sceCtrlPeekBufferPositive", h_ctrl_peek},
+	{"sceCtrlReadBufferPositive", h_ctrl_peek},
+	/* the "2" forms (GoW reads the pad with these) take the same arguments and SceCtrlData */
+	{"sceCtrlPeekBufferPositive2", h_ctrl_peek},
+	{"sceCtrlReadBufferPositive2", h_ctrl_peek},
+	{"sceCtrlPeekBufferPositiveExt", h_ctrl_peek},
+	{"sceCtrlReadBufferPositiveExt", h_ctrl_peek},
+	{"sceCtrlPeekBufferPositiveExt2", h_ctrl_peek},
+	{"sceCtrlReadBufferPositiveExt2", h_ctrl_peek},
+	{"sceCtrlSetSamplingModeExt", h_ok},
+	{"sceTouchGetPanelInfo", h_touch_panel_info},
+	{"sceTouchSetSamplingState", h_ok},
+	{"sceTouchPeek", h_touch_peek},
+	{"sceTouchRead", h_touch_peek},
+	{"sceTouchPeek2", h_touch_peek},
+	{"sceTouchRead2", h_touch_peek},
+	{"sceMotionGetState", h_motion_state},
+	{"sceMotionReset", h_ok},
+	{"sceMotionStartSampling", h_ok},
+	{"sceMotionStopSampling", h_ok},
+	{"sceDisplaySetFrameBuf", h_display_set_framebuf},
+	{"sceDisplayWaitVblankStart", h_display_wait_vblank},
+	{"sceDisplayWaitVblankStartMulti", h_display_wait_vblank_multi},
+	{"sceDisplayGetVcount", h_display_get_vcount},
+	{"sceAppUtilInit", h_apputil_init},
+	{"sceAppUtilSystemParamGetInt", h_apputil_param_int},
+	{"sceAppUtilShutdown", h_ok},
+	{"sceSysmoduleLoadModule", h_ok},
+	{"sceSysmoduleUnloadModule", h_ok},
+	{"sceSysmoduleIsLoaded", h_sysmodule_is_loaded},
+	{"sceAppMgrLoadExec", h_load_exec},
+	{"sceAppMgrIsGameProgram", h_one},
+	{"sceRtcGetCurrentTick", h_rtc_current_tick},
+	{"sceRtcGetTickResolution", h_rtc_tick_resolution},
+	{"sceRtcGetTime64_t", h_rtc_get_time64},
+	{"sceKernelGetSystemTimeWide", h_system_time_wide},
+	{"sceKernelGetProcessId", h_get_process_id},
+	{"sceKernelGetThreadCurrentPriority", h_thread_priority},
+	{"sceKernelChangeThreadPriority", h_ok},
+	{"sceKernelGetThreadCpuAffinityMask2", h_affinity},
+	{"sceKernelChangeThreadCpuAffinityMask", h_ok},
+	{"sceKernelChangeThreadVfpException", h_ok},
+	{"sceKernelGetThreadInfo", h_thread_info},
+	{"sceDbgAssertionHandler", h_assert},
+	{"sceCommonDialogUpdate", h_ok},
+	{0, 0},
+};

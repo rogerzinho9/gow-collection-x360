@@ -1,0 +1,16 @@
+# Builds: they hold the XEX and the game's recompiled code (big-endian copies) — never published
+build/
+build-*/
+*.xex
+*.elf
+*.self
+*.img
+*.psarc
+*.bk2
+# Game-derived material: decrypted modules, recompiled C, shader caches
+gow_decrypted/
+gow_recomp/
+spv/
+*.spv
+*.gxp
+__pycache__/

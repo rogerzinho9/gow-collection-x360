@@ -1,0 +1,1013 @@
+/* Vita HLE: GXM, the Vita's GPU API, over a software rasterizer (runtime/vita/gxm_soft.c).
+ *
+ * The objects are the game's: programs are its own .gxp blobs (their parameter tables are read in place), uniform
+ * buffers and vertex streams are guest memory, textures and surfaces are the game's structures, which this file fills
+ * with its own layout (only this file reads them back). Each sceGxmDraw is rasterized at once into the scene's
+ * colour surface; sceGxmDisplayQueueAddEntry calls the game's display callback, which hands the finished surface to
+ * sceDisplaySetFrameBuf.
+ *
+ * Shaders are not interpreted: a program is recognised by its parameters (a position transformed by a 4x4 matrix,
+ * an optional vertex colour and texture coordinate; a fragment program that samples a texture or not, with an optional
+ * alpha test). That covers the collection menu's 2D programs; the games' 3D ones need the real shader translation. */
+#include "vita_runtime.h"
+#ifdef GOW_GPU
+#include "../../graphics/xenos/gxm_gpu.h"
+#endif
+#include "gxm_soft.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <string.h>
+#include <time.h>
+
+#include "../../memory/guest_memory.h"
+#include "xsdk/log.h"
+
+#define GXM_OK 0u
+#define GXM_ERROR_INVALID_POINTER 0x805B0005u
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* ---- the context's state ---- */
+static uint32_t g_display_callback, g_display_data_size;
+static GxmSoftState g_state;
+static uint32_t g_uniform_ring, g_uniform_ring_size, g_uniform_next;
+static uint64_t g_draws, g_scenes, g_draw_ns;
+
+/* frame skipping: the games time their animations in frames, so a slow frame slows the game. When the game's vblank
+ * clock (hle_sys.c) runs more than a vblank behind real time, a scene into a frame buffer is not drawn (the game still runs it); its frame is then not
+ * shown (hle_sys.c keeps the last one up). At most GXM_MAX_SKIP in a row, so the screen keeps moving. Scenes into
+ * other surfaces (render to texture) are always drawn. */
+enum { GXM_MAX_SKIP = 4 };
+static bool g_skip_scene;
+static unsigned g_skipped_in_row;
+static uint64_t g_skipped_total;
+static uint32_t g_skipped_surface[8];
+
+bool gow_hle_gxm_surface_skipped(uint32_t base)
+{
+	for (int i = 0; i < 8; ++i)
+		if (g_skipped_surface[i] == base)
+			return base != 0;
+	return false;
+}
+
+static void mark_skipped(uint32_t base, bool skipped)
+{
+	int free_slot = -1;
+	for (int i = 0; i < 8; ++i) {
+		if (g_skipped_surface[i] == base) {
+			if (!skipped)
+				g_skipped_surface[i] = 0;
+			return;
+		}
+		if (!g_skipped_surface[i] && free_slot < 0)
+			free_slot = i;
+	}
+	if (skipped && free_slot >= 0)
+		g_skipped_surface[free_slot] = base;
+}
+
+static uint32_t zalloc(uint32_t size)
+{
+	uint32_t a = gow_guest_alloc(size, 16);
+	if (!a)
+		gow_vita_stop("GXM: guest heap full");
+	return a;
+}
+
+/* ---- programs (.gxp): header +0x24 parameter count, +0x28 offset (from the field) to 16-byte parameters ---- */
+static bool gxp_ok(uint32_t gxp)
+{
+	return gxp && RD32(gxp) == 0x00505847u; /* "GXP\0" */
+}
+
+static uint32_t gxp_param_count(uint32_t gxp)
+{
+	return gxp_ok(gxp) ? RD32(gxp + 0x24) : 0;
+}
+
+static uint32_t gxp_param(uint32_t gxp, uint32_t i)
+{
+	return gxp + 0x28 + RD32(gxp + 0x28) + 16u * i;
+}
+
+static void gxp_param_name(uint32_t param, char *out, size_t size)
+{
+	uint32_t a = param + RD32(param);
+	size_t n = 0;
+	for (; n + 1 < size; ++n) {
+		uint8_t ch = RD8(a + (uint32_t)n);
+		if (!ch)
+			break;
+		out[n] = (char)ch;
+	}
+	out[n] = 0;
+}
+
+static uint32_t gxp_param_category(uint32_t param)
+{
+	return RD16(param + 4) & 15u;
+}
+
+static uint32_t gxp_param_resource(uint32_t param)
+{
+	return RD32(param + 12);
+}
+
+static uint32_t gxp_param_array(uint32_t param)
+{
+	return RD32(param + 8);
+}
+
+/* sceGxmProgramFindParameterByName(program, name) */
+static void h_find_param(Cpu *c)
+{
+	char want[64], got[64];
+	uint32_t n = 0;
+	for (; n + 1 < sizeof want; ++n) {
+		uint8_t ch = RD8(A1 + n);
+		if (!ch)
+			break;
+		want[n] = (char)ch;
+	}
+	want[n] = 0;
+	uint32_t count = gxp_param_count(A0);
+	for (uint32_t i = 0; i < count; ++i) {
+		uint32_t p = gxp_param(A0, i);
+		gxp_param_name(p, got, sizeof got);
+		if (!strcmp(got, want)) {
+			RET(p);
+			return;
+		}
+	}
+	RET(0);
+}
+
+static void h_param_resource(Cpu *c) { RET(A0 ? gxp_param_resource(A0) : 0); }
+static void h_param_category(Cpu *c) { RET(A0 ? gxp_param_category(A0) : 0); }
+static void h_param_count(Cpu *c) { RET(gxp_param_count(A0)); }
+static void h_get_param(Cpu *c) { RET(A1 < gxp_param_count(A0) ? gxp_param(A0, A1) : 0); }
+static void h_param_array(Cpu *c) { RET(A0 ? gxp_param_array(A0) : 0); }
+static void h_param_components(Cpu *c) { RET(A0 ? (RD16(A0 + 4) >> 8) & 15u : 0); }
+static void h_program_size(Cpu *c) { RET(gxp_ok(A0) ? RD32(A0 + 8) : 0); }
+static void h_program_is_fragment(Cpu *c) { RET(gxp_ok(A0) ? (RD8(A0 + 0x10) & 1u) : 0); }
+
+/* ---- shader patcher: a registered program's id is the program itself ---- */
+static void h_patcher_create(Cpu *c)
+{
+	if (!A1) {
+		RET(GXM_ERROR_INVALID_POINTER);
+		return;
+	}
+	WR32(A1, zalloc(0x40));
+	RET(GXM_OK);
+}
+
+/* sceGxmShaderPatcherRegisterProgram(patcher, program, id*) */
+static void h_register_program(Cpu *c)
+{
+	if (A2)
+		WR32(A2, A1);
+	RET(GXM_OK);
+}
+
+static void h_program_from_id(Cpu *c) { RET(A0); }
+
+/* a vertex program object: +0 gxp, +4 attribute count, +8 stream count, then attributes (8 bytes) and streams (4) */
+#define VP_ATTRS 16u
+#define VP_STREAMS 4u
+
+/* The patcher hands back the same object for the same request (GoW asks for its programs again and again, and the
+ * guest heap is a bump allocator that never frees): objects are kept by content. */
+#define PROG_WORDS (4u + VP_ATTRS * 2u + VP_STREAMS)
+#define PROG_CACHE 4096u
+static struct {
+	uint32_t words[PROG_WORDS];
+	uint32_t n, obj;
+} g_progs[PROG_CACHE];
+static pthread_mutex_t g_prog_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* the guest object holding these words (n of them), made once */
+static uint32_t program_object(const uint32_t *w, uint32_t n, uint32_t size)
+{
+	uint32_t h = 2166136261u;
+	for (uint32_t i = 0; i < n; ++i)
+		h = (h ^ w[i]) * 16777619u;
+	pthread_mutex_lock(&g_prog_lock);
+	uint32_t obj = 0;
+	for (uint32_t k = 0; k < PROG_CACHE; ++k) {
+		uint32_t i = (h + k) % PROG_CACHE;
+		if (!g_progs[i].obj) {
+			obj = zalloc(size);
+			if (obj) {
+				for (uint32_t j = 0; j < n; ++j)
+					WR32(obj + j * 4u, w[j]);
+				memcpy(g_progs[i].words, w, n * 4u);
+				g_progs[i].n = n;
+				g_progs[i].obj = obj;
+			}
+			break;
+		}
+		if (g_progs[i].n == n && !memcmp(g_progs[i].words, w, n * 4u)) {
+			obj = g_progs[i].obj;
+			break;
+		}
+	}
+	if (!obj) { /* table full: a fresh one */
+		obj = zalloc(size);
+		for (uint32_t j = 0; obj && j < n; ++j)
+			WR32(obj + j * 4u, w[j]);
+	}
+	pthread_mutex_unlock(&g_prog_lock);
+	return obj;
+}
+
+/* sceGxmShaderPatcherCreateVertexProgram(patcher, id, attributes*, count, streams*, count, out*) */
+static void h_create_vertex_program(Cpu *c)
+{
+	uint32_t attrs = A2, nattr = A3, streams = SARG(0), nstream = SARG(1), out = SARG(2);
+	if (!out) {
+		RET(GXM_ERROR_INVALID_POINTER);
+		return;
+	}
+	if (nattr > VP_ATTRS)
+		nattr = VP_ATTRS;
+	if (nstream > VP_STREAMS)
+		nstream = VP_STREAMS;
+	uint32_t w[PROG_WORDS] = {A1, nattr, nstream, 0};
+	for (uint32_t i = 0; i < nattr * 2u; ++i)
+		w[4 + i] = RD32(attrs + i * 4u);
+	for (uint32_t i = 0; i < nstream; ++i)
+		w[4 + VP_ATTRS * 2u + i] = RD32(streams + i * 4u);
+	WR32(out, program_object(w, PROG_WORDS, PROG_WORDS * 4u));
+	RET(GXM_OK);
+}
+
+/* a fragment program object: +0 gxp, +4 blend info (4 bytes, 0: none), +8 has blend */
+/* sceGxmShaderPatcherCreateFragmentProgram(patcher, id, output format, multisample, blend*, vertex gxp, out*) */
+static void h_create_fragment_program(Cpu *c)
+{
+	uint32_t blend = SARG(0), out = SARG(2);
+	if (!out) {
+		RET(GXM_ERROR_INVALID_POINTER);
+		return;
+	}
+	uint32_t w[4] = {A1, blend ? RD32(blend) : 0, blend ? 1u : 0u, 0xF0F0F0F0u /* tells it from a vertex one */};
+	WR32(out, program_object(w, 4, 16));
+	RET(GXM_OK);
+}
+
+static void h_vertex_program_gxp(Cpu *c) { RET(A0 ? RD32(A0) : 0); }
+
+/* ---- textures: the 16-byte SceGxmTexture holds data, format, width|height<<16, stride|flags<<16 here ---- */
+enum { TEX_TILED = 1u << 0, TEX_LINEAR_FILTER = 1u << 1, TEX_CLAMP = 1u << 2, TEX_SWIZZLED = 1u << 3 };
+
+static void tex_init(uint32_t tex, uint32_t data, uint32_t format, uint32_t w, uint32_t h, uint32_t stride,
+	uint32_t flags)
+{
+	if (!tex)
+		return;
+	WR32(tex, data);
+	WR32(tex + 4, format);
+	WR32(tex + 8, (w & 0xFFFFu) | (h << 16));
+	WR32(tex + 12, (stride & 0xFFFFu) | (flags << 16));
+}
+
+/* sceGxmTextureInitLinear(tex, data, format, width, height, mips) */
+static void h_tex_init_linear(Cpu *c)
+{
+	tex_init(A0, A1, A2, A3, SARG(0), 0, TEX_LINEAR_FILTER);
+	RET(GXM_OK);
+}
+
+static void h_tex_init_tiled(Cpu *c)
+{
+	tex_init(A0, A1, A2, A3, SARG(0), 0, TEX_TILED | TEX_LINEAR_FILTER);
+	RET(GXM_OK);
+}
+
+static void h_tex_init_swizzled(Cpu *c)
+{
+	tex_init(A0, A1, A2, A3, SARG(0), 0, TEX_SWIZZLED | TEX_LINEAR_FILTER);
+	RET(GXM_OK);
+}
+
+/* sceGxmTextureInitLinearStrided(tex, data, format, width, height, byte stride) */
+static void h_tex_init_strided(Cpu *c)
+{
+	tex_init(A0, A1, A2, A3, SARG(0), SARG(1), TEX_LINEAR_FILTER);
+	RET(GXM_OK);
+}
+
+static void tex_flag(uint32_t tex, uint32_t flag, bool on)
+{
+	if (!tex)
+		return;
+	uint32_t w = RD32(tex + 12);
+	uint32_t f = w >> 16;
+	f = on ? (f | flag) : (f & ~flag);
+	WR32(tex + 12, (w & 0xFFFFu) | (f << 16));
+}
+
+/* filters: 0 point, 1 linear; address modes: 0 repeat, 1 mirror, 2 clamp... */
+static void h_tex_mag(Cpu *c) { tex_flag(A0, TEX_LINEAR_FILTER, A1 != 0); RET(GXM_OK); }
+static void h_tex_u(Cpu *c) { tex_flag(A0, TEX_CLAMP, A1 >= 2); RET(GXM_OK); }
+static void h_tex_data(Cpu *c) { if (A0) WR32(A0, A1); RET(GXM_OK); }
+static void h_tex_get_data(Cpu *c) { RET(A0 ? RD32(A0) : 0); }
+static void h_tex_width(Cpu *c) { RET(A0 ? RD32(A0 + 8) & 0xFFFFu : 0); }
+static void h_tex_height(Cpu *c) { RET(A0 ? RD32(A0 + 8) >> 16 : 0); }
+static void h_tex_format(Cpu *c) { RET(A0 ? RD32(A0 + 4) : 0); }
+static void h_tex_palette(Cpu *c)
+{
+	/* the palette address goes in a side table keyed by the texture */
+	gxm_soft_set_palette(A0, A1);
+	RET(GXM_OK);
+}
+
+/* ---- surfaces ---- */
+/* sceGxmColorSurfaceInit(surface, format, type, scale, output size, width, height, stride px, data): own layout:
+ * +0 data, +4 format, +8 width|height<<16, +12 stride in pixels */
+static void h_color_surface_init(Cpu *c)
+{
+	uint32_t s = A0;
+	if (!s) {
+		RET(GXM_ERROR_INVALID_POINTER);
+		return;
+	}
+	for (uint32_t i = 0; i < 32; i += 4)
+		WR32(s + i, 0);
+	WR32(s, SARG(4));
+	WR32(s + 4, A1);
+	WR32(s + 8, (SARG(1) & 0xFFFFu) | (SARG(2) << 16));
+	WR32(s + 12, SARG(3));
+	RET(GXM_OK);
+}
+
+static void h_color_surface_data(Cpu *c) { RET(A0 ? RD32(A0) : 0); }
+static void h_color_surface_set_data(Cpu *c) { if (A0) WR32(A0, A1); RET(GXM_OK); }
+
+/* ---- memory, contexts, sync: nothing to do but hand out objects ---- */
+/* sceGxmInitialize(SceGxmInitializeParams {flags, max pending, display callback, callback data size, ...}) */
+static void h_initialize(Cpu *c)
+{
+	if (A0) {
+		g_display_callback = RD32(A0 + 8);
+		g_display_data_size = RD32(A0 + 12);
+	}
+	g_uniform_ring_size = 4u << 20;
+	g_uniform_ring = zalloc(g_uniform_ring_size);
+	gxm_soft_init(&g_state);
+	xsdk_log_write("vita: GXM initialised (software rasterizer): display callback 0x%08X, %u bytes of data",
+		(unsigned)g_display_callback, (unsigned)g_display_data_size);
+	RET(GXM_OK);
+}
+
+static void h_out_object(Cpu *c, uint32_t out, uint32_t size)
+{
+	if (!out) {
+		RET(GXM_ERROR_INVALID_POINTER);
+		return;
+	}
+	WR32(out, zalloc(size));
+	RET(GXM_OK);
+}
+
+static void h_create_context(Cpu *c) { h_out_object(c, A1, 0x100); }
+static void h_create_render_target(Cpu *c) { h_out_object(c, A1, 0x40); }
+static void h_sync_create(Cpu *c) { h_out_object(c, A0, 0x10); }
+static void h_rt_mem_size(Cpu *c)
+{
+	if (A1)
+		WR32(A1, 0x1000);
+	RET(GXM_OK);
+}
+static void h_ok(Cpu *c) { RET(GXM_OK); }
+
+/* ---- scene and state ---- */
+/* sceGxmBeginScene(ctx, flags, render target, valid region, vertex sync, fragment sync, colour surface, depth) */
+static void h_begin_scene(Cpu *c)
+{
+	uint32_t surface = SARG(2);
+	pthread_mutex_lock(&g_lock);
+	if (surface) {
+		g_state.target = RD32(surface);
+		g_state.target_format = RD32(surface + 4);
+		g_state.target_width = RD32(surface + 8) & 0xFFFFu;
+		g_state.target_height = RD32(surface + 8) >> 16;
+		g_state.target_stride = RD32(surface + 12);
+	} else {
+		g_state.target = 0;
+	}
+	g_state.clip_x0 = 0;
+	g_state.clip_y0 = 0;
+	g_state.clip_x1 = g_state.target_width;
+	g_state.clip_y1 = g_state.target_height;
+	g_scenes++;
+	/* our SceGxmDepthStencilSurface: +0 depth data, +4 force load (bit 0), +8 background depth (f32 bits) */
+	uint32_t ds = SARG(3);
+	bool ds_load = ds && (RD32(ds + 4) & 1u);
+	float bgf;
+	{
+		uint32_t bg = ds ? RD32(ds + 8) : 0;
+		memcpy(&bgf, &bg, 4);
+		if (!(bgf >= 0.f && bgf <= 1.f))
+			bgf = 1.f;
+		gxm_soft_begin_depth(&g_state, ds ? (RD32(ds) ? RD32(ds) : ds) : 0, ds_load, bgf);
+	}
+	g_skip_scene = false;
+	if (g_state.target && gow_hle_display_is_framebuffer(g_state.target)) {
+		/* drawing on the GPU costs a few ms: skipping would only hide frames the game has already paid for */
+		bool gpu = false;
+#ifdef GOW_GPU
+		gpu = gxm_gpu_ready();
+#endif
+		g_skip_scene = !gpu && gow_hle_display_behind_us() > 16667u && g_skipped_in_row < GXM_MAX_SKIP;
+		g_skipped_in_row = g_skip_scene ? g_skipped_in_row + 1u : 0u;
+		g_skipped_total += g_skip_scene;
+		mark_skipped(g_state.target, g_skip_scene);
+	}
+#ifdef GOW_GPU
+	if (gxm_gpu_ready() && g_state.target && !g_skip_scene)
+		gxm_gpu_begin_scene(g_state.target, g_state.target_width, g_state.target_height,
+			ds ? (RD32(ds) ? RD32(ds) : ds) : 0u, ds_load, bgf);
+#endif
+	pthread_mutex_unlock(&g_lock);
+	RET(GXM_OK);
+}
+
+/* sceGxmSetViewport(ctx, x offset, x scale, y offset, y scale, z offset, z scale): floats in s0-s5 */
+static void h_set_viewport(Cpu *c)
+{
+	g_state.vp_xo = c->vfp.f[VFP_SI(0)];
+	g_state.vp_xs = c->vfp.f[VFP_SI(1)];
+	g_state.vp_yo = c->vfp.f[VFP_SI(2)];
+	g_state.vp_ys = c->vfp.f[VFP_SI(3)];
+	g_state.vp_zo = c->vfp.f[VFP_SI(4)];
+	g_state.vp_zs = c->vfp.f[VFP_SI(5)];
+	g_state.viewport_set = true;
+	{
+		/* each depth mapping the game uses, once */
+		static float seen[8][2];
+		static int n;
+		bool known = false;
+		for (int i = 0; i < n; ++i)
+			known |= seen[i][0] == g_state.vp_zs && seen[i][1] == g_state.vp_zo;
+		if (!known && n < 8) {
+			seen[n][0] = g_state.vp_zs;
+			seen[n][1] = g_state.vp_zo;
+			++n;
+			xsdk_log_write("vita: GXM viewport: z scale %.4f offset %.4f (x %.1f %.1f, y %.1f %.1f)", g_state.vp_zs,
+				g_state.vp_zo, g_state.vp_xs, g_state.vp_xo, g_state.vp_ys, g_state.vp_yo);
+		}
+	}
+	RET(GXM_OK);
+}
+
+/* sceGxmSetRegionClip(ctx, mode, x min, y min, x max, y max) */
+static void h_region_clip(Cpu *c)
+{
+	if (A1 == 0) { /* SCE_GXM_REGION_CLIP_NONE */
+		g_state.clip_x0 = 0;
+		g_state.clip_y0 = 0;
+		g_state.clip_x1 = g_state.target_width;
+		g_state.clip_y1 = g_state.target_height;
+	} else {
+		g_state.clip_x0 = A2;
+		g_state.clip_y0 = A3;
+		g_state.clip_x1 = SARG(0) + 1u;
+		g_state.clip_y1 = SARG(1) + 1u;
+	}
+	RET(GXM_OK);
+}
+
+static void h_set_vertex_program(Cpu *c) { g_state.vertex_program = A1; RET(GXM_OK); }
+static void h_set_fragment_program(Cpu *c) { g_state.fragment_program = A1; RET(GXM_OK); }
+/* sceGxmDepthStencilSurfaceInit(surface, format, type, stride, depth data, stencil data) */
+static void h_ds_init(Cpu *c)
+{
+	if (A0) {
+		WR32(A0, SARG(0) ? SARG(0) : A0);
+		WR32(A0 + 4, 0);
+		WR32(A0 + 8, 0x3F800000u); /* 1.0 */
+		WR32(A0 + 12, SARG(1));
+	}
+	RET(GXM_OK);
+}
+
+/* SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED is 2 */
+static void h_ds_force_load(Cpu *c)
+{
+	if (A0)
+		WR32(A0 + 4, (RD32(A0 + 4) & ~1u) | (A1 == 2u ? 1u : 0u));
+	RET(GXM_OK);
+}
+
+/* sceGxmDepthStencilSurfaceSetBackgroundDepth(surface, float depth in s0) */
+static void h_ds_background(Cpu *c)
+{
+	if (A0) {
+		float f = c->vfp.f[VFP_SI(0)];
+		uint32_t b;
+		memcpy(&b, &f, 4);
+		WR32(A0 + 8, b);
+	}
+	RET(GXM_OK);
+}
+
+static void h_set_cull(Cpu *c) { g_state.cull = A1; RET(GXM_OK); }
+/* SceGxmDepthFunc: NEVER 0 .. ALWAYS 0x01C00000, in steps of 0x00400000; SceGxmDepthWriteMode: DISABLED 0x00100000 */
+static void h_depth_func(Cpu *c) { g_state.depth_func = (A1 >> 22) & 7u; RET(GXM_OK); }
+static void h_depth_write(Cpu *c) { g_state.depth_write = A1 != 0x00100000u; RET(GXM_OK); }
+
+static void h_set_vertex_stream(Cpu *c)
+{
+	if (A1 < 4u)
+		g_state.streams[A1] = A2;
+	RET(GXM_OK);
+}
+
+static void h_set_fragment_texture(Cpu *c)
+{
+	if (A1 < 4u && A2) {
+		for (uint32_t i = 0; i < 4; ++i)
+			g_state.textures[A1][i] = RD32(A2 + i * 4u);
+		g_state.texture_palette[A1] = gxm_soft_palette_of(A2);
+	}
+	RET(GXM_OK);
+}
+
+/* the default uniform buffers: a fresh slice of a ring per reservation, kept until the next one */
+#ifdef GOW_GPU
+static void deferred_run(void);
+#endif
+static uint32_t reserve_uniforms(void)
+{
+	pthread_mutex_lock(&g_lock);
+	if (g_uniform_next + 0x400u > g_uniform_ring_size) {
+#ifdef GOW_GPU
+		/* the ring starts over: draws still waiting for their scene's end read what it held */
+		deferred_run();
+#endif
+		g_uniform_next = 0;
+	}
+	uint32_t a = g_uniform_ring + g_uniform_next;
+	g_uniform_next += 0x400u;
+	pthread_mutex_unlock(&g_lock);
+	return a;
+}
+
+static void h_reserve_vertex_uniforms(Cpu *c)
+{
+	g_state.vertex_uniforms = reserve_uniforms();
+	if (A1)
+		WR32(A1, g_state.vertex_uniforms);
+	RET(GXM_OK);
+}
+
+static void h_reserve_fragment_uniforms(Cpu *c)
+{
+	g_state.fragment_uniforms = reserve_uniforms();
+	if (A1)
+		WR32(A1, g_state.fragment_uniforms);
+	RET(GXM_OK);
+}
+
+/* sceGxmSetUniformDataF(buffer, parameter, component offset, count, float *data) */
+static void h_set_uniform_f(Cpu *c)
+{
+	uint32_t buf = A0, param = A1, offset = A2, count = A3, data = SARG(0);
+	if (!buf || !param || !data) {
+		RET(GXM_ERROR_INVALID_POINTER);
+		return;
+	}
+	uint32_t base = buf + (gxp_param_resource(param) + offset) * 4u;
+	for (uint32_t i = 0; i < count; ++i)
+		WR32(base + i * 4u, RD32(data + i * 4u));
+	RET(GXM_OK);
+}
+
+#ifdef GOW_GPU
+/* off: GoW rewrites uniform buffers of its own between draws (the menu's Kratos lost his face, and the text still
+ * flickered), so its draws are taken as they come */
+#define GXM_DEFER_DRAWS 0
+/* draws on the GPU wait for the end of their scene, as the Vita's GPU reads the vertices then: GoW writes some of a
+ * draw's vertices after sceGxmDraw (its text), and read at the draw, strings came out with letters missing (flickering) */
+typedef struct {
+	GxmSoftState s;
+	uint32_t primitive, index_type, indices, count;
+} Deferred;
+static Deferred *g_deferred;
+static uint32_t g_ndeferred, g_deferred_cap;
+
+static void deferred_run(void)
+{
+	struct timespec t0, t1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (uint32_t i = 0; i < g_ndeferred; ++i) {
+		Deferred *d = &g_deferred[i];
+		gxm_soft_draw(&d->s, d->primitive, d->index_type, d->indices, d->count);
+	}
+	g_ndeferred = 0;
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	g_draw_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000u + (uint64_t)t1.tv_nsec - (uint64_t)t0.tv_nsec;
+}
+
+static bool deferred_add(uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count)
+{
+	if (g_ndeferred == g_deferred_cap) {
+		uint32_t cap = g_deferred_cap ? g_deferred_cap * 2u : 1024u;
+		Deferred *n = cap <= 32768u ? realloc(g_deferred, cap * sizeof *n) : 0;
+		if (!n) {
+			deferred_run();
+			return false;
+		}
+		g_deferred = n;
+		g_deferred_cap = cap;
+	}
+	Deferred *d = &g_deferred[g_ndeferred++];
+	d->s = g_state;
+	d->primitive = primitive;
+	d->index_type = index_type;
+	d->indices = indices;
+	d->count = count;
+	return true;
+}
+#endif
+
+/* sceGxmDraw(ctx, primitive, index type, indices, count) */
+static void h_draw(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	g_draws++;
+	if (g_skip_scene) {
+		pthread_mutex_unlock(&g_lock);
+		RET(GXM_OK);
+		return;
+	}
+#ifdef GOW_GPU
+	if (GXM_DEFER_DRAWS && gxm_gpu_ready() && g_state.target && deferred_add(A1, A2, A3, SARG(0))) {
+		pthread_mutex_unlock(&g_lock);
+		RET(GXM_OK);
+		return;
+	}
+#endif
+	struct timespec t0, t1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	gxm_soft_draw(&g_state, A1, A2, A3, SARG(0));
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	g_draw_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000u + (uint64_t)t1.tv_nsec - (uint64_t)t0.tv_nsec;
+	pthread_mutex_unlock(&g_lock);
+	RET(GXM_OK);
+}
+
+/* notifications: {u32 *address, u32 value}; the GPU writes value to address when the scene is done. The rasterizer
+ * is synchronous, so the scene is done when sceGxmEndScene returns. */
+static void notify(uint32_t n)
+{
+	if (n && RD32(n))
+		WR32(RD32(n), RD32(n + 4));
+}
+
+/* sceGxmEndScene(ctx, vertex notification, fragment notification) */
+static void h_end_scene(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+#ifdef GOW_GPU
+	deferred_run();
+#endif
+	if (g_state.target && !g_skip_scene)
+		gxm_soft_forget_range(g_state.target, g_state.target + g_state.target_stride * g_state.target_height * 4u);
+#ifdef GOW_GPU
+	if (gxm_gpu_ready() && g_state.target && !g_skip_scene)
+		gxm_gpu_end_scene();
+#endif
+	pthread_mutex_unlock(&g_lock);
+	notify(A1);
+	notify(A2);
+	RET(GXM_OK);
+}
+
+/* sceGxmGetNotificationRegion(): the words notifications may point at */
+static void h_notification_region(Cpu *c)
+{
+	static uint32_t region;
+	if (!region)
+		region = zalloc(0x1000);
+	RET(region);
+}
+
+/* sceGxmMidSceneFlush(ctx, flags, vertex sync, vertex notification) */
+static void h_mid_scene_flush(Cpu *c)
+{
+#ifdef GOW_GPU
+	pthread_mutex_lock(&g_lock);
+	deferred_run();
+	pthread_mutex_unlock(&g_lock);
+#endif
+	notify(A3);
+	RET(GXM_OK);
+}
+
+/* sceGxmDisplayQueueAddEntry(old sync, new sync, callback data): the game's callback, with a copy of the data */
+static void h_display_queue_add(Cpu *c)
+{
+	if (g_display_callback && A2) {
+		uint32_t size = g_display_data_size ? g_display_data_size : 4u;
+		uint32_t copy = reserve_uniforms();
+		for (uint32_t i = 0; i < size && i < 0x400u; i += 4)
+			WR32(copy + i, RD32(A2 + i));
+		gow_vita_call(c, g_display_callback, copy, 0, 0, 0);
+	}
+	pthread_mutex_lock(&g_lock);
+	gxm_soft_new_frame();
+	pthread_mutex_unlock(&g_lock);
+#if !defined(__PPC__) && !defined(__powerpc__)
+	{
+		static unsigned frames;
+		++frames;
+		if (getenv("GOW_SLOW_MS") && frames > (unsigned)atoi(getenv("GOW_SLOW_FROM") ? getenv("GOW_SLOW_FROM") : "0"))
+			usleep((useconds_t)atoi(getenv("GOW_SLOW_MS")) * 1000u); /* host test: frames as slow as on the phone */
+	}
+#endif
+	static uint64_t shown, last_us;
+	uint64_t us = gow_hle_now_us();
+	static uint64_t last_shown;
+	if (++shown == 1 || (shown % 60u) == 0 || us - last_us > 5000000u) {
+		uint64_t frames = shown - last_shown ? shown - last_shown : 1u;
+		xsdk_log_write("vita: GXM: frame %u (%u draws so far, %.1f fps, raster %.1f ms/frame, %u skipped, heap %u KiB)",
+			(unsigned)shown, (unsigned)g_draws, last_us && shown > 1 ? frames * 1e6 / (double)(us - last_us) : 0.0,
+			g_draw_ns / 1e6 / (double)frames, (unsigned)g_skipped_total, (unsigned)(gow_guest_heap_used() >> 10));
+		g_draw_ns = 0;
+		last_us = us;
+		last_shown = shown;
+	}
+	RET(GXM_OK);
+}
+
+/* parameter queries: +0 name (relative), +4 category:4 type:4 components:4 container:4, +6 semantic, +8 array,
+ * +12 resource index */
+static void h_param_name(Cpu *c) { RET(A0 ? A0 + RD32(A0) : 0); }
+static void h_param_type(Cpu *c) { RET(A0 ? (RD16(A0 + 4) >> 4) & 15u : 0); }
+static void h_param_container(Cpu *c) { RET(A0 ? (RD16(A0 + 4) >> 12) & 15u : 0); }
+static void h_param_semantic(Cpu *c) { RET(A0 ? RD16(A0 + 6) & 0xFFu : 0); }
+static void h_param_semantic_index(Cpu *c) { RET(A0 ? (RD16(A0 + 6) >> 8) & 0xFFu : 0); }
+/* sceGxmProgramParameterGetIndex(program, parameter) */
+static void h_param_index(Cpu *c)
+{
+	uint32_t count = gxp_param_count(A0);
+	for (uint32_t i = 0; i < count; ++i)
+		if (gxp_param(A0, i) == A1) {
+			RET(i);
+			return;
+		}
+	RET(0xFFFFFFFFu);
+}
+
+static void h_tex_stride(Cpu *c) { RET(A0 ? RD32(A0 + 12) & 0xFFFFu : 0); }
+static void h_tex_type(Cpu *c) { RET(A0 && ((RD32(A0 + 12) >> 16) & 1u) ? 0x80000000u : 0x60000000u); }
+
+/* sceGxmTransferCopy(width, height, key value, key mask, key mode, src format, src type, src, src x, src y,
+ * src stride, dst format, dst type, dst, dst x, dst y, dst stride, sync, flags, notification): 32-bit pixels */
+static void h_transfer_copy(Cpu *c)
+{
+	uint32_t w = A0, h = A1;
+	uint32_t src = SARG(3), sx = SARG(4), sy = SARG(5), sstride = SARG(6);
+	uint32_t dst = SARG(9), dx = SARG(10), dy = SARG(11), dstride = SARG(12);
+	if (src && dst)
+		for (uint32_t y = 0; y < h; ++y)
+			for (uint32_t x = 0; x < w; ++x)
+				WR32(dst + (dy + y) * dstride + (dx + x) * 4u, RD32(src + (sy + y) * sstride + (sx + x) * 4u));
+	RET(GXM_OK);
+}
+
+/* sceGxmTransferDownscale(src format, src, src x, src y, src w, src h, src stride, dst format, dst, dst x, dst y,
+ * dst stride, sync, flags, notification): a 2x2 box filter on 32-bit pixels */
+static void h_transfer_downscale(Cpu *c)
+{
+	uint32_t src = A1, sx = A2, sy = A3, sw = SARG(0), sh = SARG(1), sstride = SARG(2);
+	uint32_t dst = SARG(4), dx = SARG(5), dy = SARG(6), dstride = SARG(7);
+	if (src && dst)
+		for (uint32_t y = 0; y + 1 < sh; y += 2)
+			for (uint32_t x = 0; x + 1 < sw; x += 2) {
+				uint32_t sum[4] = {0, 0, 0, 0};
+				for (uint32_t k = 0; k < 4; ++k) {
+					uint32_t p = RD32(src + (sy + y + k / 2u) * sstride + (sx + x + k % 2u) * 4u);
+					for (int ch = 0; ch < 4; ++ch)
+						sum[ch] += (p >> (8 * ch)) & 255u;
+				}
+				WR32(dst + (dy + y / 2u) * dstride + (dx + x / 2u) * 4u,
+					(sum[0] / 4) | (sum[1] / 4) << 8 | (sum[2] / 4) << 16 | (sum[3] / 4) << 24);
+			}
+	RET(GXM_OK);
+}
+
+/* sceGxmTransferCopy / fill / downscale: not used by the menu so far */
+
+/* ---- precomputed draws: SceGxmPrecomputedDraw (44 bytes, the game's) holds here +0 vertex program, +4 primitive,
+ * +8 index format, +12 indices, +16 index count, +20 extra data (GetPrecomputedDrawSize bytes: the vertex streams) */
+enum { PRECOMP_STREAMS = 16 };
+static void h_precomputed_draw_size(Cpu *c) { RET(PRECOMP_STREAMS * 4u); }
+
+static void h_precomputed_draw_init(Cpu *c)
+{
+	uint32_t pd = A0, extra = A2;
+	if (!pd) {
+		RET(GXM_ERROR_INVALID_POINTER);
+		return;
+	}
+	for (uint32_t i = 0; i < 44u; i += 4)
+		WR32(pd + i, 0);
+	WR32(pd, A1);
+	WR32(pd + 20, extra);
+	if (extra)
+		for (uint32_t i = 0; i < PRECOMP_STREAMS; ++i)
+			WR32(extra + i * 4u, 0);
+	RET(GXM_OK);
+}
+
+static void h_precomputed_draw_stream(Cpu *c)
+{
+	uint32_t extra = A0 ? RD32(A0 + 20) : 0;
+	if (extra && A1 < PRECOMP_STREAMS)
+		WR32(extra + A1 * 4u, A2);
+	RET(GXM_OK);
+}
+
+static void h_precomputed_draw_all_streams(Cpu *c)
+{
+	uint32_t extra = A0 ? RD32(A0 + 20) : 0;
+	uint32_t n = A0 && RD32(A0) ? RD32(RD32(A0) + 8) : 0; /* the vertex program's stream count */
+	for (uint32_t i = 0; extra && A1 && i < n && i < PRECOMP_STREAMS; ++i)
+		WR32(extra + i * 4u, RD32(A1 + i * 4u));
+	RET(GXM_OK);
+}
+
+/* sceGxmPrecomputedDrawSetParams(draw, primitive, index format, indices, count) (and the instanced form) */
+static void h_precomputed_draw_params(Cpu *c)
+{
+	if (A0) {
+		WR32(A0 + 4, A1);
+		WR32(A0 + 8, A2);
+		WR32(A0 + 12, A3);
+		WR32(A0 + 16, SARG(0));
+	}
+	RET(GXM_OK);
+}
+
+/* sceGxmDrawPrecomputed(ctx, draw): its program and streams for this draw, then the context's again */
+static void h_draw_precomputed(Cpu *c)
+{
+	uint32_t pd = A1;
+	if (!pd || !RD32(pd)) {
+		RET(GXM_OK);
+		return;
+	}
+	pthread_mutex_lock(&g_lock);
+	g_draws++;
+	if (!g_skip_scene) {
+		uint32_t vp = g_state.vertex_program, streams[4];
+		memcpy(streams, g_state.streams, sizeof streams);
+		g_state.vertex_program = RD32(pd);
+		uint32_t extra = RD32(pd + 20);
+		for (uint32_t i = 0; i < 4u; ++i)
+			g_state.streams[i] = extra ? RD32(extra + i * 4u) : 0;
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		gxm_soft_draw(&g_state, RD32(pd + 4), RD32(pd + 8), RD32(pd + 12), RD32(pd + 16));
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		g_draw_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000u + (uint64_t)t1.tv_nsec - (uint64_t)t0.tv_nsec;
+		g_state.vertex_program = vp;
+		memcpy(g_state.streams, streams, sizeof streams);
+	}
+	pthread_mutex_unlock(&g_lock);
+	RET(GXM_OK);
+}
+
+const GowHleEntry gow_hle_gxm[] = {
+	{"sceGxmGetPrecomputedDrawSize", h_precomputed_draw_size},
+	{"sceGxmPrecomputedDrawInit", h_precomputed_draw_init},
+	{"sceGxmPrecomputedDrawSetVertexStream", h_precomputed_draw_stream},
+	{"sceGxmPrecomputedDrawSetAllVertexStreams", h_precomputed_draw_all_streams},
+	{"sceGxmPrecomputedDrawSetParams", h_precomputed_draw_params},
+	{"sceGxmPrecomputedDrawSetParamsInstanced", h_precomputed_draw_params},
+	{"sceGxmDrawPrecomputed", h_draw_precomputed},
+	{"sceGxmInitialize", h_initialize},
+	{"sceGxmTerminate", h_ok},
+	{"sceGxmMapMemory", h_ok},
+	{"sceGxmUnmapMemory", h_ok},
+	{"sceGxmMapVertexUsseMemory", h_ok},
+	{"sceGxmUnmapVertexUsseMemory", h_ok},
+	{"sceGxmMapFragmentUsseMemory", h_ok},
+	{"sceGxmUnmapFragmentUsseMemory", h_ok},
+	{"sceGxmCreateContext", h_create_context},
+	{"sceGxmDestroyContext", h_ok},
+	{"sceGxmGetRenderTargetMemSize", h_rt_mem_size},
+	{"sceGxmCreateRenderTarget", h_create_render_target},
+	{"sceGxmDestroyRenderTarget", h_ok},
+	{"sceGxmSyncObjectCreate", h_sync_create},
+	{"sceGxmSyncObjectDestroy", h_ok},
+	{"sceGxmColorSurfaceInit", h_color_surface_init},
+	{"sceGxmColorSurfaceGetData", h_color_surface_data},
+	{"sceGxmColorSurfaceSetData", h_color_surface_set_data},
+	{"sceGxmDepthStencilSurfaceInit", h_ds_init},
+	{"sceGxmDepthStencilSurfaceSetForceLoadMode", h_ds_force_load},
+	{"sceGxmDepthStencilSurfaceSetBackgroundDepth", h_ds_background},
+	{"sceGxmDepthStencilSurfaceSetForceStoreMode", h_ok},
+	{"sceGxmShaderPatcherCreate", h_patcher_create},
+	{"sceGxmShaderPatcherDestroy", h_ok},
+	{"sceGxmShaderPatcherRegisterProgram", h_register_program},
+	{"sceGxmShaderPatcherUnregisterProgram", h_ok},
+	{"sceGxmShaderPatcherGetProgramFromId", h_program_from_id},
+	{"sceGxmShaderPatcherCreateVertexProgram", h_create_vertex_program},
+	{"sceGxmShaderPatcherCreateFragmentProgram", h_create_fragment_program},
+	{"sceGxmShaderPatcherReleaseVertexProgram", h_ok},
+	{"sceGxmShaderPatcherReleaseFragmentProgram", h_ok},
+	{"sceGxmVertexProgramGetProgram", h_vertex_program_gxp},
+	{"sceGxmFragmentProgramGetProgram", h_vertex_program_gxp},
+	{"sceGxmProgramFindParameterByName", h_find_param},
+	{"sceGxmProgramParameterGetResourceIndex", h_param_resource},
+	{"sceGxmProgramParameterGetCategory", h_param_category},
+	{"sceGxmProgramParameterGetArraySize", h_param_array},
+	{"sceGxmProgramParameterGetComponentCount", h_param_components},
+	{"sceGxmProgramGetParameterCount", h_param_count},
+	{"sceGxmProgramParameterGetName", h_param_name},
+	{"sceGxmProgramParameterGetType", h_param_type},
+	{"sceGxmProgramParameterGetContainerIndex", h_param_container},
+	{"sceGxmProgramParameterGetSemantic", h_param_semantic},
+	{"sceGxmProgramParameterGetSemanticIndex", h_param_semantic_index},
+	{"sceGxmProgramParameterGetIndex", h_param_index},
+	{"sceGxmTextureGetStride", h_tex_stride},
+	{"sceGxmTextureGetType", h_tex_type},
+	{"sceGxmTextureInitCube", h_tex_init_linear},
+	{"sceGxmTextureInitCubeArbitrary", h_tex_init_linear},
+	{"sceGxmTextureInitSwizzledArbitrary", h_tex_init_swizzled},
+	{"sceGxmTransferCopy", h_transfer_copy},
+	{"sceGxmTransferDownscale", h_transfer_downscale},
+	{"sceGxmPushUserMarker", h_ok},
+	{"sceGxmPopUserMarker", h_ok},
+	{"sceGxmProgramGetParameter", h_get_param},
+	{"sceGxmProgramGetSize", h_program_size},
+	{"sceGxmProgramGetType", h_program_is_fragment},
+	{"sceGxmTextureInitLinear", h_tex_init_linear},
+	{"sceGxmTextureInitTiled", h_tex_init_tiled},
+	{"sceGxmTextureInitSwizzled", h_tex_init_swizzled},
+	{"sceGxmTextureInitLinearStrided", h_tex_init_strided},
+	{"sceGxmTextureSetMinFilter", h_ok},
+	{"sceGxmTextureSetMagFilter", h_tex_mag},
+	{"sceGxmTextureSetMipFilter", h_ok},
+	{"sceGxmTextureSetUAddrMode", h_tex_u},
+	{"sceGxmTextureSetVAddrMode", h_ok},
+	{"sceGxmTextureSetData", h_tex_data},
+	{"sceGxmTextureGetData", h_tex_get_data},
+	{"sceGxmTextureGetWidth", h_tex_width},
+	{"sceGxmTextureGetHeight", h_tex_height},
+	{"sceGxmTextureGetFormat", h_tex_format},
+	{"sceGxmTextureSetPalette", h_tex_palette},
+	{"sceGxmBeginScene", h_begin_scene},
+	{"sceGxmEndScene", h_end_scene},
+	{"sceGxmFinish", h_ok},
+	{"sceGxmPadHeartbeat", h_ok},
+	{"sceGxmDisplayQueueAddEntry", h_display_queue_add},
+	{"sceGxmDisplayQueueFinish", h_ok},
+	{"sceGxmSetViewport", h_set_viewport},
+	{"sceGxmSetRegionClip", h_region_clip},
+	{"sceGxmSetCullMode", h_set_cull},
+	{"sceGxmSetVertexProgram", h_set_vertex_program},
+	{"sceGxmSetFragmentProgram", h_set_fragment_program},
+	{"sceGxmSetVertexStream", h_set_vertex_stream},
+	{"sceGxmSetFragmentTexture", h_set_fragment_texture},
+	{"sceGxmReserveVertexDefaultUniformBuffer", h_reserve_vertex_uniforms},
+	{"sceGxmReserveFragmentDefaultUniformBuffer", h_reserve_fragment_uniforms},
+	{"sceGxmSetUniformDataF", h_set_uniform_f},
+	{"sceGxmDraw", h_draw},
+	{"sceGxmSetFrontDepthFunc", h_depth_func},
+	{"sceGxmSetBackDepthFunc", h_ok},
+	{"sceGxmSetFrontDepthWriteEnable", h_depth_write},
+	{"sceGxmSetBackDepthWriteEnable", h_ok},
+	{"sceGxmSetFrontStencilRef", h_ok},
+	{"sceGxmSetBackStencilRef", h_ok},
+	{"sceGxmSetFrontStencilFunc", h_ok},
+	{"sceGxmSetBackStencilFunc", h_ok},
+	{"sceGxmSetFrontPolygonMode", h_ok},
+	{"sceGxmSetBackPolygonMode", h_ok},
+	{"sceGxmSetFrontPointLineWidth", h_ok},
+	{"sceGxmSetBackPointLineWidth", h_ok},
+	{"sceGxmSetTwoSidedEnable", h_ok},
+	{"sceGxmSetFrontDepthBias", h_ok},
+	{"sceGxmSetBackDepthBias", h_ok},
+	{"sceGxmSetFrontVisibilityTestEnable", h_ok},
+	{"sceGxmSetBackVisibilityTestEnable", h_ok},
+	{"sceGxmSetFrontFragmentProgramEnable", h_ok},
+	{"sceGxmSetBackFragmentProgramEnable", h_ok},
+	{"sceGxmSetWClampEnable", h_ok},
+	{"sceGxmSetWBufferEnable", h_ok},
+	{"sceGxmSetDefaultRegionClipAndViewport", h_ok},
+	{"sceGxmSetValidationEnable", h_ok},
+	{"sceGxmMidSceneFlush", h_mid_scene_flush},
+	{"sceGxmNotificationWait", h_ok},
+	{"sceGxmGetNotificationRegion", h_notification_region},
+	{0, 0},
+};

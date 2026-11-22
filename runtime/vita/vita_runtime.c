@@ -1,0 +1,580 @@
+#include "vita_runtime.h"
+
+#include <pthread.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../../memory/guest_memory.h"
+#include "xsdk/log.h"
+
+/* ---- status line ---- */
+static pthread_mutex_t g_status_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_status[160] = "Vita runtime idle";
+
+void gow_vita_status_set(const char *format, ...)
+{
+	char line[160];
+	va_list ap;
+	va_start(ap, format);
+	vsnprintf(line, sizeof line, format, ap);
+	va_end(ap);
+	pthread_mutex_lock(&g_status_lock);
+	memcpy(g_status, line, sizeof g_status);
+	pthread_mutex_unlock(&g_status_lock);
+}
+
+void gow_vita_status_get(char *out, unsigned size)
+{
+	pthread_mutex_lock(&g_status_lock);
+	snprintf(out, size, "%s", g_status);
+	pthread_mutex_unlock(&g_status_lock);
+}
+
+/* ---- modules ---- */
+typedef struct {
+	const char *name;
+	GuestFn (*lookup)(uint32_t);
+	const char *(*import_name)(uint32_t);
+	int (*is_arm)(uint32_t);
+} Module;
+
+#define MAX_MODULES 16
+static Module g_modules[MAX_MODULES];
+static int g_module_count;
+
+void recomp_register_module(const char *name, GuestFn (*lookup)(uint32_t), const char *(*import_name)(uint32_t),
+	int (*is_arm)(uint32_t))
+{
+	if (g_module_count < MAX_MODULES)
+		g_modules[g_module_count++] = (Module){name, lookup, import_name, is_arm};
+}
+
+/* The programs (the menu and the games) all live at 0x81000000; only the selected one answers. */
+static const char *g_program = "eboot";
+const char *gow_vita_program(void) { return g_program; }
+
+static bool is_program(const char *name)
+{
+	return !strcmp(name, "eboot") || !strcmp(name, "gow1") || !strcmp(name, "gow2");
+}
+
+static bool module_active(int i)
+{
+	return !is_program(g_modules[i].name) || !strcmp(g_modules[i].name, g_program);
+}
+
+bool gow_vita_select_program(const char *name)
+{
+	for (int i = 0; i < g_module_count; ++i)
+		if (!strcmp(g_modules[i].name, name)) {
+			g_program = g_modules[i].name;
+			xsdk_log_write("vita: program %s selected", name);
+			return true;
+		}
+	xsdk_log_write("vita: program %s is not linked into this build", name);
+	return false;
+}
+
+/* rt.h's lookups, across every linked module (each table holds only its own addresses) */
+GuestFn recomp_lookup(uint32_t address)
+{
+	for (int i = 0; i < g_module_count; ++i) {
+		if (!module_active(i))
+			continue;
+		GuestFn f = g_modules[i].lookup(address);
+		if (f)
+			return f;
+	}
+	return 0;
+}
+
+const char *recomp_import_name(uint32_t address)
+{
+	for (int i = 0; i < g_module_count; ++i) {
+		if (!module_active(i))
+			continue;
+		const char *n = g_modules[i].import_name(address);
+		if (n)
+			return n;
+	}
+	return 0;
+}
+
+int recomp_is_arm(uint32_t address)
+{
+	for (int i = 0; i < g_module_count; ++i)
+		if (module_active(i) && g_modules[i].lookup(address))
+			return g_modules[i].is_arm(address);
+	return 0;
+}
+
+/* ---- images ---- */
+typedef struct {
+	uint32_t address;
+	char name[60];
+} NamedAddress;
+
+static NamedAddress *g_exports;
+static uint32_t g_export_count;
+static uint32_t g_module_starts[MAX_MODULES];
+static int g_module_start_count;
+static uint32_t g_process_param;
+static uint32_t g_tls_template[3]; /* address, size, block size */
+
+uint32_t gow_vita_export_addr(const char *name)
+{
+	for (uint32_t i = 0; i < g_export_count; ++i)
+		if (!strcmp(g_exports[i].name, name))
+			return g_exports[i].address;
+	return 0;
+}
+
+uint32_t gow_vita_process_param(void)
+{
+	return g_process_param;
+}
+
+/* little-endian fields of the image file, whatever the host */
+static bool read_u32(FILE *f, uint32_t *v)
+{
+	uint8_t b[4];
+	if (fread(b, 1, 4, f) != 4)
+		return false;
+	*v = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+	return true;
+}
+
+/* The guest regions images land in: the program at 0x81000000, the modules from 0x82000000 (one 16 MiB slice each,
+ * reserved whole and committed as far as the segments need). The variable slots at 0xFFF00000 exist already. */
+static const GowGuestRegion *region_for(uint32_t address)
+{
+	const GowGuestRegion *r = gow_guest_region_find(address);
+	if (r)
+		return r;
+	uint32_t base = address & ~(GOW_GUEST_SLICE_SIZE - 1u);
+	const char *name = base == GOW_GUEST_IMAGE_BASE ? "program" : base == 0x82000000u ? "modules" : "image";
+	/* address space is scarce on the Xbox 360: the program (code, data, bss) fits in 8 MiB, the modules in 4 */
+	uint32_t size = base == GOW_GUEST_IMAGE_BASE ? 8u << 20 : 4u << 20;
+	return gow_guest_region_create(name, base, size, 0);
+}
+
+bool gow_vita_load_image(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		xsdk_log_write("vita: can't open image %s", path);
+		return false;
+	}
+	char magic[4];
+	uint32_t count;
+	if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "VRIM", 4) || !read_u32(f, &count)) {
+		xsdk_log_write("vita: %s is not a VRIM image", path);
+		fclose(f);
+		return false;
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		uint32_t address, size, has_bytes;
+		if (!read_u32(f, &address) || !read_u32(f, &size) || !read_u32(f, &has_bytes))
+			goto truncated;
+		const GowGuestRegion *r = region_for(address);
+		if (!r || !gow_guest_region_commit(r, address + size - r->base)) {
+			xsdk_log_write("vita: %s: no guest memory for 0x%08X +0x%X", path, (unsigned)address, (unsigned)size);
+			fclose(f);
+			return false;
+		}
+		if (has_bytes && fread(gow_guest_host_ptr(address, size), 1, size, f) != size)
+			goto truncated;
+		xsdk_log_write("vita: %s: 0x%08X +0x%06X%s", path, (unsigned)address, (unsigned)size,
+			has_bytes ? "" : " (zero)");
+	}
+	char tag[4];
+	while (fread(tag, 1, 4, f) == 4) {
+		if (!memcmp(tag, "TLS", 4)) {
+			for (int k = 0; k < 3; ++k)
+				if (!read_u32(f, &g_tls_template[k]))
+					goto truncated;
+			xsdk_log_write("vita: TLS template 0x%08X, 0x%X bytes, block 0x%X", (unsigned)g_tls_template[0],
+				(unsigned)g_tls_template[1], (unsigned)g_tls_template[2]);
+		} else if (!memcmp(tag, "EXPT", 4) || !memcmp(tag, "VARS", 4)) {
+			bool exports = !memcmp(tag, "EXPT", 4);
+			uint32_t n;
+			if (!read_u32(f, &n))
+				goto truncated;
+			if (exports) {
+				NamedAddress *grown = realloc(g_exports, (g_export_count + n) * sizeof *g_exports);
+				if (!grown)
+					goto truncated;
+				g_exports = grown;
+			}
+			for (uint32_t k = 0; k < n; ++k) {
+				NamedAddress e;
+				if (!read_u32(f, &e.address) || fread(e.name, 1, 60, f) != 60)
+					goto truncated;
+				e.name[59] = 0;
+				if (exports)
+					g_exports[g_export_count++] = e;
+				else
+					gow_hle_import_var(e.name, e.address);
+			}
+			xsdk_log_write("vita: %s: %u %s", path, (unsigned)n, exports ? "exports" : "imported variables");
+		} else if (!memcmp(tag, "PPRM", 4)) {
+			if (!read_u32(f, &g_process_param))
+				goto truncated;
+		} else if (!memcmp(tag, "MSTA", 4)) {
+			uint32_t a;
+			if (!read_u32(f, &a))
+				goto truncated;
+			if (g_module_start_count < MAX_MODULES)
+				g_module_starts[g_module_start_count++] = a;
+		} else {
+			break;
+		}
+	}
+	fclose(f);
+	return true;
+truncated:
+	xsdk_log_write("vita: %s is truncated", path);
+	fclose(f);
+	return false;
+}
+
+static uint32_t tls_size(void) { return g_tls_template[2] > 0x4000u ? g_tls_template[2] : 0x4000u; }
+
+void gow_vita_tls_free(uint32_t block) { gow_guest_free(block, tls_size()); }
+
+uint32_t gow_vita_tls_block(void)
+{
+	uint32_t size = tls_size();
+	uint32_t a = gow_guest_alloc(size, 64);
+	if (a && g_tls_template[1]) {
+		uint8_t *dst = gow_guest_host_ptr(a, g_tls_template[1]);
+		const uint8_t *src = gow_guest_host_ptr(g_tls_template[0], g_tls_template[1]);
+		if (dst && src)
+			memcpy(dst, src, g_tls_template[1]);
+	}
+	return a;
+}
+
+/* ---- stopping ---- */
+/* Each host thread running guest code has a place to unwind to: the boot sequence for the main thread, the thread
+ * trampoline for the others (hle_thread.c). */
+static __thread jmp_buf *t_unwind;
+static __thread char t_reason[256];
+static __thread uint32_t t_exit_status;
+
+/* sceKernelExitThread: unwind the current guest thread (or module_start) with a status */
+void gow_vita_exit_thread(uint32_t status)
+{
+	t_exit_status = status;
+	if (t_unwind)
+		longjmp(*t_unwind, 2);
+	gow_vita_stop("sceKernelExitThread with nothing to return to");
+}
+static jmp_buf g_stop;
+static char g_stop_reason[256];
+
+jmp_buf **gow_vita_unwind_slot(void)
+{
+	return &t_unwind;
+}
+
+const char *gow_vita_stop_reason(void)
+{
+	return t_reason;
+}
+
+/* the last system calls, for the log when the guest stops */
+#define RING 48u
+static struct {
+	const char *name;
+	uint32_t r0, r1, r2, r3, lr;
+	uint64_t k;
+} g_ring[RING];
+static uint32_t g_ring_next;
+
+static void ring_dump(void);
+void gow_vita_ring_dump(void) { ring_dump(); }
+
+static void ring_dump(void)
+{
+	xsdk_log_write("vita: the last system calls before the stop:");
+	for (uint32_t i = 0; i < RING; ++i) {
+		uint32_t j = (g_ring_next + i) % RING;
+		if (g_ring[j].name)
+			xsdk_log_write("vita:   %6u %-36s %08X %08X %08X %08X lr %08X", (unsigned)g_ring[j].k, g_ring[j].name,
+				(unsigned)g_ring[j].r0, (unsigned)g_ring[j].r1, (unsigned)g_ring[j].r2, (unsigned)g_ring[j].r3,
+				(unsigned)g_ring[j].lr);
+	}
+}
+
+void gow_vita_stop(const char *format, ...)
+{
+	va_list ap;
+	va_start(ap, format);
+	vsnprintf(t_reason, sizeof t_reason, format, ap);
+	va_end(ap);
+	xsdk_log_write("vita: STOP: %s", t_reason);
+	ring_dump();
+	gow_vita_status_set("STOP: %.150s", t_reason);
+	if (t_unwind)
+		longjmp(*t_unwind, 1);
+	abort();
+}
+
+/* ---- calls out of recompiled code ---- */
+static uint64_t g_import_calls; /* (approximate across threads) */
+#define LOG_FIRST_CALLS 400u
+
+uint64_t gow_vita_import_calls(void)
+{
+	return g_import_calls;
+}
+
+/* the plain memory/string functions: the host's are faster with the same result */
+static bool host_preferred(const char *n)
+{
+	static const char *const fast[] = {"memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp",
+		"strcpy", "strncpy", "strchr", "strrchr", "sceClibMemcpy", "sceClibMemset", "sceClibMemmove", "__tls_get_addr",
+		0};
+	for (int i = 0; fast[i]; ++i)
+		if (!strcmp(fast[i], n))
+			return true;
+	return false;
+}
+
+#define RESOLVE_SLOTS 4096u
+static pthread_mutex_t g_resolve_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+	uint32_t stub;
+	const char *name;
+	GowHleFn fn;
+	uint32_t target;
+	GuestFn direct; /* recompiled code to call straight away: an export's, or a function reached by pointer */
+	bool known, said;
+} g_resolved[RESOLVE_SLOTS];
+
+void recomp_call_external(Cpu *c, uint32_t stub)
+{
+	/* the stub's resolution, cached: names were looked up on every call (a twelfth of the game's time) */
+	int hit = -1;
+	{
+		uint32_t h = (stub >> 1) & (RESOLVE_SLOTS - 1u);
+		for (unsigned probe = 0; probe < 8u; ++probe, h = (h + 1u) & (RESOLVE_SLOTS - 1u)) {
+			if (!__atomic_load_n(&g_resolved[h].known, __ATOMIC_ACQUIRE))
+				break;
+			if (g_resolved[h].stub == stub && g_resolved[h].direct) {
+				++g_import_calls;
+				g_resolved[h].direct(c);
+				return;
+			}
+			if (g_resolved[h].stub == stub && g_resolved[h].name) {
+				hit = (int)h;
+				break;
+			}
+			if (g_resolved[h].stub == stub)
+				break;
+		}
+	}
+	const char *name;
+	uint32_t h;
+	if (hit >= 0) {
+		h = (uint32_t)hit;
+		name = g_resolved[h].name;
+		goto resolved;
+	}
+	name = recomp_import_name(stub);
+	if (!name) {
+		/* another module's function, reached through a pointer */
+		GuestFn f = recomp_lookup(stub & ~1u);
+		if (f) {
+			pthread_mutex_lock(&g_resolve_lock);
+			uint32_t h = (stub >> 1) & (RESOLVE_SLOTS - 1u);
+			while (g_resolved[h].known && g_resolved[h].stub != stub)
+				h = (h + 1u) & (RESOLVE_SLOTS - 1u);
+			if (!g_resolved[h].known) {
+				g_resolved[h].stub = stub;
+				g_resolved[h].direct = f;
+				__atomic_store_n(&g_resolved[h].known, true, __ATOMIC_RELEASE);
+			}
+			pthread_mutex_unlock(&g_resolve_lock);
+			f(c);
+			return;
+		}
+		gow_vita_stop("call to 0x%08X: neither recompiled code nor an import (lr 0x%08X)", (unsigned)stub,
+			(unsigned)c->r[14]);
+	}
+	pthread_mutex_lock(&g_resolve_lock);
+	h = (stub >> 1) & (RESOLVE_SLOTS - 1u);
+	while (g_resolved[h].known && g_resolved[h].stub != stub)
+		h = (h + 1u) & (RESOLVE_SLOTS - 1u);
+	if (!g_resolved[h].known) {
+		GowHleFn fn = gow_hle_find(name);
+		uint32_t target = fn && host_preferred(name) ? 0 : gow_vita_export_addr(name);
+		g_resolved[h].stub = stub;
+		g_resolved[h].name = name;
+		g_resolved[h].fn = target ? 0 : fn;
+		g_resolved[h].target = target;
+		g_resolved[h].direct = target ? recomp_lookup(target & ~1u) : 0;
+		__atomic_store_n(&g_resolved[h].known, true, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&g_resolve_lock);
+resolved:;
+	uint64_t k = ++g_import_calls;
+	if ((k & 0x3FFu) == 0)
+		gow_vita_status_set("Menu running: %u system calls, last %.60s", (unsigned)k, name);
+	if (g_resolved[h].target) {
+		GuestFn f = recomp_lookup(g_resolved[h].target & ~1u);
+		if (!f)
+			gow_vita_stop("%s: export 0x%08X is not recompiled code", name, (unsigned)g_resolved[h].target);
+		f(c);
+		return;
+	}
+	{
+		uint32_t j = __atomic_fetch_add(&g_ring_next, 1u, __ATOMIC_RELAXED) % RING;
+		g_ring[j].name = name;
+		g_ring[j].r0 = c->r[0];
+		g_ring[j].r1 = c->r[1];
+		g_ring[j].r2 = c->r[2];
+		g_ring[j].r3 = c->r[3];
+		g_ring[j].lr = c->r[14];
+		g_ring[j].k = k;
+	}
+	if (k <= LOG_FIRST_CALLS)
+		xsdk_log_write("vita: %5u %-36s %08X %08X %08X %08X lr %08X%s", (unsigned)k, name, (unsigned)c->r[0],
+			(unsigned)c->r[1], (unsigned)c->r[2], (unsigned)c->r[3], (unsigned)c->r[14],
+			g_resolved[h].fn ? "" : "  (stub)");
+#ifdef GOW_GXM_TRACE
+	{
+		/* host trace: the calls whose names start with GOW_TRACE_IMPORTS, with their arguments and result */
+		static const char *want;
+		static int init;
+		static unsigned traced;
+		if (!init) {
+			init = 1;
+			want = getenv("GOW_TRACE_IMPORTS");
+		}
+		if (want && !strncmp(name, want, strlen(want)) && traced < 200000u) {
+			uint32_t a0 = c->r[0], a1 = c->r[1], a2 = c->r[2], a3 = c->r[3];
+			if (g_resolved[h].fn)
+				g_resolved[h].fn(c);
+			else
+				c->r[0] = gow_hle_stub_result(name);
+			traced++;
+			xsdk_log_write("trace: %s(%08X, %08X, %08X, %08X) -> %08X lr %08X", name, (unsigned)a0, (unsigned)a1,
+				(unsigned)a2, (unsigned)a3, (unsigned)c->r[0], (unsigned)c->r[14]);
+			return;
+		}
+	}
+#endif
+	if (g_resolved[h].fn) {
+		g_resolved[h].fn(c);
+		return;
+	}
+	uint32_t result = gow_hle_stub_result(name);
+	if (!g_resolved[h].said) {
+		g_resolved[h].said = true;
+		xsdk_log_write("vita: import %s not implemented: returns 0x%X (first call from lr 0x%08X)", name,
+			(unsigned)result, (unsigned)c->r[14]);
+	}
+	c->r[0] = result;
+}
+
+void recomp_unimplemented(Cpu *c, uint32_t address)
+{
+	gow_vita_stop("instruction not translated at 0x%08X (lr 0x%08X)", (unsigned)address, (unsigned)c->r[14]);
+}
+
+void recomp_enter(Cpu *c, uint32_t address)
+{
+	(void)c;
+	(void)address;
+}
+
+void recomp_trace(Cpu *c, uint32_t address)
+{
+	(void)c;
+	(void)address;
+}
+
+uint32_t gow_vita_call(Cpu *parent, uint32_t address, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+{
+	GuestFn f = recomp_lookup(address & ~1u);
+	if (!f)
+		gow_vita_stop("guest call to 0x%08X: not recompiled code", (unsigned)address);
+	Cpu n = *parent;
+	n.r[0] = a0;
+	n.r[1] = a1;
+	n.r[2] = a2;
+	n.r[3] = a3;
+	n.r[13] = (parent->r[13] - 512u) & ~7u;
+	n.r[14] = 0xfffffffeu;
+	f(&n);
+	return n.r[0];
+}
+
+/* ---- boot ---- */
+bool gow_vita_runtime_init(void)
+{
+	xsdk_log_write("vita: %d recompiled modules linked", g_module_count);
+	for (int i = 0; i < g_module_count; ++i)
+		xsdk_log_write("vita:   %s", g_modules[i].name);
+	return g_module_count > 0;
+}
+
+static Cpu g_main;
+
+static uint32_t run_entry(const char *what, uint32_t entry, uint32_t stack_bytes)
+{
+	GuestFn f = recomp_lookup(entry & ~1u);
+	if (!f)
+		gow_vita_stop("%s 0x%08X is not recompiled code", what, (unsigned)entry);
+	uint32_t stack = gow_guest_alloc(stack_bytes, 4096);
+	if (!stack)
+		gow_vita_stop("no guest memory for the %s stack", what);
+	Cpu c = g_main;
+	memset(c.r, 0, sizeof c.r);
+	c.r[13] = stack + stack_bytes - 16u;
+	c.r[14] = 0xfffffffeu;
+	c.fpscr = 0x03000000u; /* RunFast, as the Vita runs user code */
+	xsdk_log_write("vita: %s 0x%08X starts", what, (unsigned)entry);
+	gow_vita_status_set("Running %s 0x%08X", what, (unsigned)entry);
+	/* On the Vita each module_start runs on a thread of its own, which may end with sceKernelExitThread: that
+	 * unwinds to here (2) with the status in r0; any other stop goes on to the boot sequence (1). */
+	jmp_buf here, *outer = t_unwind;
+	t_unwind = &here;
+	int how = setjmp(here);
+	if (how == 0) {
+		f(&c);
+	} else if (how == 1) {
+		t_unwind = outer;
+		longjmp(*outer, 1);
+	} else {
+		c.r[0] = t_exit_status;
+	}
+	t_unwind = outer;
+	xsdk_log_write("vita: %s 0x%08X returned 0x%08X after %u import calls", what, (unsigned)entry,
+		(unsigned)c.r[0], (unsigned)g_import_calls);
+	return c.r[0];
+}
+
+int gow_vita_boot(uint32_t program_entry)
+{
+	memset(&g_main, 0, sizeof g_main);
+	recomp_tpidruro = gow_vita_tls_block();
+	gow_hle_init(&g_main);
+	t_unwind = &g_stop;
+	if (setjmp(g_stop)) {
+		t_unwind = 0;
+		snprintf(g_stop_reason, sizeof g_stop_reason, "%s", t_reason);
+		xsdk_log_write("vita: stopped after %u import calls: %s", (unsigned)g_import_calls, g_stop_reason);
+		return 1;
+	}
+	for (int i = 0; i < g_module_start_count; ++i)
+		run_entry("module_start", g_module_starts[i], 0x10000u);
+	run_entry("program module_start", program_entry, 1u << 20);
+	t_unwind = 0;
+	return 0;
+}

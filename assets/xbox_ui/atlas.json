@@ -1,0 +1,374 @@
+{
+ "format": "RGBA8",
+ "atlas_size": [
+  2048,
+  2048
+ ],
+ "atlas_pages": 2,
+ "pages": [
+  "atlas_page0.png",
+  "atlas_page1.png"
+ ],
+ "sprites": [
+  {
+   "name": "DPad_Dark",
+   "page": 0,
+   "x": 8,
+   "y": 8,
+   "width": 420,
+   "height": 440
+  },
+  {
+   "name": "DPad_Light",
+   "page": 0,
+   "x": 436,
+   "y": 8,
+   "width": 392,
+   "height": 438
+  },
+  {
+   "name": "Left_Stick",
+   "page": 0,
+   "x": 836,
+   "y": 8,
+   "width": 388,
+   "height": 382
+  },
+  {
+   "name": "DPad_Directional",
+   "page": 0,
+   "x": 1232,
+   "y": 8,
+   "width": 400,
+   "height": 380
+  },
+  {
+   "name": "Right_Stick",
+   "page": 0,
+   "x": 1640,
+   "y": 8,
+   "width": 382,
+   "height": 370
+  },
+  {
+   "name": "A_Color",
+   "page": 0,
+   "x": 8,
+   "y": 456,
+   "width": 338,
+   "height": 322
+  },
+  {
+   "name": "B_Color",
+   "page": 0,
+   "x": 354,
+   "y": 456,
+   "width": 334,
+   "height": 322
+  },
+  {
+   "name": "X_Color",
+   "page": 0,
+   "x": 696,
+   "y": 456,
+   "width": 318,
+   "height": 318
+  },
+  {
+   "name": "Y_Color",
+   "page": 0,
+   "x": 1022,
+   "y": 456,
+   "width": 314,
+   "height": 318
+  },
+  {
+   "name": "RT_Light",
+   "page": 0,
+   "x": 1344,
+   "y": 456,
+   "width": 276,
+   "height": 302
+  },
+  {
+   "name": "A_Monochrome",
+   "page": 0,
+   "x": 1628,
+   "y": 456,
+   "width": 306,
+   "height": 300
+  },
+  {
+   "name": "B_Monochrome",
+   "page": 0,
+   "x": 8,
+   "y": 786,
+   "width": 304,
+   "height": 300
+  },
+  {
+   "name": "Guide",
+   "page": 0,
+   "x": 320,
+   "y": 786,
+   "width": 302,
+   "height": 300
+  },
+  {
+   "name": "X_Monochrome",
+   "page": 0,
+   "x": 630,
+   "y": 786,
+   "width": 304,
+   "height": 296
+  },
+  {
+   "name": "LT_Light",
+   "page": 0,
+   "x": 942,
+   "y": 786,
+   "width": 264,
+   "height": 296
+  },
+  {
+   "name": "Y_Monochrome",
+   "page": 0,
+   "x": 1214,
+   "y": 786,
+   "width": 270,
+   "height": 292
+  },
+  {
+   "name": "LT_Dark",
+   "page": 0,
+   "x": 1492,
+   "y": 786,
+   "width": 272,
+   "height": 282
+  },
+  {
+   "name": "Omega",
+   "page": 0,
+   "x": 8,
+   "y": 1094,
+   "width": 336,
+   "height": 282
+  },
+  {
+   "name": "RT_Dark",
+   "page": 0,
+   "x": 352,
+   "y": 1094,
+   "width": 266,
+   "height": 270
+  },
+  {
+   "name": "LS_Button",
+   "page": 0,
+   "x": 626,
+   "y": 1094,
+   "width": 270,
+   "height": 258
+  },
+  {
+   "name": "Back",
+   "page": 0,
+   "x": 904,
+   "y": 1094,
+   "width": 274,
+   "height": 258
+  },
+  {
+   "name": "Start",
+   "page": 0,
+   "x": 1186,
+   "y": 1094,
+   "width": 258,
+   "height": 256
+  },
+  {
+   "name": "RS_Button",
+   "page": 0,
+   "x": 1452,
+   "y": 1094,
+   "width": 248,
+   "height": 240
+  },
+  {
+   "name": "Health_Rage_Bar",
+   "page": 0,
+   "x": 8,
+   "y": 1384,
+   "width": 1172,
+   "height": 222
+  },
+  {
+   "name": "Open",
+   "page": 0,
+   "x": 1188,
+   "y": 1384,
+   "width": 490,
+   "height": 216
+  },
+  {
+   "name": "Direction_Up",
+   "page": 0,
+   "x": 1686,
+   "y": 1384,
+   "width": 188,
+   "height": 210
+  },
+  {
+   "name": "Direction_Down",
+   "page": 0,
+   "x": 8,
+   "y": 1614,
+   "width": 188,
+   "height": 210
+  },
+  {
+   "name": "Direction_Right",
+   "page": 0,
+   "x": 204,
+   "y": 1614,
+   "width": 184,
+   "height": 210
+  },
+  {
+   "name": "Direction_Up_Alt",
+   "page": 0,
+   "x": 396,
+   "y": 1614,
+   "width": 190,
+   "height": 210
+  },
+  {
+   "name": "Direction_Right_Alt",
+   "page": 0,
+   "x": 594,
+   "y": 1614,
+   "width": 204,
+   "height": 208
+  },
+  {
+   "name": "Dodge",
+   "page": 0,
+   "x": 806,
+   "y": 1614,
+   "width": 538,
+   "height": 206
+  },
+  {
+   "name": "Rage",
+   "page": 0,
+   "x": 1352,
+   "y": 1614,
+   "width": 550,
+   "height": 206
+  },
+  {
+   "name": "LB_Dark",
+   "page": 0,
+   "x": 8,
+   "y": 1832,
+   "width": 372,
+   "height": 204
+  },
+  {
+   "name": "Direction_Down_Alt",
+   "page": 0,
+   "x": 388,
+   "y": 1832,
+   "width": 180,
+   "height": 204
+  },
+  {
+   "name": "RB_Dark",
+   "page": 0,
+   "x": 576,
+   "y": 1832,
+   "width": 358,
+   "height": 198
+  },
+  {
+   "name": "LB_Light",
+   "page": 0,
+   "x": 942,
+   "y": 1832,
+   "width": 384,
+   "height": 190
+  },
+  {
+   "name": "RB_Light",
+   "page": 0,
+   "x": 1334,
+   "y": 1832,
+   "width": 398,
+   "height": 190
+  },
+  {
+   "name": "Jump",
+   "page": 1,
+   "x": 8,
+   "y": 8,
+   "width": 660,
+   "height": 176
+  },
+  {
+   "name": "Heavy_Attack",
+   "page": 1,
+   "x": 676,
+   "y": 8,
+   "width": 780,
+   "height": 176
+  },
+  {
+   "name": "Attack",
+   "page": 1,
+   "x": 8,
+   "y": 192,
+   "width": 622,
+   "height": 170
+  },
+  {
+   "name": "Magic",
+   "page": 1,
+   "x": 638,
+   "y": 192,
+   "width": 548,
+   "height": 168
+  },
+  {
+   "name": "Grab",
+   "page": 1,
+   "x": 1194,
+   "y": 192,
+   "width": 630,
+   "height": 166
+  },
+  {
+   "name": "Block",
+   "page": 1,
+   "x": 8,
+   "y": 370,
+   "width": 624,
+   "height": 160
+  },
+  {
+   "name": "Interact",
+   "page": 1,
+   "x": 640,
+   "y": 370,
+   "width": 722,
+   "height": 160
+  },
+  {
+   "name": "Push",
+   "page": 1,
+   "x": 1370,
+   "y": 370,
+   "width": 556,
+   "height": 156
+  }
+ ]
+}
