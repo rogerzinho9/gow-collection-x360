@@ -74,9 +74,9 @@ static volatile uint32_t *ring_alloc(uint32_t bytes, uint32_t *gpu_address)
 }
 
 /* ---- the shaders and fixed states ---- */
-static XsdkShader g_vs, g_ps, g_vs_mesh, g_ps_yuv;
+static XsdkShader g_vs, g_ps, g_vs_mesh, g_ps_yuv, g_ps_fog;
 static XsdkRasterState g_raster[3]; /* cull none, clockwise, counter-clockwise (on screen) */
-static XsdkSamplerState g_sampler[2]; /* wrap, clamp */
+static XsdkSamplerState g_sampler[3]; /* wrap, clamp; point and clamped (the depth) */
 static XsdkDepthStencilState g_depth[2][8][2]; /* test, func, write */
 static XsdkTexture g_white;
 static XsdkTexture g_buttons[5];
@@ -670,6 +670,8 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 	if (NT_SUCCESS(st))
 		st = xsdk_shader_load(&g_ps_yuv, gxm_yuv_frag.container, gxm_yuv_frag.container_bytes);
 	if (NT_SUCCESS(st))
+		st = xsdk_shader_load(&g_ps_fog, gxm_fog_frag.container, gxm_fog_frag.container_bytes);
+	if (NT_SUCCESS(st))
 		st = xsdk_shader_load(&g_vs_mesh, gxm_mesh_vert.container, gxm_mesh_vert.container_bytes);
 	if (NT_SUCCESS(st))
 		st = xsdk_shader_set_vertex_layout(&g_vs_mesh, g_mesh_layout, 5, (const uint32_t[]){GXM_MESH_VERTEX_BYTES});
@@ -706,6 +708,11 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 			.mip_filter = XSDK_FILTER_LINEAR, .address_u = c ? XSDK_ADDRESS_CLAMP : XSDK_ADDRESS_WRAP,
 			.address_v = c ? XSDK_ADDRESS_CLAMP : XSDK_ADDRESS_WRAP};
 		xsdk_texture_sampler_state(&g_sampler[c], &s);
+	}
+	{
+		XsdkSampler s = {.mag_filter = XSDK_FILTER_POINT, .min_filter = XSDK_FILTER_POINT,
+			.mip_filter = XSDK_FILTER_POINT, .address_u = XSDK_ADDRESS_CLAMP, .address_v = XSDK_ADDRESS_CLAMP};
+		xsdk_texture_sampler_state(&g_sampler[2], &s);
 	}
 	for (int t = 0; t < 2; ++t)
 		for (int f = 0; f < 8; ++f)
@@ -866,8 +873,123 @@ static uint32_t xmask(uint32_t m)
 		(m & 1u ? XSDK_WRITE_ALPHA : 0u);
 }
 
-static void apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **tex, float *us, float *vs)
+/* ---- GoW's fog ----
+ * Fog.psp2fx draws a factor from the scene's depth into a surface of its own (its fragment program samples the depth
+ * surface as a texture: eDRAM's depth, resolved here into a D24S8 texture), then the fog layers, each its texture times
+ * the vertex colour times that factor, blended ONE, 1 - SA with the factor as alpha: f C T + dst (1 - f). Two samplers
+ * read one texture on the console (see shaders/gxm_yuv.frag), so a layer goes in two steps: the factor into the
+ * target's alpha, then C T blended DST_ALPHA, 1 - DST_ALPHA, alpha left alone. */
+static struct {
+	XsdkTexture tex;
+	bool made;
+	uint32_t key, w, h, scene;
+} g_dt;
+static uint32_t g_draw_seq; /* draws so far: a layer right after another needs no factor written again */
+static struct {
+	uint32_t seq, scene, tex;
+	float off[2];
+} g_fog_alpha;
+
+/* the depth surface key's eDRAM depth as a texture, resolved once a scene; 0 if eDRAM no longer holds it */
+static const XsdkTexture *depth_texture_of(uint32_t key)
 {
+	int b = -1;
+	for (int i = 0; i < MAX_BLOCKS && b < 0; ++i)
+		if (g_ed[i].live && g_ed[i].kind == 1u && g_ed[i].key == key)
+			b = i;
+	if (b < 0 || !g_cur)
+		return 0;
+	uint32_t w = g_ed[b].w, h = g_ed[b].h;
+	if (g_dt.made && (g_dt.w != w || g_dt.h != h)) {
+		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+		xsdk_texture_free(&g_dt.tex);
+		g_dt.made = false;
+	}
+	if (!g_dt.made) {
+		if (!NT_SUCCESS(xsdk_texture_create(&g_dt.tex, XSDK_FORMAT_D24S8, w, h, 1, true)))
+			return 0;
+		g_dt.made = true;
+		g_dt.w = w;
+		g_dt.h = h;
+		g_dt.scene = ~0u;
+		xsdk_log_write("gow: GPU: fog: depth %08X as a %ux%u texture", (unsigned)key, (unsigned)w, (unsigned)h);
+	}
+	if (g_dt.scene != g_nscenes || g_dt.key != key) {
+		xsdk_gpu_set_target_at(w, h, g_cur->color_tile, g_ed[b].tile);
+		xsdk_gpu_set_resolve_clears(false, false);
+		xsdk_gpu_resolve_depth_texture(&g_dt.tex);
+		set_target(g_cur);
+		g_dt.scene = g_nscenes;
+		g_dt.key = key;
+	}
+	return &g_dt.tex;
+}
+
+static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **tex, float *us, float *vs)
+{
+	++g_draw_seq;
+	if (d->fog == 2) {
+		Rt *f = rt_of(d->fog_tex);
+		if (!f || !f->content || !g_cur)
+			return false;
+		if (g_fog_alpha.seq + 1u != g_draw_seq || g_fog_alpha.scene != g_nscenes || g_fog_alpha.tex != d->fog_tex ||
+			g_fog_alpha.off[0] != d->fog_c[0] || g_fog_alpha.off[1] != d->fog_c[1]) {
+			/* the factor into the target's alpha: texcoord = the screen's 0..1 plus gfogscreenoffset */
+			float sx = (float)f->w / (float)f->aw, sy = (float)f->h / (float)f->ah;
+			set_blend(false, 0, XSDK_WRITE_ALPHA);
+			set_depth(false, 0, false);
+			set_scissor(0, 0, g_cur->aw, g_cur->ah);
+			set_program(&f->tex, 1, -1.f);
+			quad(0.f, 0.f, (float)g_cur->w, (float)g_cur->h, d->fog_c[0] * sx, d->fog_c[1] * sy, (1.f + d->fog_c[0]) * sx,
+				(1.f + d->fog_c[1]) * sy, 0.f, 0xFFFFFFFFu);
+			g_fog_alpha.scene = g_nscenes;
+			g_fog_alpha.tex = d->fog_tex;
+			g_fog_alpha.off[0] = d->fog_c[0];
+			g_fog_alpha.off[1] = d->fog_c[1];
+		}
+		GxmGpuDraw o = *d;
+		o.fog = 0;
+		o.blend = true;
+		o.blend_info = 9u << 20 | 8u << 16 | 1u << 8 | 0xEu; /* DST_ALPHA, 1 - DST_ALPHA, add; red, green, blue */
+		o.premultiply = false;
+		o.alpha_ref = -1.f;
+		bool ok = apply_state_of(prog, &o, tex, us, vs);
+		g_fog_alpha.seq = g_draw_seq;
+		return ok;
+	}
+	if (d->fog == 1) {
+		const XsdkTexture *t = depth_texture_of(d->tex[0]);
+		if (!t)
+			return false;
+		uint32_t tw = d->tex[2] & 0xFFFFu, th = d->tex[2] >> 16;
+		*us = tw ? (float)tw / (float)g_dt.w : 1.f;
+		*vs = th ? (float)th / (float)g_dt.h : 1.f;
+		*tex = t;
+		set_blend(d->blend, d->blend_info, d->blend ? xmask(d->blend_info & 0xFu) : XSDK_WRITE_ALL);
+		set_depth(false, 0, false);
+		set_scissor(d->clip_x0, d->clip_y0, d->clip_x1, d->clip_y1);
+		if (!g_set.valid || g_set.prog != prog || !g_set.yuv) {
+			xsdk_gpu_set_shaders(prog == 2 ? &g_vs_mesh : &g_vs, &g_ps_fog);
+			xsdk_built_shader_set_literals(prog == 2 ? &gxm_mesh_vert : &gxm_draw_vert);
+			xsdk_built_shader_set_literals(&gxm_fog_frag);
+			g_set.prog = prog;
+		}
+		g_set.yuv = true; /* a pixel shader of its own: the next draw sets its own again */
+		if (prog == 1)
+			set_raster(0);
+		xsdk_gpu_set_texture(GXM_FOG_FRAG_SAMPLER_0_0, t, &g_sampler[2]);
+		float c[8] = {d->fog_c[0], d->fog_c[1], d->fog_c[2], d->fog_c[3], d->fog_c[4] * *us, d->fog_c[5] * *us,
+			d->fog_c[6] * *vs, 0.f};
+		xsdk_gpu_set_pixel_constants(GXM_FOG_FRAG_PUSH, c, GXM_FOG_FRAG_PUSH_REGISTERS);
+		g_set.tex = 0;
+		g_set.alpha_ref = -12345.f;
+		static int said;
+		if (said++ < 4)
+			xsdk_log_write("gow: GPU: fog factor: depth %08X (%ux%u), p %.4f %.4f %.4f %.4f, offsets %.4f %.4f %.4f",
+				(unsigned)d->tex[0], (unsigned)tw, (unsigned)th, c[0], c[1], c[2], c[3], d->fog_c[4], d->fog_c[5],
+				d->fog_c[6]);
+		return true;
+	}
 	*us = *vs = 1.f;
 	const XsdkTexture *t = &g_white;
 	if (d->textured) {
@@ -924,7 +1046,7 @@ static void apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 		xsdk_gpu_set_pixel_constants(GXM_YUV_FRAG_PUSH, d->yuv_c, GXM_YUV_FRAG_PUSH_REGISTERS);
 		g_set.tex = 0;
 		g_set.alpha_ref = -12345.f; /* the movie's constants are over the alpha reference's register */
-		return;
+		return true;
 	}
 	uint32_t mask = d->depth_only ? 0u : d->blend ? xmask(d->blend_info & 0xFu) : XSDK_WRITE_ALL;
 	set_blend(d->blend, d->blend_info, mask);
@@ -935,11 +1057,12 @@ static void apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 		set_program(t, d->clamp ? 1 : 0, d->alpha_ref);
 	else
 		set_program_of(prog, t, d->clamp ? 1 : 0, d->alpha_ref);
+	return true;
 }
 
-static void apply_state(const GxmGpuDraw *d, const XsdkTexture **tex, float *us, float *vs)
+static bool apply_state(const GxmGpuDraw *d, const XsdkTexture **tex, float *us, float *vs)
 {
-	apply_state_of(1, d, tex, us, vs);
+	return apply_state_of(1, d, tex, us, vs);
 }
 
 void gxm_gpu_draw(const GxmGpuDraw *d, const GxmGpuVertex *v, uint32_t nv, const uint32_t *idx, uint32_t ni)
@@ -951,8 +1074,7 @@ void gxm_gpu_draw(const GxmGpuDraw *d, const GxmGpuVertex *v, uint32_t nv, const
 	if (g_cur) {
 		const XsdkTexture *t;
 		float us, vs;
-		apply_state(d, &t, &us, &vs);
-		if (!put_triangles(v, nv, idx, ni, us, vs))
+		if (apply_state(d, &t, &us, &vs) && !put_triangles(v, nv, idx, ni, us, vs))
 			++g_lost;
 		g_tris += ni / 3u;
 		++g_draws2d;
@@ -1211,7 +1333,10 @@ void gxm_gpu_draw_mesh(const GxmGpuMesh *m)
 	}
 	const XsdkTexture *t;
 	float us, vs;
-	apply_state_of(2, &m->st, &t, &us, &vs);
+	if (!apply_state_of(2, &m->st, &t, &us, &vs)) {
+		gxm_gpu_unlock();
+		return;
+	}
 	set_raster(m->cull == 1 ? 1 : m->cull == 2 ? 2 : 0);
 	enum { REGS = 83, SMALL = 19 };
 	static float c[REGS * 4];

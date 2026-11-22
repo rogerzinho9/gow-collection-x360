@@ -17,7 +17,7 @@ layout(set = 0, binding = 0) uniform Mesh {
 	vec4 vz;       // clip z = z * vz.x + w * vz.y; flat: w * vz.z
 	vec4 uvx[2];   // texture coordinate transform rows (skinned programs)
 	vec4 uvs;      // then scaled by xy (a render target's texture is larger than the surface); z lit; w vertexcolor
-	vec4 light[8]; // L0, L1 directions; C0, C1 colours; ambient; material; emissive; alpha factor and offset
+	vec4 light[8]; // L0, L1 directions; C0, C1 colours; ambient; material; emissive; alpha factor, offset, K
 	vec4 bones[64];
 } u;
 
@@ -61,8 +61,9 @@ void main()
 			min(a_color.a * u.light[7].x + u.light[7].y, 1.0));
 	} else {
 		col = a_color * u.ucol;
-		if (u.uvs.w > 0.5) /* input.vertexcolor: rgb min(2, 2 c), a min(1, c) */
-			col = vec4(min(2.0 * col.rgb, vec3(2.0)), min(col.a, 1.0));
+		if (u.uvs.w > 0.5) /* input.vertexcolor: rgb min(2, K M c + E), a min(1, c.a A + e) (gxm_soft.c vcolor_terms) */
+			col = vec4(min(u.light[7].z * u.light[5].rgb * a_color.rgb + u.light[6].rgb, vec3(2.0)),
+				min(a_color.a * u.light[7].x + u.light[7].y, 1.0));
 	}
 	if (u.flags.w > 0.5)
 		col = vec4(col.rgb * col.a, col.a);

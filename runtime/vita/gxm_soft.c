@@ -174,7 +174,30 @@ typedef struct {
 	int vcolor_x2;                       /* 1: input.vertexcolor, which GoW's programs take as min(2, 2 c.rgb),
 	                                      * min(1, c.a) (the PS2's scale in a normalized byte) */
 	int light_count;                     /* lights in g_lightdir / g_lightcolor (arrays of vec3, 4 words apart) */
+	bool vcolor_k1;                      /* input.vertexcolor taken at 1x, not doubled (vcolor_k1.inc) */
+	/* GoW's fog (gxm_gpu.c): the factor pass's g_fogparameters and g_resolveparameterswidth / height, a layer's
+	 * gfogscreenoffset (words, -1 absent); a fragment program sampling the depth (sdepthsampler) */
+	int fog_params, resolve_w, resolve_h, fog_offset;
+	bool depth_sampler;
 } ProgramInfo;
+
+#include "vcolor_k1.inc"
+
+static bool vcolor_k1_of(uint32_t gxp)
+{
+	uint64_t h = 0xCBF29CE484222325ull;
+	for (uint32_t i = 0, size = RD32(gxp + 8); i < size && i < (1u << 20); ++i)
+		h = (h ^ RD8(gxp + i)) * 0x100000001B3ull;
+	size_t lo = 0, hi = sizeof g_vcolor_k1 / sizeof g_vcolor_k1[0];
+	while (lo < hi) {
+		size_t mid = (lo + hi) / 2;
+		if (g_vcolor_k1[mid] < h)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo < sizeof g_vcolor_k1 / sizeof g_vcolor_k1[0] && g_vcolor_k1[lo] == h;
+}
 
 static void inspect(uint32_t gxp, ProgramInfo *pi, bool fragment)
 {
@@ -198,6 +221,20 @@ static void inspect(uint32_t gxp, ProgramInfo *pi, bool fragment)
 			if (hit)
 				continue;
 		}
+		if (!fragment && category == 1 && (strstr(name, "fogparameters") || strstr(name, "resolveparameters") ||
+				strstr(name, "fogscreenoffset"))) {
+			if (strstr(name, "fogparameters"))
+				pi->fog_params = (int)res;
+			else if (strstr(name, "fogscreenoffset"))
+				pi->fog_offset = (int)res;
+			else if (strstr(name, "width"))
+				pi->resolve_w = (int)res;
+			else
+				pi->resolve_h = (int)res;
+			continue;
+		}
+		if (fragment && category == 2 && strstr(name, "depthsampler"))
+			pi->depth_sampler = true;
 		if (!fragment && (strstr(name, "transforms") || strstr(name, "indices") || strstr(name, "andweight")))
 			pi->skinned = true;
 		if (!fragment && category == 0 && (strstr(name, "andweight") || strstr(name, "normal")))
@@ -270,6 +307,8 @@ static void inspect(uint32_t gxp, ProgramInfo *pi, bool fragment)
 			pi->frag_alpha = (int)res;
 		}
 	}
+	if (!fragment && pi->vcolor_x2)
+		pi->vcolor_k1 = vcolor_k1_of(gxp);
 }
 
 /* inspecting a program reads its parameter names: done once per program, kept by address */
@@ -1199,6 +1238,24 @@ static void ps2col_mark(uint32_t vp)
 	}
 }
 
+/* GoW's unlit programs with input.vertexcolor (a normalized byte at the PS2's scale), as the Android port's
+ * translations of them compute: rgb = min(2, K M c + E), a = min(1, c.a A + e), with M g_materialcolor (1 if absent),
+ * E g_emissive (0), A g_specular.w (1), e g_emissive.w (0) and K 2, or 1 for the programs of vcolor_k1.inc.
+ * t: M.rgb, E.rgb, A, e, K */
+static void vcolor_terms(const ProgramInfo *pi, uint32_t U, float t[9])
+{
+	for (int j = 0; j < 3; ++j) {
+		t[j] = pi->material >= 0 && U ? f32_of(RD32(U + (uint32_t)(pi->material + j) * 4u)) : 1.f;
+		t[3 + j] = pi->emissive >= 0 && U ? f32_of(RD32(U + (uint32_t)(pi->emissive + j) * 4u)) : 0.f;
+	}
+	t[6] = pi->specular >= 0 && U ? f32_of(RD32(U + (uint32_t)(pi->specular + 3) * 4u)) : 1.f;
+	t[7] = pi->emissive >= 0 && U ? f32_of(RD32(U + (uint32_t)(pi->emissive + 3) * 4u)) : 0.f;
+	t[8] = pi->vcolor_k1 ? 1.f : 2.f;
+	for (int k = 0; k < 8; ++k)
+		if (!(fabsf(t[k]) < 1e9f))
+			t[k] = k < 3 || k == 6 ? 1.f : 0.f;
+}
+
 static bool vertex_compute(DrawCtx *d, uint32_t vp, uint32_t index, const float m[16], const float ucol[4], Vtx *o)
 {
 	GxmSoftState *s = d->s;
@@ -1234,14 +1291,15 @@ static bool vertex_compute(DrawCtx *d, uint32_t vp, uint32_t index, const float 
 			col[k] *= 1.f / 128.f;
 		col[3] *= 1.f / 255.f;
 	}
-	for (int k = 0; k < 4; ++k)
-		col[k] *= ucol[k];
 	if (d->vp.vcolor_x2 && !ps2) {
-		/* GoW's programs with input.vertexcolor (a normalized byte at the PS2's scale): rgb min(2, 2 c), a min(1, c)
-		 * (the Android port's translations of them) */
+		float t[9];
+		vcolor_terms(&d->vp, s->vertex_uniforms, t);
 		for (int k = 0; k < 3; ++k)
-			col[k] = fminf(2.f * col[k], 2.f);
-		col[3] = fminf(col[3], 1.f);
+			col[k] = fminf(t[8] * t[k] * col[k] + t[3 + k], 2.f);
+		col[3] = fminf(col[3] * t[6] + t[7], 1.f);
+	} else {
+		for (int k = 0; k < 4; ++k)
+			col[k] *= ucol[k];
 	}
 	float cx = p[0], cy = p[1], cz = p[2], cw = p[3];
 	if (d->vp.bones >= 0 && s->vertex_uniforms) {
@@ -1587,6 +1645,74 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 		gxm_gpu_key(g_key.x0, g_key.y0, g_key.x1, g_key.y1, key, ucol[3], &st);
 		g_key.after = true;
 		return true;
+	}
+	return false;
+}
+#endif
+
+#ifdef GOW_GPU
+/* ---- the menu headers' L / R balls ("L POWER-UP R") as LB / RB ----
+ * GoW draws each ball as a quad of a 64x64 texture (the ball and its spike, about 75x34 on a 720x408 target, white),
+ * then a letter of its font on it and the letter's shadow. The letter and shadow are held back and the Xbox shoulder
+ * button is drawn on the ball in their place; the letter's place in the font tells L or R (key_of_uv). */
+static struct {
+	bool held, after;
+	float x0, y0, x1, y1;
+	uint32_t target;
+} g_ball;
+
+static bool replace_header_ball(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
+	const float *mp, const float ucol[4])
+{
+	GxmSoftState *s = d->s;
+	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
+	bool ball = tw == 64u && th == 64u, letter = tw == 256u && th == 256u && (g_ball.held || g_ball.after);
+	if (count != 6u || !d->fp.textured || d->vp.model || !(ball || letter)) {
+		g_ball.held = g_ball.after = false;
+		return false;
+	}
+	bool u32 = index_type == 0x01000000u;
+	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f, su = 0.f, sv = 0.f;
+	for (uint32_t i = 0; i < count; ++i) {
+		Vtx t;
+		uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+		if (!vertex(d, vp, ix, mp, ucol, &t))
+			return false;
+		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
+		su += t.u;
+		sv += t.v;
+	}
+	float th_ = (float)s->target_height, bw = hx - lx, bh = hy - ly;
+	bool in_box = g_ball.target == s->target && lx >= g_ball.x0 - 2.f && hx <= g_ball.x1 + 2.f &&
+		ly >= g_ball.y0 - 2.f && hy <= g_ball.y1 + 2.f;
+	if (g_ball.after) {
+		g_ball.after = false;
+		if (in_box && tw == 256u && th == 256u)
+			return true; /* the letter's shadow */
+	}
+	if (g_ball.held && in_box && tw == 256u && th == 256u) {
+		g_ball.held = false;
+		int key = key_of_uv(su / 6.f, sv / 6.f);
+		static unsigned said;
+		if (said++ < 8u)
+			xsdk_log_write("vita: GXM: header ball letter at uv %.3f, %.3f: %s", su / 6.f, sv / 6.f,
+				key < 0 ? "not known (left)" : key ? "RB" : "LB");
+		if (key < 0)
+			return false;
+		/* the shoulder button (2:1) on the ball, centred on the letter: about 0.7 of the ball's height (gxm_gpu_key
+		 * draws a box h high at 1.6 h + 4) */
+		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, h = (g_ball.y1 - g_ball.y0) * 0.36f;
+		GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
+		gxm_gpu_key(cx - h, cy - h * 0.5f, cx + h, cy + h * 0.5f, key, ucol[3], &st);
+		g_ball.after = true;
+		return true;
+	}
+	g_ball.held = false;
+	if (tw == 64u && th == 64u && ucol[0] > 0.9f && ucol[1] > 0.9f && ucol[2] > 0.9f && th_ > 0.f && hy < th_ * 0.2f &&
+		bw > bh * 1.6f && bw < bh * 2.8f && bh > th_ * 0.05f && bh < th_ * 0.14f) {
+		g_ball.held = true;
+		g_ball.x0 = lx; g_ball.y0 = ly; g_ball.x1 = hx; g_ball.y1 = hy;
+		g_ball.target = s->target;
 	}
 	return false;
 }
@@ -1962,6 +2088,17 @@ static void gpu_triangle(GpuBatch *b, const uint32_t ix[3], const Vtx *t0, const
 	gpu_corner(b, ix[2], t2);
 }
 
+/* GoW's fog, drawn on the GPU (gxm_gpu.c): the factor pass (the depth sampled) and its layers (sfogsampler) */
+static bool fog_pass(const DrawCtx *d)
+{
+	return GPU_ON() && d->fp.depth_sampler && d->vp.fog_params >= 0 && !(gxm_gpu_debug & 0x200000u);
+}
+
+static bool fog_layer(const DrawCtx *d)
+{
+	return GPU_ON() && d->fp.fog && d->vp.fog_offset >= 0 && !(gxm_gpu_debug & 0x200000u);
+}
+
 static void gpu_state(DrawCtx *d, GxmGpuDraw *dr)
 {
 	GxmSoftState *s = d->s;
@@ -2034,6 +2171,26 @@ static void gpu_state(DrawCtx *d, GxmGpuDraw *dr)
 		uint32_t cs = (d->blend_info >> 16) & 15u, cd = (d->blend_info >> 20) & 15u;
 		dr->premultiply = !(gxm_gpu_debug & 1u) && d->fp.textured && d->blend && cs == 1u &&
 			(cd == 1u || (cd == 5u && !d->vp.model));
+	}
+	/* GoW's fog: the factor pass, a layer (gxm_gpu.c) */
+	dr->fog = 0;
+	if (fog_pass(d) && s->vertex_uniforms) {
+		uint32_t U = s->vertex_uniforms;
+		dr->fog = 1;
+		for (int k = 0; k < 4; ++k)
+			dr->fog_c[k] = f32_of(RD32(U + (uint32_t)(d->vp.fog_params + k) * 4u));
+		/* texcoord2 = texcoord + (width.x, height.y), texcoord3 = texcoord + (width.z, height.y) */
+		dr->fog_c[4] = d->vp.resolve_w >= 0 ? f32_of(RD32(U + (uint32_t)d->vp.resolve_w * 4u)) : 0.f;
+		dr->fog_c[5] = d->vp.resolve_w >= 0 ? f32_of(RD32(U + (uint32_t)(d->vp.resolve_w + 2) * 4u)) : 0.f;
+		dr->fog_c[6] = d->vp.resolve_h >= 0 ? f32_of(RD32(U + (uint32_t)(d->vp.resolve_h + 1) * 4u)) : 0.f;
+		dr->premultiply = false;
+		dr->alpha_ref = -1.f;
+	} else if (fog_layer(d) && s->vertex_uniforms) {
+		dr->fog = 2;
+		dr->fog_tex = s->textures[1][0];
+		dr->fog_c[0] = f32_of(RD32(s->vertex_uniforms + (uint32_t)d->vp.fog_offset * 4u));
+		dr->fog_c[1] = f32_of(RD32(s->vertex_uniforms + (uint32_t)(d->vp.fog_offset + 1) * 4u));
+		dr->premultiply = false;
 	}
 	dr->depth_test = s->has_depth && (s->depth_func != 7 || s->depth_write);
 	dr->depth_func = s->depth_func;
@@ -2483,6 +2640,18 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 					m.light[22], m.light[24], m.light[25], m.light[26], m.light[28], m.light[29]);
 		}
 	}
+	if (m.vcolor_x2 && !m.lit) {
+		/* the unlit vertex colour's terms (vcolor_terms), in the lit programs' slots: M, E, A, e and K */
+		float t[9];
+		vcolor_terms(&d->vp, s->vertex_uniforms, t);
+		for (int j = 0; j < 3; ++j) {
+			m.light[20 + j] = t[j];
+			m.light[24 + j] = t[3 + j];
+		}
+		m.light[28] = t[6], m.light[29] = t[7], m.light[30] = t[8];
+		for (int k = 0; k < 4; ++k)
+			m.ucol[k] = 1.f;
+	}
 	m.vp[0] = s->viewport_set ? s->vp_xs : (float)s->target_width * 0.5f;
 	m.vp[1] = s->viewport_set ? s->vp_xo : (float)s->target_width * 0.5f;
 	m.vp[2] = s->viewport_set ? s->vp_ys : -(float)s->target_height * 0.5f;
@@ -2537,8 +2706,8 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 	if (s->target_stride == 0 || s->target_width == 0)
 		return;
 	DrawCtx d = {.s = s};
-	d.vp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0};
-	d.fp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0};
+	d.vp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0, false, -1, -1, -1, -1, false};
+	d.fp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0, false, -1, -1, -1, -1, false};
 	uint32_t vp = s->vertex_program, fp = s->fragment_program;
 	uint32_t vgxp = RD32(vp), fgxp = RD32(fp);
 	inspect_cached(vgxp, &d.vp, false);
@@ -2667,13 +2836,13 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 	}
 	/* GoW's fog composite reads the scene's depth as a texture (format 0x15000000), which isn't emulated: drawn
 	 * from a white depth it covered the whole scene (Kratos included) in fog colour. Left out until it is. */
-	if (d.fp.fog) {
+	if (d.fp.fog && !fog_layer(&d)) {
 		ST(st_skip[1]++);
 		return;
 	}
 	/* a draw reading the scene's depth as a texture (format 0x15000000: soft particles and the like) isn't emulated;
 	 * drawn with a white texture it left white blobs */
-	if (d.fp.textured && (s->textures[0][1] & 0xFF000000u) == 0x15000000u) {
+	if (d.fp.textured && (s->textures[0][1] & 0xFF000000u) == 0x15000000u && !fog_pass(&d)) {
 		ST(st_skip[1]++);
 		return;
 	}
@@ -2795,6 +2964,8 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 	if (GPU_ON() && controls_screen(&d, vp, index_type, indices, count, mp, ucol))
 		return;
 	if (GPU_ON() && replace_key_icon(&d, vp, index_type, indices, count, mp, ucol))
+		return;
+	if (GPU_ON() && replace_header_ball(&d, vp, index_type, indices, count, mp, ucol))
 		return;
 #endif
 	if (replace_button_icon(&d, vp, index_type, indices, count, mp, ucol))
