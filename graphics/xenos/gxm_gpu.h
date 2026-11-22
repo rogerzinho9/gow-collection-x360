@@ -46,6 +46,12 @@ typedef struct {
 	uint32_t depth_func; /* SceGxmDepthFunc >> 22, as XSDK_COMPARE_* */
 	bool depth_write;
 	uint32_t clip_x0, clip_y0, clip_x1, clip_y1;
+	/* GoW's fog (gxm_gpu.c): 1 its factor, from the scene's depth (tex the depth surface; fog_c g_fogparameters, then
+	 * the two samples' u offsets and their v offset); 2 a fog layer weighed by that factor (fog_tex the factor's
+	 * surface, fog_c[0..1] gfogscreenoffset) */
+	int fog;
+	uint32_t fog_tex;
+	float fog_c[8];
 } GxmGpuDraw;
 
 /* the GPU is open and presenting (renderer.c's xsdk_present_open done): width and height are the display's */
