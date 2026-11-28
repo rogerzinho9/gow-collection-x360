@@ -38,6 +38,9 @@ typedef struct {
 	float alpha_ref;
 	/* the colour times its alpha (textured, blended ONE, 1 - SA) */
 	bool premultiply;
+	/* the fragment program's kind (shaders/gxm_draw.frag's z: 0 colour times texture, 1 the models' gloss, 2 a fade) and
+	 * its alpha test (w: 0 discard <= alpha_ref, 1 discard <, 2 discard >=) */
+	int fkind, atest;
 	/* a Bink movie frame: tex is luma, yuv_tex the two chroma planes, yuv_c yscale, crc, cbc, adj and consta */
 	bool yuv;
 	uint32_t yuv_tex[2][4];
@@ -45,6 +48,7 @@ typedef struct {
 	bool depth_test;
 	uint32_t depth_func; /* SceGxmDepthFunc >> 22, as XSDK_COMPARE_* */
 	bool depth_write;
+	int32_t bias_factor, bias_units; /* the depth bias (sceGxmSetFrontDepthBias), 0 none */
 	uint32_t clip_x0, clip_y0, clip_x1, clip_y1;
 	/* GoW's fog (gxm_gpu.c): 1 its factor, from the scene's depth (tex the depth surface; fog_c g_fogparameters, then
 	 * the two samples' u offsets and their v offset); 2 a fog layer weighed by that factor (fog_tex the factor's

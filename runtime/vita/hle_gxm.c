@@ -518,6 +518,17 @@ static void h_ds_background(Cpu *c)
 }
 
 static void h_set_cull(Cpu *c) { g_state.cull = A1; RET(GXM_OK); }
+/* sceGxmSetFrontDepthBias(ctx, factor, units): GoW pulls its decals (Kratos's brows, scars) forward with it; without,
+ * they fought the face under them for depth (patches of a brighter face, changing every frame) */
+static void h_set_front_depth_bias(Cpu *c)
+{
+	g_state.bias_factor = (int32_t)A1;
+	g_state.bias_units = (int32_t)A2;
+	static int said;
+	if ((A1 || A2) && said++ < 6)
+		xsdk_log_write("vita: GXM: front depth bias factor %d units %d", (int)(int32_t)A1, (int)(int32_t)A2);
+	RET(GXM_OK);
+}
 /* SceGxmDepthFunc: NEVER 0 .. ALWAYS 0x01C00000, in steps of 0x00400000; SceGxmDepthWriteMode: DISABLED 0x00100000 */
 static void h_depth_func(Cpu *c) { g_state.depth_func = (A1 >> 22) & 7u; RET(GXM_OK); }
 static void h_depth_write(Cpu *c) { g_state.depth_write = A1 != 0x00100000u; RET(GXM_OK); }
@@ -996,7 +1007,7 @@ const GowHleEntry gow_hle_gxm[] = {
 	{"sceGxmSetFrontPointLineWidth", h_ok},
 	{"sceGxmSetBackPointLineWidth", h_ok},
 	{"sceGxmSetTwoSidedEnable", h_ok},
-	{"sceGxmSetFrontDepthBias", h_ok},
+	{"sceGxmSetFrontDepthBias", h_set_front_depth_bias},
 	{"sceGxmSetBackDepthBias", h_ok},
 	{"sceGxmSetFrontVisibilityTestEnable", h_ok},
 	{"sceGxmSetBackVisibilityTestEnable", h_ok},

@@ -23,6 +23,7 @@ typedef struct {
 	bool depth_write;
 	bool has_depth; /* the scene has a depth surface */
 	uint32_t cull;
+	int32_t bias_factor, bias_units; /* sceGxmSetFrontDepthBias: the slope's factor and the constant, in depth units */
 	/* programs and their inputs (guest addresses of hle_gxm.c's objects) */
 	uint32_t vertex_program, fragment_program;
 	uint32_t streams[4];

@@ -179,15 +179,42 @@ typedef struct {
 	 * gfogscreenoffset (words, -1 absent); a fragment program sampling the depth (sdepthsampler) */
 	int fog_params, resolve_w, resolve_h, fog_offset;
 	bool depth_sampler;
+	/* a fragment program's kind and alpha test (fp_kinds.inc; shaders/gxm_draw.frag's z and w) */
+	int fkind, ftest;
 } ProgramInfo;
 
 #include "vcolor_k1.inc"
+#include "fp_kinds.inc"
 
-static bool vcolor_k1_of(uint32_t gxp)
+static uint64_t gxp_fnv(uint32_t gxp)
 {
 	uint64_t h = 0xCBF29CE484222325ull;
 	for (uint32_t i = 0, size = RD32(gxp + 8); i < size && i < (1u << 20); ++i)
 		h = (h ^ RD8(gxp + i)) * 0x100000001B3ull;
+	return h;
+}
+
+/* a fragment program's kind and alpha test from fp_kinds.inc (0, 0 if not there) */
+static void fp_kind_of(uint32_t gxp, ProgramInfo *pi)
+{
+	uint64_t h = gxp_fnv(gxp);
+	size_t lo = 0, hi = sizeof g_fp_kinds / sizeof g_fp_kinds[0];
+	while (lo < hi) {
+		size_t mid = (lo + hi) / 2;
+		if (g_fp_kinds[mid].h < h)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo < sizeof g_fp_kinds / sizeof g_fp_kinds[0] && g_fp_kinds[lo].h == h) {
+		pi->fkind = g_fp_kinds[lo].kind;
+		pi->ftest = g_fp_kinds[lo].test;
+	}
+}
+
+static bool vcolor_k1_of(uint32_t gxp)
+{
+	uint64_t h = gxp_fnv(gxp);
 	size_t lo = 0, hi = sizeof g_vcolor_k1 / sizeof g_vcolor_k1[0];
 	while (lo < hi) {
 		size_t mid = (lo + hi) / 2;
@@ -309,6 +336,8 @@ static void inspect(uint32_t gxp, ProgramInfo *pi, bool fragment)
 	}
 	if (!fragment && pi->vcolor_x2)
 		pi->vcolor_k1 = vcolor_k1_of(gxp);
+	if (fragment)
+		fp_kind_of(gxp, pi);
 }
 
 /* inspecting a program reads its parameter names: done once per program, kept by address */
@@ -814,6 +843,7 @@ typedef struct {
 	bool blend;
 	uint32_t blend_info;
 	float alpha_ref;
+	int atest;             /* the fragment program's own alpha test on the GPU (gxm_draw.frag's w; 0 the PS2's) */
 	const uint32_t *rgba;  /* the bound texture, decoded (once per draw) */
 	uint32_t tw, th;
 	bool clamp;
@@ -1316,6 +1346,12 @@ static bool vertex_compute(DrawCtx *d, uint32_t vp, uint32_t index, const float 
 			if (wb == 0.f)
 				continue;
 			const float *B = d->bonef[(uint32_t)bi[b] & 15u];
+			if ((uint32_t)bi[b] > 15u) {
+				static uint32_t said;
+				if (said++ < 12u)
+					xsdk_log_write("vita: GXM: bone index %u over 15 (vertex program %08X, weight %.3f)", (unsigned)bi[b],
+						(unsigned)RD32(vp), wb);
+			}
 			for (int j = 0; j < 4; ++j)
 				v[j] += wb * (in[0] * B[j] + in[1] * B[4 + j] + in[2] * B[8 + j] + in[3] * B[12 + j]);
 		}
@@ -1934,6 +1970,17 @@ static void raster_all(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t ind
 }
 
 unsigned gxm_gpu_debug; /* the diagnostic switches (gpu_debug.txt); 0 on the x86 build */
+
+/* GoW's fog, drawn on the GPU (gxm_gpu.c): the factor pass (the depth sampled) and its layers (sfogsampler) */
+static bool fog_pass(const DrawCtx *d)
+{
+	return GPU_ON() && d->fp.depth_sampler && d->vp.fog_params >= 0 && !(gxm_gpu_debug & 0x200000u);
+}
+
+static bool fog_layer(const DrawCtx *d)
+{
+	return GPU_ON() && d->fp.fog && d->vp.fog_offset >= 0 && !(gxm_gpu_debug & 0x200000u);
+}
 #ifdef GOW_GPU
 /* a diagnostic switch the pad cycles (Back + LB, platform/xbox360/adaptation.c): 1 no premultiply, 2 meshes through
  * the CPU-transform path, 4 leave out the models' second pass (depth LESS, no write) */
@@ -2088,16 +2135,6 @@ static void gpu_triangle(GpuBatch *b, const uint32_t ix[3], const Vtx *t0, const
 	gpu_corner(b, ix[2], t2);
 }
 
-/* GoW's fog, drawn on the GPU (gxm_gpu.c): the factor pass (the depth sampled) and its layers (sfogsampler) */
-static bool fog_pass(const DrawCtx *d)
-{
-	return GPU_ON() && d->fp.depth_sampler && d->vp.fog_params >= 0 && !(gxm_gpu_debug & 0x200000u);
-}
-
-static bool fog_layer(const DrawCtx *d)
-{
-	return GPU_ON() && d->fp.fog && d->vp.fog_offset >= 0 && !(gxm_gpu_debug & 0x200000u);
-}
 
 static void gpu_state(DrawCtx *d, GxmGpuDraw *dr)
 {
@@ -2110,11 +2147,15 @@ static void gpu_state(DrawCtx *d, GxmGpuDraw *dr)
 	dr->blend_info = d->blend_info;
 	/* a model's solid pass (it writes depth) blended ONE, 1 - SA: its texture's alpha is gloss, not cover, and GoW's
 	 * shader writes it opaque; blended by that alpha, enemies came out see-through */
+	/* (not the gloss programs, whose alpha is the texture's cover, nor a model's translucent second pass) */
 	if (d->blend && d->vp.model && s->depth_write && ((d->blend_info >> 16) & 15u) == 1u &&
-		((d->blend_info >> 20) & 15u) == 5u && !(gxm_gpu_debug & 0x2000u))
+		((d->blend_info >> 20) & 15u) == 5u && !(gxm_gpu_debug & 0x2002000u) && d->fp.fkind != 1 && d->atest != 2 &&
+		!(d->vp.light_dir >= 0 && !d->vp.vcolor_x2))
 		dr->blend = false;
 	dr->depth_only = d->depth_only;
 	dr->alpha_ref = d->fp.alpha_test >= 0 ? d->alpha_ref : -1.f;
+	dr->fkind = d->fp.fkind;
+	dr->atest = d->fp.alpha_test >= 0 ? d->atest : 0;
 	if (d->fp.yuv[0] && d->fp.yuv[1] && d->fp.yuv[2] && d->fp.yuv[3] && s->fragment_uniforms) {
 		/* a Bink movie frame: the three planes, and the constants that make colour of them */
 		dr->yuv = true;
@@ -2171,6 +2212,10 @@ static void gpu_state(DrawCtx *d, GxmGpuDraw *dr)
 		uint32_t cs = (d->blend_info >> 16) & 15u, cd = (d->blend_info >> 20) & 15u;
 		dr->premultiply = !(gxm_gpu_debug & 1u) && d->fp.textured && d->blend && cs == 1u &&
 			(cd == 1u || (cd == 5u && !d->vp.model));
+		/* lit models without vertex colour: their alpha is g_specular.w (the Android port's translations), the colour
+		 * weighed by it: the menu's glow hulls around Kratos's head (alpha 0) were drawn solid orange over his face */
+		if (d->vp.model && d->vp.light_dir >= 0 && !d->vp.vcolor_x2 && d->fp.fkind == 0 && d->blend && cs == 1u && cd == 5u)
+			dr->premultiply = true;
 	}
 	/* GoW's fog: the factor pass, a layer (gxm_gpu.c) */
 	dr->fog = 0;
@@ -2195,6 +2240,8 @@ static void gpu_state(DrawCtx *d, GxmGpuDraw *dr)
 	dr->depth_test = s->has_depth && (s->depth_func != 7 || s->depth_write);
 	dr->depth_func = s->depth_func;
 	dr->depth_write = s->depth_write;
+	dr->bias_factor = s->bias_factor;
+	dr->bias_units = s->bias_units;
 	dr->clip_x0 = s->clip_x0;
 	dr->clip_y0 = s->clip_y0;
 	dr->clip_x1 = s->clip_x1;
@@ -2404,6 +2451,44 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 	bool skinned = d->vp.bones >= 0 && s->vertex_uniforms;
 	attr_desc(s, vp, skinned ? d->vp.bone_idx_reg : -1, &bone);
 	attr_desc(s, vp, d->vp.normal_reg, &nrm);
+	if (nrm.ok) {
+		static uint32_t seen[24];
+		uint32_t g = RD32(vp);
+		int k = 0;
+		while (k < 24 && seen[k] && seen[k] != g)
+			++k;
+		if (k < 24 && !seen[k]) {
+			seen[k] = g;
+			float nv[4] = {0, 0, 0, 0};
+			fetch(nrm.base + nrm.offset, nrm.format, nrm.comps, nv);
+			{
+				Attr ca;
+				attr_desc(s, vp, d->vp.color_reg, &ca);
+				float cv[4] = {0, 0, 0, 0}, mn[4] = {9, 9, 9, 9}, mx[4] = {-9, -9, -9, -9};
+				for (uint32_t i = 0; ca.ok && i < 3u; ++i) {
+					fetch(ca.base + ca.offset + i * ca.stride, ca.format, ca.comps, cv);
+					for (int j = 0; j < 4; ++j) {
+						mn[j] = fminf(mn[j], cv[j]);
+						mx[j] = fmaxf(mx[j], cv[j]);
+					}
+				}
+				xsdk_log_write("vita: GXM: colour of %08X: ok %d format %u x%u, range r %.2f-%.2f g %.2f-%.2f b %.2f-%.2f a %.2f-%.2f",
+					(unsigned)g, ca.ok, (unsigned)ca.format, (unsigned)ca.comps, mn[0], mx[0], mn[1], mx[1], mn[2], mx[2], mn[3], mx[3]);
+				if (s->vertex_uniforms && d->vp.light_dir >= 0) {
+					uint32_t U = s->vertex_uniforms;
+					float L[16];
+					for (int j = 0; j < 16; ++j)
+						L[j] = f32_of(RD32(U + (uint32_t)(d->vp.light_dir + j) * 4u));
+					xsdk_log_write("vita: GXM: lights of %08X: L0 %.2f %.2f %.2f L1 %.2f %.2f %.2f C0 %.2f %.2f %.2f C1 %.2f %.2f %.2f",
+						(unsigned)g, L[0], L[1], L[2], L[4], L[5], L[6], L[8], L[9], L[10], L[12], L[13], L[14]);
+				}
+			}
+			xsdk_log_write("vita: GXM: normal of %08X: format %u x%u, first %.3f %.3f %.3f %.3f (bytes %02X %02X %02X %02X)",
+				(unsigned)g, (unsigned)nrm.format, (unsigned)nrm.comps, nv[0], nv[1], nv[2], nv[3],
+				RD8(nrm.base + nrm.offset), RD8(nrm.base + nrm.offset + 1), RD8(nrm.base + nrm.offset + 2),
+				RD8(nrm.base + nrm.offset + 3));
+		}
+	}
 	uint32_t frame = gxm_gpu_frame();
 	bool u32 = index_type == 0x01000000u;
 #define IDX(i) (u32 ? RD32(indices + (i) * 4u) : RD16(indices + (i) * 2u))
@@ -2587,6 +2672,8 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 	}
 	m.prim = prim;
 	m.cull = s->cull;
+	if (!m.cull && d->vp.model && (gxm_gpu_debug & 0x18000000u)) /* diagnostics: models culled one way or the other */
+		m.cull = (gxm_gpu_debug & 0x8000000u) ? 1u : 2u;
 	m.vertices = vb;
 	m.indices = ib;
 	m.index_count = count;
@@ -2626,10 +2713,31 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 		}
 		m.light[28] = d->vp.specular >= 0 ? UNI(d->vp.specular + 3) : 1.f;
 		m.light[29] = d->vp.emissive >= 0 ? UNI(d->vp.emissive + 3) : 0.f;
+		/* without input.vertexcolor, GoW's lit programs compute rgb min(2, M (diffuse + A / 2)): the vertex colour's
+		 * place taken by a half (the Android port's translations) */
+		m.light[31] = d->vp.vcolor_x2 && !(col.ok && col.format == 8u) ? 1.f : 0.5f; /* f16 colours are at 1.0, not the PS2 scale */
+		m.light[30] = d->vp.vcolor_x2 ? 1.f : 0.f; /* the alpha is the specular (gxm_mesh.vert) */
+		if (gxm_gpu_debug & 0x80000u) { /* diagnostics: flat light (the ambient alone, white), no specular */
+			for (int k = 8; k < 16; ++k)
+				m.light[k] = 0.f;
+			for (int k = 16; k < 19; ++k)
+				m.light[k] = 1.f;
+			m.light[30] = 0.f;
+		}
+		/* the specular in the alpha (programs with input.vertexcolor): its sharpness g_specular.x, the lights' w */
+		m.light[3] = d->vp.specular >= 0 ? UNI(d->vp.specular) : 0.f;
+		m.light[11] = UNI(d->vp.light_color + 3);
+		m.light[15] = nl >= 2 ? UNI(d->vp.light_color + 7) : 0.f;
 #undef UNI
 		for (int k = 0; k < 32; ++k)
 			if (!(fabsf(m.light[k]) < 1e9f))
 				m.light[k] = 0.f;
+		/* without input.vertexcolor the alpha is min(1, g_specular.w + g_emissive.w): at 0, blended ONE, 1 - SA and
+		 * weighed by it, the draw adds nothing, yet its depth cut holes in what it covers (the menu's glow hulls around
+		 * Kratos's head: patches of the fire behind showed on his face) */
+		if (!d->vp.vcolor_x2 && m.st.premultiply && m.st.blend && m.st.fkind == 0 &&
+			m.light[28] + m.light[29] <= 1.f / 255.f && !(gxm_gpu_debug & 0x40000000u))
+			return true;
 		{
 			static int said;
 			if (said++ < 6)
@@ -2706,8 +2814,8 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 	if (s->target_stride == 0 || s->target_width == 0)
 		return;
 	DrawCtx d = {.s = s};
-	d.vp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0, false, -1, -1, -1, -1, false};
-	d.fp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0, false, -1, -1, -1, -1, false};
+	d.vp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0, false, -1, -1, -1, -1, false, 0, 0};
+	d.fp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0, false, -1, -1, -1, -1, false, 0, 0};
 	uint32_t vp = s->vertex_program, fp = s->fragment_program;
 	uint32_t vgxp = RD32(vp), fgxp = RD32(fp);
 	inspect_cached(vgxp, &d.vp, false);
@@ -2882,6 +2990,7 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 	/* add, src ONE, dst ZERO for colour and alpha: a plain write */
 	if (d.blend && (d.blend_info & 0xFFFFFF00u) == 0x01011100u)
 		d.blend = false;
+	d.atest = 0;
 	d.alpha_ref = d.fp.alpha_test >= 0 && s->fragment_uniforms
 		? f32_of(RD32(s->fragment_uniforms + (uint32_t)d.fp.alpha_test * 4u)) : 0.f;
 	if (d.fp.alpha_test >= 0 && (d.alpha_ref != d.alpha_ref || d.alpha_ref > 1.f))
@@ -2906,7 +3015,13 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 		 * whole without it. The shader discards alpha <= ref (greater); gequal a hair under; the rest are left. */
 		int func = (int)(v[0] + 0.5f);
 		float ref = v[1];
-		if (!(gxm_gpu_debug & 0x8000u) && ref == ref && ref > 0.f && ref < 1.f && (func == 5 || func == 6)) {
+		if (d.fp.ftest && !(gxm_gpu_debug & 0x8000u) && ref == ref && ref >= 0.f && ref <= 1.f) {
+			/* the fragment program tests itself, against y whatever x says (the Android port's translations): >= ref,
+			 * or < ref (a model's second, translucent pass) */
+			d.fp.alpha_test = 0;
+			d.alpha_ref = ref;
+			d.atest = d.fp.ftest;
+		} else if (!(gxm_gpu_debug & 0x8000u) && ref == ref && ref > 0.f && ref < 1.f && (func == 5 || func == 6)) {
 			d.fp.alpha_test = 0;
 			d.alpha_ref = func == 5 ? ref - 1.f / 512.f : ref;
 		}
@@ -3091,6 +3206,33 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 				TEND(0);
 				return;
 			}
+		}
+		if ((gxm_gpu_debug & 0x20000000u) && d.vp.model && !d.vp.vcolor_x2 && d.vp.light_dir >= 0) {
+			/* diagnostics: lit models without vertex colour left out */
+			TEND(0);
+			return;
+		}
+		if ((gxm_gpu_debug & 0x1000000u) && d.vp.model && d.atest == 2) {
+			/* diagnostics: a model's second (translucent) pass left out */
+			TEND(0);
+			return;
+		}
+		if ((gxm_gpu_debug & 0x4000000u) && d.vp.model && d.atest != 2) {
+			/* diagnostics: a model's first pass left out */
+			TEND(0);
+			return;
+		}
+		if ((gxm_gpu_debug & 0x400000u) && d.vp.model && d.blend && (d.blend_info >> 24) != 0u) {
+			/* diagnostics: a model's passes blending alpha too (the menu's second Kratos) left out */
+			TEND(0);
+			return;
+		}
+		if ((gxm_gpu_debug & 0x800000u) && d.vp.model && count >= 300u) {
+			static uint32_t said;
+			if (said++ < 60u)
+				xsdk_log_write("vita: GXM: model draw vp %08X blend %08X depth func %u write %d test %d count %u cull %u tex %08X",
+					(unsigned)RD32(vp), (unsigned)d.blend_info, (unsigned)s->depth_func, s->depth_write, s->has_depth,
+					(unsigned)count, (unsigned)s->cull, (unsigned)s->textures[0][0]);
 		}
 		if ((gxm_gpu_debug & 4u) && s->depth_func == 1u && !s->depth_write) {
 			TEND(0);
