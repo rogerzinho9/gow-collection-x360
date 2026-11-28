@@ -1971,15 +1971,17 @@ static void raster_all(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t ind
 
 unsigned gxm_gpu_debug; /* the diagnostic switches (gpu_debug.txt); 0 on the x86 build */
 
-/* GoW's fog, drawn on the GPU (gxm_gpu.c): the factor pass (the depth sampled) and its layers (sfogsampler) */
+/* GoW's fog, drawn on the GPU (gxm_gpu.c): the factor pass (the depth sampled) and its layers (sfogsampler). Off
+ * unless gpu_debug.txt's 0x200000: the depth resolved for it every scene lost X360 Mobile's GPU after a few minutes
+ * (the menu and the Power-Up screen closed; 9000 frames without it, none lost) */
 static bool fog_pass(const DrawCtx *d)
 {
-	return GPU_ON() && d->fp.depth_sampler && d->vp.fog_params >= 0 && !(gxm_gpu_debug & 0x200000u);
+	return GPU_ON() && d->fp.depth_sampler && d->vp.fog_params >= 0 && (gxm_gpu_debug & 0x200000u);
 }
 
 static bool fog_layer(const DrawCtx *d)
 {
-	return GPU_ON() && d->fp.fog && d->vp.fog_offset >= 0 && !(gxm_gpu_debug & 0x200000u);
+	return GPU_ON() && d->fp.fog && d->vp.fog_offset >= 0 && (gxm_gpu_debug & 0x200000u);
 }
 #ifdef GOW_GPU
 /* a diagnostic switch the pad cycles (Back + LB, platform/xbox360/adaptation.c): 1 no premultiply, 2 meshes through
