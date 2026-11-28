@@ -21,6 +21,7 @@ const uint32_t xsdk_sbrk_max_bytes = 80u << 20;
 
 /* Etapa 3: the collection's menu (eboot.bin) with libc and libfios2, recompiled and linked into the XEX; their
  * images (eboot.img, libc.img, libfios2.img) and System.psarc sit beside the .xex. */
+#include <stdio.h>
 #include <string.h>
 #include "xsdk/kernel.h"
 #include "xsdk/xam.h"
@@ -46,9 +47,27 @@ static void log_memory(const char *when)
  * one XEX with both games took 80 MB of the console's 480 MB, and with what the games commit the console ran out. */
 static void relaunch(const char *path)
 {
-	const char *xex = strstr(path, "GOW2") || strstr(path, "gow2") ? "game:\\gow2.xex" : "game:\\gow_collection.xex";
-	xsdk_log_write("gow: relaunching %s for %s", xex, path);
-	xsdk_launch(xex, path, strlen(path) + 1u);
+	/* the collection's XEX is the one running, under whatever name it has (default.xex in its own folder, as the
+	 * console's dashboards list games; gow_collection.xex beside the data on the phone), unless this is gow2.xex */
+	char self[96] = "";
+	const char *image = ExLoadedImageName ? ExLoadedImageName : "", *base = image;
+	for (const char *c = image; *c; ++c)
+		if (*c == '\\' || *c == '/' || *c == ':')
+			base = c + 1;
+	if (*base && !strstr(base, "gow2"))
+		snprintf(self, sizeof self, "game:\\%s", base);
+	const char *candidates[3] = {0, 0, 0};
+	if (strstr(path, "GOW2") || strstr(path, "gow2")) {
+		candidates[0] = "game:\\gow2.xex";
+	} else {
+		candidates[0] = *self ? self : "game:\\default.xex";
+		candidates[1] = "game:\\default.xex";
+		candidates[2] = "game:\\gow_collection.xex";
+	}
+	for (int i = 0; i < 3 && candidates[i]; ++i) {
+		xsdk_log_write("gow: relaunching %s for %s", candidates[i], path);
+		xsdk_launch(candidates[i], path, strlen(path) + 1u);
+	}
 	xsdk_log_write("gow: relaunch failed");
 }
 
