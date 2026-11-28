@@ -2227,7 +2227,7 @@ static void gpu_state(DrawCtx *d, GxmGpuDraw *dr)
 	 * shader writes it opaque; blended by that alpha, enemies came out see-through */
 	/* (not the gloss programs, whose alpha is the texture's cover, nor a model's translucent second pass) */
 	if (d->blend && d->vp.model && s->depth_write && ((d->blend_info >> 16) & 15u) == 1u &&
-		((d->blend_info >> 20) & 15u) == 5u && !(gxm_gpu_debug & 0x2002000u) && d->fp.fkind != 1 && d->atest != 2 &&
+		((d->blend_info >> 20) & 15u) == 5u && !(gxm_gpu_debug & 0x2000u) && d->fp.fkind != 1 && d->atest != 2 &&
 		!(d->vp.light_dir >= 0 && !d->vp.vcolor_x2))
 		dr->blend = false;
 	dr->depth_only = d->depth_only;
@@ -2855,6 +2855,19 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 		for (uint32_t b = 0; b < nb; ++b)
 			for (uint32_t k = 0; k < 16u; ++k)
 				d->bonef[b][k] = f32_of(RD32(B + (b * 16u + k) * 4u));
+		{
+			/* diagnostics: the bones read again at once; a difference means another thread writes them as we draw */
+			static unsigned draws, changed, said;
+			unsigned diff = 0;
+			for (uint32_t b = 0; b < nb; ++b)
+				for (uint32_t k = 0; k < 16u; ++k)
+					diff += d->bonef[b][k] != f32_of(RD32(B + (b * 16u + k) * 4u));
+			++draws;
+			changed += diff != 0;
+			if (draws % 2000u == 0u && said++ < 20u)
+				xsdk_log_write("vita: GXM: bones read twice: %u of %u skinned draws changed between the reads (uniforms %08X)",
+					changed, draws, (unsigned)s->vertex_uniforms);
+		}
 		m.bones = &d->bonef[0][0];
 		m.bone_count = nb;
 	}
@@ -3290,6 +3303,11 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 			TEND(0);
 			return;
 		}
+		if ((gxm_gpu_debug & 0x2000000u) && d.vp.model && (count == 366u || count == 420u || count == 924u)) {
+			/* diagnostics: the menu Kratos's small face pieces left out */
+			TEND(0);
+			return;
+		}
 		if ((gxm_gpu_debug & 0x1000000u) && d.vp.model && d.atest == 2) {
 			/* diagnostics: a model's second (translucent) pass left out */
 			TEND(0);
@@ -3323,7 +3341,14 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 		 * luma plane alone, and the movies came out magenta) */
 		bool movie = d.fp.yuv[0] && d.fp.yuv[1] && d.fp.yuv[2] && d.fp.yuv[3];
 		bool small2d = !d.vp.model && count <= 64u && !movie && !(gxm_gpu_debug & 0x400u);
-		if ((gxm_gpu_debug & 2u) || small2d || !gpu_mesh(&d, vp, primitive, index_type, indices, count, mp, ucol)) {
+		bool on_gpu = !(gxm_gpu_debug & 2u) && !small2d && gpu_mesh(&d, vp, primitive, index_type, indices, count, mp, ucol);
+		if (!on_gpu && d.vp.model && !small2d) {
+			static unsigned said;
+			if (said++ < 40u)
+				xsdk_log_write("vita: GXM: model draw on the CPU path: vp %08X count %u prim %u frame %u", (unsigned)RD32(vp),
+					(unsigned)count, (unsigned)(primitive >> 26), (unsigned)g_frame);
+		}
+		if (!on_gpu) {
 			TSTART(5);
 			if (d.vp.bones >= 0 && s->vertex_uniforms && count > 96u) {
 				uint32_t B = s->vertex_uniforms + (uint32_t)d.vp.bones * 4u;

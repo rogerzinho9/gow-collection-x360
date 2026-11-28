@@ -1500,7 +1500,14 @@ void gxm_gpu_draw_mesh(const GxmGpuMesh *m)
 	uint32_t nb = m->skinned && m->bones ? (m->bone_count && m->bone_count <= 16u ? m->bone_count : 16u) : 0u;
 	if (nb)
 		memcpy(c + SMALL * 4, m->bones, nb * 16u * sizeof(float));
-	xsdk_gpu_set_vertex_constants(GXM_MESH_VERT_UNIFORM_0_0, c, SMALL + nb * 4u);
+	/* every bone register set each skinned draw, those it doesn't use zero: left as the draw before set them, the
+	 * shader's indexed reads (bones[int(index)]) could reach them on X360 Mobile */
+	uint32_t regs = SMALL;
+	if (nb) {
+		memset(c + (SMALL + nb * 4u) * 4u, 0, (16u - nb) * 16u * sizeof(float));
+		regs = REGS;
+	}
+	xsdk_gpu_set_vertex_constants(GXM_MESH_VERT_UNIFORM_0_0, c, regs);
 	xsdk_gpu_set_vertices(0, m->vertices->gpu, m->vertices->bytes);
 	uint32_t n = m->index_count, ia = m->indices->gpu;
 	switch (m->prim) {
