@@ -1,72 +1,108 @@
-# God of War Collection — Xbox 360 port
+# God of War Collection — port para Xbox 360
 
-Experimental native Xbox 360 homebrew port of the PS Vita God of War Collection. This project follows
-[the port architecture](docs/ARCHITECTURE.md): VitaRecompiler output is statically linked into VITART, separate
-GoW 1/2 profiles feed the runtime, and the Xbox 360 adaptation routes graphics to Xenos and translated calls to
-the Xenon CPU backend. The local `xsdk` builds an unsigned `.xex`; running it requires an RGH or JTAG console.
-No game data or translated game modules are included yet.
+Port homebrew nativo para Xbox 360 do *God of War Collection* do PS Vita. O código ARM dos jogos é recompilado
+estaticamente para C (VitaRecompiler/Nativ), compilado para o PowerPC do Xbox 360 (Xenon) e roda sobre um runtime que
+reimplementa o sistema do Vita (kernel, arquivos, áudio NGS/ATRAC9, controles) e traduz o GXM para a GPU Xenos.
+O `xsdk` gera um `.xex` sem assinatura: precisa de console RGH/JTAG.
+
+**Nenhum arquivo do jogo está neste repositório.** Os módulos recompilados, as imagens `.img` e os dados (`exec/`,
+`System.psarc`) vêm da sua própria cópia do jogo do Vita (PCSA00126).
+
+## Estado atual
+
+Os testes foram feitos no **X360 Mobile** (emulador de Xbox 360 baseado no Xenia, Android). O teste em console RGH/JTAG
+real ainda está em andamento.
+
+| | Jogável (estimativa) | Situação |
+|---|---|---|
+| **God of War** | **~55%** | Menu da coleção, menus, cutscenes e gameplay funcionam; dá para jogar o navio do começo |
+| **God of War II** | **~35%** | Inicia pelo menu da coleção, cutscenes e gameplay da primeira fase (Rodes) funcionam |
+
+A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, não do código:
+
+| Parte | GoW | GoW II |
+|---|---|---|
+| Boot, menu da coleção e troca entre os jogos | ✅ | ✅ |
+| Menus do jogo (título, pausa, opções, Power-Up) | ✅ | ✅ (menos testado) |
+| Cutscenes (vídeos Bink) com cores corretas | ✅ | ✅ |
+| Gameplay | ✅ primeira fase testada | ✅ primeira fase testada |
+| Áudio (música, vozes, efeitos) | ✅ | ✅ |
+| Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
+| Gráficos | ⚠️ remendos no rosto do Kratos no menu, texturas piscando, neblina desligada | ⚠️ igual |
+| Desempenho no celular (X360 Mobile) | ⚠️ 5–11 fps no gameplay, 20+ fps em menus | ⚠️ ~7 fps |
+| Console Xbox 360 real | ❓ em teste | ❓ em teste |
+| Jogo inteiro do começo ao fim | ❌ não testado | ❌ não testado |
+
+### God of War
+
+| | |
+|---|---|
+| ![Menu](docs/screenshots/gow1_menu.jpg) | ![Cutscene](docs/screenshots/gow1_cutscene.jpg) |
+| ![Gameplay](docs/screenshots/gow1_gameplay_14.jpg) | ![Gameplay](docs/screenshots/gow1_gameplay_30.jpg) |
+| ![Gameplay](docs/screenshots/gow1_gameplay_45.jpg) | ![Power-Up](docs/screenshots/gow1_powerup.jpg) |
+
+### God of War II
+
+| | |
+|---|---|
+| ![Menu](docs/screenshots/gow2_menu.jpg) | ![Carregando](docs/screenshots/gow2_loading.jpg) |
+| ![Gameplay](docs/screenshots/gow2_gameplay_1.jpg) | ![Gameplay](docs/screenshots/gow2_gameplay_3.jpg) |
+| ![Gameplay](docs/screenshots/gow2_gameplay_4.jpg) | |
+
+### Problemas conhecidos
+
+- Remendos (pedaços mais claros) no rosto do Kratos no menu do GoW, em alguns quadros.
+- Texturas e letras que piscam em alguns quadros.
+- A neblina das fases está desligada: o depth resolve que ela usa derrubava a GPU do X360 Mobile depois de alguns
+  minutos. Liga com `200000` no `gpu_debug.txt`.
+- Botões PlayStation ainda aparecem em alguns tutoriais e QTEs (os que vêm da fonte do jogo).
+- Desempenho baixo no emulador do celular; no console real deve ser outro.
+
+## Instalação no console (RGH/JTAG)
+
+Uma pasta no pendrive ou no HD, como os outros jogos homebrew:
+
+```
+God Of War Collection/
+  default.xex      menu da coleção + God of War
+  gow2.xex         God of War II (o menu abre sozinho ao escolher o GoW II)
+  cover.jpeg       capa
+  eboot.img gow1.img gow2.img libc.img libfios2.img
+  System.psarc
+  exec/            dados dos jogos (do Vita)
+```
+
+O jogo grava `default.log` (ou `gow2.log`) na mesma pasta, com a memória livre e o que deu errado, se algo der.
 
 ## Build
 
-Build the SDK and its PowerPC toolchain first, following `../xsdk/docs/GETTING_STARTED.md`. In this setup the toolchain
-is installed at `/home/roginho/Ports/tools/xsdk-gcc`.
-
-The project folder name ends with a space (`gow colleccion vita `), and xsdk's linker flags (`-T .../xsdk.ld`,
-`libxsdk.a`) are not quoted, so the toolchain file must be reached through a path without spaces. Use a symlink:
+Primeiro o SDK e a toolchain PowerPC, seguindo `../xsdk/docs/GETTING_STARTED.md` (aqui instalada em
+`/home/roginho/Ports/tools/xsdk-gcc`). O nome da pasta do projeto termina com espaço e os flags de link do xsdk não
+são citados, então o arquivo de toolchain precisa ser alcançado por um caminho sem espaço:
 
 ```sh
-ln -sfn "$(realpath ../xsdk)" /tmp/xsdk
-cmake -S . -B build-stage1 -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE=/tmp/xsdk/cmake/xsdk.cmake \
-  -DXSDK_TOOLCHAIN=/home/roginho/Ports/tools/xsdk-gcc \
-  -DGOW_ACTIVE_GAME=GOW1 \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build-stage1
+ln -sfn "$(realpath ../xsdk)" /home/roginho/Ports/xsdk_link
+REC="$(realpath ../gow_recomp)"        # recompilação local: eboot/, libc/, libfios2/, gow1_linked/, gow2_linked/
+COMMON=(-G Ninja -DCMAKE_TOOLCHAIN_FILE=/home/roginho/Ports/xsdk_link/cmake/xsdk.cmake
+  -DXSDK_TOOLCHAIN=/home/roginho/Ports/tools/xsdk-gcc -DCMAKE_BUILD_TYPE=RelWithDebInfo
+  -DGOW_MENU_RECOMP_DIR="$REC" -DGOW_GOW1_ENTRY=0x810983cc -DGOW_GOW2_ENTRY=0x810c7c30)
+cmake -S . -B build-stage1 "${COMMON[@]}" -DGOW_LINK_GOW1=ON -DGOW_LINK_GOW2=OFF   # -> default.xex
+cmake -S . -B build-gow2   "${COMMON[@]}" -DGOW_LINK_GOW1=OFF -DGOW_LINK_GOW2=ON   # -> gow2.xex
+cmake --build build-stage1 && cmake --build build-gow2
 ```
 
-Use `-DGOW_ACTIVE_GAME=GOW2` to select GoW 2. Once generated code is adapted to the Xbox module ABI, pass its
-translation units through `-DGOW_RECOMPILED_SOURCES="path/to/module.c;path/to/support.cpp"`; see
-[`recompiled/README.md`](recompiled/README.md). The output is `build-stage1/gow_collection.xex`. The current title shows
-a per-game bootstrap screen; press **Back** to exit. xsdk writes `gow_collection.log` beside the executable.
+Os dois jogos ficam em XEXs separados porque o console dá 480 MB ao título: um XEX com os dois tinha 80 MB de
+código, e com o que os jogos reservam ao iniciar a memória acabava.
 
-## Current milestone — Steps 1 and 2
+## Estrutura
 
-- **Step 1 (CPU):** `recompiled/gow1_probe.c` (the real GoW 1 function `0x81016b18` plus synthetic ARM sequences
-  for NZCV flags, `bl` and `blx` through `arc_func_table`); `runtime/xenon/cpu_selftest.c` runs 10 vectors.
-- **Step 2 (memory):** `memory/guest_memory.c` maps the Vita guest space as 256 slices of 16 MiB (unmapped slices
-  fault into a trap block), variable slots at `0xFFF00000` and a commit-on-demand heap at `0x10000000`
-  (`GOW_GUEST_HEAP_MB`). `rt.h` reads/writes little-endian guest memory (`lwbrx`/`stwbrx` when aligned) and its
-  `LDREX`/`STREX` now swap bytes on Xenon. `memory/memory_selftest.c` runs 19 synthetic checks and, with
-  `-DGOW_RECOMP_DIR=<local recompilation>`, 11 real GoW 1 functions (CAS, atomic add 32/64, FNV-1 hash, stream copy,
-  loops) extracted at build time by `tools/extract_recomp_functions.py` — game code never enters the source tree.
-- **Verified:** 10/10 and 30/30 on x86, and on Xenon in X360 Mobile (Xenia) on 2026-11-19
-  ([docs/X360_MOBILE_ADB_TEST.md](docs/X360_MOBILE_ADB_TEST.md)). Real RGH/JTAG console still pending.
-- **Step 3 (Vita runtime, in progress):** `runtime/vita/` loads VRIM images, links imports by name (module export →
-  HLE → logged stub), runs module_starts, and implements kernel (threads on pthreads, LwMutex/LwCond, semaphores, event
-  flags, memory blocks, TLS, time), file I/O (`app0:` = the XEX folder), printf, controller/touch/display/AppUtil.
-  With `-DGOW_MENU_RECOMP_DIR=<local recompilation of eboot, libc, libfios2>` the collection menu runs on Xenon for
-  ~85k system calls and stops in NGS set-up ([docs/X360_MOBILE_ADB_TEST.md](docs/X360_MOBILE_ADB_TEST.md)).
-- **Step 4 (first pass):** GXM over a CPU rasterizer; the collection's selection menu (God of War, God of War II,
-  Credits) draws and takes the pad on Xenon at 4-15 fps; audio (NGS) is silent. Choosing a game stops at
-  `sceAppMgrLoadExec`.
-- Not done: launching GoW 1/2 from the menu (Step 5), real audio, GPU (Xenos) rendering instead of the CPU.
-
-## Planned module boundaries
-
-| Directory | Responsibility |
+| Pasta | Responsabilidade |
 |---|---|
-| `runtime/recompiler/` | C ABI descriptor for statically linked translated modules |
-| `runtime/vitart/` | Vita runtime lifecycle and active game profile |
-| `runtime/xenon/` | PowerPC/Xenon translated-function dispatch |
-| `platform/xbox360/` | Xbox title lifecycle, input, and platform adaptation |
-| `graphics/xenos/` | Xenos presentation and future GXM state/draw translation |
-| `audio/` | NGS/ATRAC9 mixing and PCM submission through xsdk audio |
-| `input/` | Xbox controller state mapped to Vita controls |
-| `filesystem/` | Vita file calls mapped to Xbox storage and game data |
-| `memory/` | Guest address space, allocation and module loading |
-| `games/gow1/`, `games/gow2/` | Game-specific profiles and module configuration |
-| `launcher/` | Optional title and settings UI |
-| `tools/` | Host-side conversion and packaging tools |
-
-The next milestone is to supply the VitaRecompiler C output and call one function that does not yet require missing
-guest memory or Vita HLE services. After that, wire those services and implement the game GXM path on Xenos.
+| `runtime/recompiler/` | ABI dos módulos recompilados, helpers do código gerado (big-endian) |
+| `runtime/vita/` | Runtime do Vita: kernel, threads, arquivos, NGS/ATRAC9, GXM (`gxm_soft.c`) |
+| `graphics/xenos/` | GPU Xenos: buffers, texturas, render targets, shaders (`gxm_gpu.c`, `shaders/`) |
+| `platform/xbox360/` | Ciclo de vida do título, controle |
+| `memory/` | Espaço de endereços do Vita e heap |
+| `games/gow1/`, `games/gow2/` | Perfis de cada jogo |
+| `assets/xbox_ui/` | Arte dos botões do Xbox, tela de controles e capa |
+| `tools/` | Conversão para big-endian, geração de arte e do banco de dados do título |
