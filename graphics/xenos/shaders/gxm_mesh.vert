@@ -57,8 +57,18 @@ void main()
 		 * a = min(1, c.a k + e) (k specular.w, e emissive.w) */
 		vec3 nn = normalize(n + vec3(0.0, 0.0, 1e-6));
 		vec3 diffuse = max(dot(nn, u.light[0].xyz), 0.0) * u.light[2].rgb + max(dot(nn, u.light[1].xyz), 0.0) * u.light[3].rgb;
-		col = vec4(min(u.light[5].rgb * (2.0 * diffuse + u.light[4].rgb) * a_color.rgb + u.light[6].rgb, vec3(2.0)),
+		/* light[7].w: 1 with input.vertexcolor; 0.5 without (those programs compute M (diffuse + A / 2)) */
+		col = vec4(min(u.light[5].rgb * (2.0 * diffuse + u.light[4].rgb) * (a_color.rgb * u.light[7].w) + u.light[6].rgb, vec3(2.0)),
 			min(a_color.a * u.light[7].x + u.light[7].y, 1.0));
+		if (u.light[7].z > 0.5) {
+			/* with input.vertexcolor the alpha is the specular: min(1, (A.w M.w + M.w / 4 (C0.w max(n.H0 s + 1 - s, 0)
+			 * + C1.w max(n.H1 s + 1 - s, 0))) c.a + E.w), H the half vectors to a viewer down z, s g_specular.x */
+			vec3 h0 = normalize(u.light[0].xyz + vec3(0.0, 0.0, 1.0));
+			vec3 h1 = normalize(u.light[1].xyz + vec3(0.0, 0.0, 1.0));
+			float s = u.light[0].w;
+			float sp = u.light[2].w * max(dot(nn, h0) * s + 1.0 - s, 0.0) + u.light[3].w * max(dot(nn, h1) * s + 1.0 - s, 0.0);
+			col = vec4(col.rgb, min((u.light[4].w * u.light[5].w + 0.25 * u.light[5].w * sp) * a_color.a + u.light[6].w, 1.0));
+		}
 	} else {
 		col = a_color * u.ucol;
 		if (u.uvs.w > 0.5) /* input.vertexcolor: rgb min(2, K M c + E), a min(1, c.a A + e) (gxm_soft.c vcolor_terms) */

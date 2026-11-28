@@ -40,7 +40,8 @@ static inline uint32_t bits_of(float f)
 }
 
 /* ---- the ring of vertices and indices: chunks, each fenced before it's written again ---- */
-enum { RING_CHUNK = 2u << 20, RING_CHUNKS = 8, RING_BYTES = RING_CHUNK * RING_CHUNKS };
+/* 8 MB: the busiest screen (the Power-Up menu, ~550 draws) takes ~110 KB a frame; the console leaves a title 480 MB */
+enum { RING_CHUNK = 1u << 20, RING_CHUNKS = 8, RING_BYTES = RING_CHUNK * RING_CHUNKS };
 static volatile uint32_t *g_ring;
 static uint32_t g_ring_gpu, g_ring_pos, g_chunk_fence[RING_CHUNKS];
 
@@ -102,6 +103,8 @@ static const XsdkVertexElement g_mesh_layout[] = {
 
 /* ---- the texture pool: one block of GPU memory, in 4 KiB pages ---- */
 enum { PAGE = 4096u, MAX_EXTENTS = 4096, MAX_PENDING = 4096 };
+/* frames before memory the GPU read is used again (30 changed nothing on X360 Mobile: the menu's patches stayed) */
+enum { REUSE_FRAMES = 3u };
 static volatile uint32_t *g_pool;
 static uint32_t g_pool_gpu;
 static uint32_t g_pool_bytes;
@@ -161,7 +164,7 @@ static void pool_collect(bool all)
 {
 	int k = 0;
 	for (int i = 0; i < g_pending_n; ++i) {
-		if (all || g_pending[i].frame + 3u <= g_frame)
+		if (all || g_pending[i].frame + REUSE_FRAMES <= g_frame)
 			pool_release(g_pending[i].off, g_pending[i].size);
 		else
 			g_pending[k++] = g_pending[i];
@@ -230,14 +233,14 @@ static bool tex_evict_one(void)
 	for (int s = 0; s < TEX_SETS; ++s)
 		for (int w = 0; w < TEX_WAYS; ++w) {
 			GpuTex *t = &g_tex[s][w];
-			if (t->live && t->used + 3u <= g_frame && (!lru || t->used < lru->used))
+			if (t->live && t->used + REUSE_FRAMES <= g_frame && (!lru || t->used < lru->used))
 				lru = t;
 		}
 	GxmGpuBuf *blru = 0;
 	for (int s = 0; s < BUF_SETS; ++s)
 		for (int w = 0; w < BUF_WAYS; ++w) {
 			GxmGpuBuf *b = &g_buf[s][w];
-			if (b->live && b->used + 3u <= g_frame && (!blru || b->used < blru->used))
+			if (b->live && b->used + REUSE_FRAMES <= g_frame && (!blru || b->used < blru->used))
 				blru = b;
 		}
 	if (blru && (!lru || blru->used < lru->used)) {
@@ -324,11 +327,12 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 	 * scattered, flickering texels. A texture rewritten as it's used (a movie frame) gets its base level only; one
 	 * rewritten a few times (streamed in as a level loads) keeps them (without, the scenery shimmered). */
 	uint32_t levels = 1;
-	if (rewrites < 4u && !g_yuv_cr)
+	extern unsigned gxm_gpu_debug; /* diagnostics: 0x100000 no mip levels */
+	if (rewrites < 4u && !g_yuv_cr && !(gxm_gpu_debug & 0x100000u))
 		for (uint32_t m = w > h ? w : h; m > 1u && levels < 12u; m >>= 1)
 			++levels;
 	XsdkTexture nt;
-	if (!NT_SUCCESS(xsdk_texture_init(&nt, XSDK_FORMAT_A8R8G8B8, w, h, levels, true)))
+	if (!NT_SUCCESS(xsdk_texture_init(&nt, XSDK_FORMAT_A8R8G8B8, w, h, levels, !(gxm_gpu_debug & 0x100000u))))
 		return &g_white;
 	uint32_t off = 0;
 	if (!pool_get(nt.size_bytes, &off)) {
@@ -412,17 +416,19 @@ static Rt *rt_of(uint32_t addr)
 
 /* diagnostics: draws with no scene to go to, presents that waited for a scene, scenes, mesh draws */
 static uint32_t g_lost, g_waited, g_nscenes, g_meshes, g_draws2d;
+static uint32_t g_scene_id; /* scenes begun so far (never reset: the fog's depth and alpha are once a scene) */
 
 /* where draws stand: what was last set, so a draw sets only what changed (a resolve or a target clears it) */
 static struct {
 	bool valid;
 	int prog, raster;
+	int32_t bias_factor, bias_units;
 	bool yuv;
 	const XsdkTexture *tex;
 	uint32_t tex_address; /* the slot's texture is replaced in place (rewritten, evicted): its memory tells */
 	int sampler;
 	float alpha_ref;
-	float premul;
+	float premul, fkind, atest;
 	uint32_t blend_key;
 	int depth_key;
 	uint32_t scissor[4];
@@ -444,33 +450,73 @@ enum { MAX_BLOCKS = 48 };
 static struct {
 	uint32_t kind, key, w, h, tile, tiles;
 	bool live;
+	uint32_t frame; /* the presented frame it was last drawn in */
 } g_ed[MAX_BLOCKS];
+
+static uint32_t g_depth_low = XSDK_EDRAM_TILES; /* depth blocks are taken downward from eDRAM's end */
+static uint32_t g_edram_forgets;                  /* diagnostics: colour blocks let go, all blocks let go */
+static uint32_t g_edram_resets;
 
 static void edram_forget_all(void)
 {
 	memset(g_ed, 0, sizeof g_ed);
 	g_edram_next = 0;
+	g_depth_low = XSDK_EDRAM_TILES;
+	++g_edram_resets;
 }
 
-/* kind 0 colour (key: the surface), 1 depth (key: the depth surface) */
+/* the colour blocks let go (their surfaces' textures hold what they drew, drawn back when next used); depth kept */
+static void edram_forget_colour(void)
+{
+	for (int i = 0; i < MAX_BLOCKS; ++i)
+		if (g_ed[i].kind == 0u)
+			g_ed[i].live = false;
+	g_edram_next = 0;
+	++g_edram_forgets;
+}
+
+/* kind 0 colour (key: the surface), 1 depth (key: the depth surface; 0xFFFFFFFF a scratch one for scenes without
+ * depth, any block as large serving). Colour goes upward from eDRAM's start, depth downward from its end: when they
+ * meet, colour is let go and depth kept (letting all go each time eDRAM filled up, the menu's 7 surfaces did it every
+ * frame or so, and Kratos lost the depth he was being drawn against: patches of the fire behind him, tile by tile) */
 static bool edram_block(uint32_t kind, uint32_t key, uint32_t w, uint32_t h, uint32_t tiles, uint32_t *tile, bool *fresh)
 {
 	int free_slot = -1;
 	for (int i = 0; i < MAX_BLOCKS; ++i) {
-		if (g_ed[i].live && g_ed[i].kind == kind && g_ed[i].key == key && g_ed[i].w == w && g_ed[i].h == h) {
+		bool same = g_ed[i].live && g_ed[i].kind == kind && g_ed[i].key == key &&
+			(key == 0xFFFFFFFFu ? g_ed[i].tiles >= tiles : g_ed[i].w == w && g_ed[i].h == h);
+		if (same) {
 			*tile = g_ed[i].tile;
-			*fresh = false;
+			/* depth kept from a frame before isn't what the game loads: the Vita's depth surface was cleared or drawn
+			 * by this frame's scenes (on other blocks, of other sizes) */
+			*fresh = kind == 1u && g_ed[i].frame != g_frame;
+			g_ed[i].frame = g_frame;
 			return true;
 		}
 		if (!g_ed[i].live && free_slot < 0)
 			free_slot = i;
 	}
-	if (free_slot < 0 || g_edram_next + tiles > XSDK_EDRAM_TILES)
+	if (free_slot < 0)
 		return false;
-	g_ed[free_slot] = (typeof(g_ed[0])){kind, key, w, h, g_edram_next, tiles, true};
-	*tile = g_edram_next;
+	uint32_t at;
+	if (kind == 1u) {
+		if (g_depth_low < tiles || g_depth_low - tiles < g_edram_next)
+			edram_forget_colour();
+		if (g_depth_low < tiles || g_depth_low - tiles < g_edram_next)
+			return false;
+		g_depth_low -= tiles;
+		at = g_depth_low;
+	} else {
+		if (g_edram_next + tiles > g_depth_low)
+			edram_forget_colour();
+		if (g_edram_next + tiles > g_depth_low)
+			return false;
+		at = g_edram_next;
+		g_edram_next += tiles;
+	}
+	g_ed[free_slot] = (typeof(g_ed[0])){kind, key, w, h, at, tiles, true, g_frame};
+	*tile = at;
 	*fresh = true;
-	g_edram_next += tiles;
 	return true;
 }
 
@@ -548,20 +594,53 @@ static void set_scissor(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 	xsdk_gpu_set_scissor(x0, y0, x1 - x0, y1 - y0);
 }
 
+/* the draw's depth bias (sceGxmSetFrontDepthBias; apply_state sets it): raster states with one, made as needed */
+static int32_t g_bias_factor, g_bias_units;
+static struct {
+	int k;
+	int32_t factor, units;
+	XsdkRasterState st;
+} g_biased[16];
+static int g_nbiased;
+
 static void set_raster(int k)
 {
-	if (g_set.valid && g_set.raster == k)
+	int32_t f = g_bias_factor, u = g_bias_units;
+	if (g_set.valid && g_set.raster == k && g_set.bias_factor == f && g_set.bias_units == u)
 		return;
 	g_set.raster = k;
-	xsdk_gpu_set_raster(&g_raster[k]);
+	g_set.bias_factor = f;
+	g_set.bias_units = u;
+	if (!f && !u) {
+		xsdk_gpu_set_raster(&g_raster[k]);
+		return;
+	}
+	int i = 0;
+	while (i < g_nbiased && !(g_biased[i].k == k && g_biased[i].factor == f && g_biased[i].units == u))
+		++i;
+	if (i == g_nbiased) {
+		if (g_nbiased < 16)
+			++g_nbiased;
+		else
+			i = 15;
+		/* GXM's units (the depth's least step) and slope factor; depth here is z' = (z + 1) / 2, the slope halved */
+		XsdkRaster r = {.cull = k == 0 ? XSDK_CULL_NONE : k == 1 ? XSDK_CULL_FRONT : XSDK_CULL_BACK,
+			.front_clockwise = true, .fill = XSDK_FILL_SOLID, .depth_bias = (float)u, .depth_bias_slope = 0.5f * (float)f};
+		g_biased[i].k = k;
+		g_biased[i].factor = f;
+		g_biased[i].units = u;
+		xsdk_gpu_raster_state(&g_biased[i].st, &r);
+	}
+	xsdk_gpu_set_raster(&g_biased[i].st);
 }
 
 /* prog 1: pre-transformed vertices (gxm_draw.vert), 2: GoW's vertex programs (gxm_mesh.vert) */
 static float g_premul_next; /* the next set_program's premultiply flag (apply_state sets it) */
+static float g_fkind_next, g_atest_next; /* and its fragment kind and alpha test (shaders/gxm_draw.frag) */
 static void set_program_of(int prog, const XsdkTexture *tex, int sampler, float alpha_ref)
 {
-	float premul = g_premul_next;
-	g_premul_next = 0.f;
+	float premul = g_premul_next, fkind = g_fkind_next, atest = g_atest_next;
+	g_premul_next = g_fkind_next = g_atest_next = 0.f;
 	if (!g_set.valid || g_set.prog != prog || g_set.yuv) {
 		g_set.yuv = false;
 		xsdk_gpu_set_shaders(prog == 2 ? &g_vs_mesh : &g_vs, &g_ps);
@@ -575,11 +654,14 @@ static void set_program_of(int prog, const XsdkTexture *tex, int sampler, float 
 		g_set.tex_address = (uint32_t)tex->address;
 		g_set.sampler = sampler;
 	}
-	if (!g_set.valid || g_set.alpha_ref != alpha_ref || g_set.premul != premul) {
-		float ref[4] = {alpha_ref, premul, 0, 0};
+	if (!g_set.valid || g_set.alpha_ref != alpha_ref || g_set.premul != premul || g_set.fkind != fkind ||
+		g_set.atest != atest) {
+		float ref[4] = {alpha_ref, premul, fkind, atest};
 		xsdk_gpu_set_pixel_constants(GXM_DRAW_FRAG_PUSH, ref, GXM_DRAW_FRAG_PUSH_REGISTERS);
 		g_set.alpha_ref = alpha_ref;
 		g_set.premul = premul;
+		g_set.fkind = fkind;
+		g_set.atest = atest;
 	}
 }
 
@@ -681,7 +763,8 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 		return false;
 	}
 	g_ring = xsdk_gpu_alloc(RING_BYTES);
-	static const uint32_t pools[] = {64u << 20, 48u << 20, 32u << 20, 24u << 20, 16u << 20};
+	/* 48 MB first (64 with the rest left the console short: its title gets 480 MB, the XEX and the game's heap most) */
+	static const uint32_t pools[] = {48u << 20, 40u << 20, 32u << 20, 24u << 20, 16u << 20};
 	for (unsigned i = 0; i < sizeof pools / sizeof pools[0] && !g_pool; ++i) {
 		g_pool = xsdk_gpu_alloc(pools[i]);
 		g_pool_bytes = g_pool ? pools[i] : 0;
@@ -804,17 +887,24 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 	rt->used = g_frame;
 	g_cur = rt;
 	++g_nscenes;
+	++g_scene_id;
 	uint32_t tiles = xsdk_gpu_target_tiles(aw, ah), ctile = 0, dtile = 0;
 	bool cfresh = true, dfresh = true;
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		/* no depth surface: a scratch depth block (depth is off for such scenes) */
-		if (edram_block(0, target, aw, ah, tiles, &ctile, &cfresh) &&
-			edram_block(1, depth_key ? depth_key : 0xFFFFFFFFu, aw, ah, tiles, &dtile, &dfresh))
+		/* depth first: making room for it lets colour go, the block just taken with it */
+		if (edram_block(1, depth_key ? depth_key : 0xFFFFFFFFu, aw, ah, tiles, &dtile, &dfresh) &&
+			edram_block(0, target, aw, ah, tiles, &ctile, &cfresh))
 			break;
 		edram_forget_all();
 	}
 	rt->color_tile = ctile;
 	rt->depth_tile = dtile;
+	if (g_frame >= 1000u && g_frame < 4000u && g_frame % 500u < 2u)
+		xsdk_log_write("gow: GPU: scene f%u: target %08X %ux%u depth %08X load %d bg %.3f: colour tile %u%s, depth tile %u%s; "
+			"next %u low %u", (unsigned)g_frame, (unsigned)target, (unsigned)width, (unsigned)height, (unsigned)depth_key,
+			load, background, (unsigned)ctile, cfresh ? " fresh" : "", (unsigned)dtile, dfresh ? " fresh" : "",
+			(unsigned)g_edram_next, (unsigned)g_depth_low);
 	bool restore = cfresh && rt->content; /* what the surface held, drawn back into eDRAM */
 	if (dfresh)
 		load = false; /* nothing kept to load */
@@ -825,8 +915,9 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 		/* what the surface held: drawn back into eDRAM */
 		set_blend(false, 0, XSDK_WRITE_ALL);
 		set_depth(false, 0, false);
-		set_program(&rt->tex, 1, -1.f);
-		quad(0, 0, (float)aw, (float)ah, 0.f, 0.f, 1.f, 1.f, 0.f, 0xFFFFFFFFu);
+		extern unsigned gxm_gpu_debug; /* diagnostics: 0x200 magenta in place of what the surface held */
+		set_program((gxm_gpu_debug & 0x200u) ? &g_white : &rt->tex, 1, -1.f);
+		quad(0, 0, (float)aw, (float)ah, 0.f, 0.f, 1.f, 1.f, 0.f, (gxm_gpu_debug & 0x200u) ? 0xFFFF00FFu : 0xFFFFFFFFu);
 	}
 	if (depth && !load) {
 		/* the depth clear: a screen of the background depth, written always, no colour */
@@ -914,12 +1005,13 @@ static const XsdkTexture *depth_texture_of(uint32_t key)
 		g_dt.scene = ~0u;
 		xsdk_log_write("gow: GPU: fog: depth %08X as a %ux%u texture", (unsigned)key, (unsigned)w, (unsigned)h);
 	}
-	if (g_dt.scene != g_nscenes || g_dt.key != key) {
-		xsdk_gpu_set_target_at(w, h, g_cur->color_tile, g_ed[b].tile);
+	if (g_dt.scene != g_scene_id || g_dt.key != key) {
+		/* colour on the depth's own tiles, unwritten: a colour block elsewhere, w x h from it, could run past eDRAM */
+		xsdk_gpu_set_target_at(w, h, g_ed[b].tile, g_ed[b].tile);
 		xsdk_gpu_set_resolve_clears(false, false);
 		xsdk_gpu_resolve_depth_texture(&g_dt.tex);
 		set_target(g_cur);
-		g_dt.scene = g_nscenes;
+		g_dt.scene = g_scene_id;
 		g_dt.key = key;
 	}
 	return &g_dt.tex;
@@ -928,24 +1020,42 @@ static const XsdkTexture *depth_texture_of(uint32_t key)
 static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **tex, float *us, float *vs)
 {
 	++g_draw_seq;
+	g_bias_factor = g_bias_units = 0; /* until the draw's own state below: what draws first (the fog's) has none */
 	if (d->fog == 2) {
 		Rt *f = rt_of(d->fog_tex);
+		{
+			static int said;
+			if (said++ < 6)
+				xsdk_log_write("gow: GPU: fog layer: factor texture %08X -> surface %ux%u content %d, target %08X, offset %.4f %.4f",
+					(unsigned)d->fog_tex, f ? (unsigned)f->w : 0u, f ? (unsigned)f->h : 0u, f ? f->content : 0,
+					g_cur ? (unsigned)g_cur->addr : 0u, d->fog_c[0], d->fog_c[1]);
+		}
 		if (!f || !f->content || !g_cur)
 			return false;
-		if (g_fog_alpha.seq + 1u != g_draw_seq || g_fog_alpha.scene != g_nscenes || g_fog_alpha.tex != d->fog_tex ||
+		if (g_fog_alpha.seq + 1u != g_draw_seq || g_fog_alpha.scene != g_scene_id || g_fog_alpha.tex != d->fog_tex ||
 			g_fog_alpha.off[0] != d->fog_c[0] || g_fog_alpha.off[1] != d->fog_c[1]) {
 			/* the factor into the target's alpha: texcoord = the screen's 0..1 plus gfogscreenoffset */
 			float sx = (float)f->w / (float)f->aw, sy = (float)f->h / (float)f->ah;
-			set_blend(false, 0, XSDK_WRITE_ALPHA);
+			{
+				extern unsigned gxm_gpu_debug; /* diagnostics: 0x80000000 the factor shown as grey, the layers left out */
+				set_blend(false, 0, (gxm_gpu_debug & 0x80000000u) ? XSDK_WRITE_ALL : XSDK_WRITE_ALPHA);
+			}
 			set_depth(false, 0, false);
 			set_scissor(0, 0, g_cur->aw, g_cur->ah);
 			set_program(&f->tex, 1, -1.f);
 			quad(0.f, 0.f, (float)g_cur->w, (float)g_cur->h, d->fog_c[0] * sx, d->fog_c[1] * sy, (1.f + d->fog_c[0]) * sx,
 				(1.f + d->fog_c[1]) * sy, 0.f, 0xFFFFFFFFu);
-			g_fog_alpha.scene = g_nscenes;
+			g_fog_alpha.scene = g_scene_id;
 			g_fog_alpha.tex = d->fog_tex;
 			g_fog_alpha.off[0] = d->fog_c[0];
 			g_fog_alpha.off[1] = d->fog_c[1];
+		}
+		{
+			extern unsigned gxm_gpu_debug;
+			if (gxm_gpu_debug & 0x80000000u) {
+				g_fog_alpha.seq = g_draw_seq;
+				return false;
+			}
 		}
 		GxmGpuDraw o = *d;
 		o.fog = 0;
@@ -1048,11 +1158,15 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 		g_set.alpha_ref = -12345.f; /* the movie's constants are over the alpha reference's register */
 		return true;
 	}
+	g_bias_factor = d->bias_factor;
+	g_bias_units = d->bias_units;
 	uint32_t mask = d->depth_only ? 0u : d->blend ? xmask(d->blend_info & 0xFu) : XSDK_WRITE_ALL;
 	set_blend(d->blend, d->blend_info, mask);
 	set_depth(d->depth_test, d->depth_func, d->depth_write);
 	set_scissor(d->clip_x0, d->clip_y0, d->clip_x1, d->clip_y1);
 	g_premul_next = d->premultiply ? 1.f : 0.f;
+	g_fkind_next = (float)d->fkind;
+	g_atest_next = (float)d->atest;
 	if (prog == 1)
 		set_program(t, d->clamp ? 1 : 0, d->alpha_ref);
 	else
@@ -1076,6 +1190,7 @@ void gxm_gpu_draw(const GxmGpuDraw *d, const GxmGpuVertex *v, uint32_t nv, const
 		float us, vs;
 		if (apply_state(d, &t, &us, &vs) && !put_triangles(v, nv, idx, ni, us, vs))
 			++g_lost;
+		g_bias_factor = g_bias_units = 0;
 		g_tris += ni / 3u;
 		++g_draws2d;
 	} else {
@@ -1186,10 +1301,12 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 			frames = g_frame - last_frame ? (double)(g_frame - last_frame) : 1.0;
 			last_frame = g_frame;
 			xsdk_log_write("gow: GPU: per frame: draw %.1f ms (ring wait %.1f), uploads %.1f ms (%.1f), present %.1f ms, "
-				"%.0f triangles; %.1f scenes, %.1f meshes, %.1f 2d draws, %u lost, %u presents waited", g_ns_draw / 1e6 / frames,
+				"%.0f triangles; %.1f scenes, %.1f meshes, %.1f 2d draws, %u lost, %u presents waited; eDRAM colour let go %u, all %u",
+				g_ns_draw / 1e6 / frames,
 				g_ns_ring_wait / 1e6 / frames, g_ns_upload / 1e6 / frames, g_uploads / frames, g_ns_present / 1e6 / frames,
 				g_tris / frames, g_nscenes / frames, g_meshes / frames, g_draws2d / frames, (unsigned)g_lost,
-				(unsigned)g_waited);
+				(unsigned)g_waited, (unsigned)g_edram_forgets, (unsigned)g_edram_resets);
+			g_edram_forgets = g_edram_resets = 0;
 			g_lost = g_waited = g_nscenes = g_meshes = g_draws2d = 0;
 			g_ns_draw = g_ns_ring_wait = g_ns_upload = g_ns_present = g_uploads = g_tris = 0;
 			char line[640];
@@ -1394,6 +1511,7 @@ void gxm_gpu_draw_mesh(const GxmGpuMesh *m)
 		break;
 	}
 	g_set.valid = true;
+	g_bias_factor = g_bias_units = 0;
 	g_tris += n / 3u;
 	g_ns_draw += now_ns() - t0;
 	gxm_gpu_unlock();

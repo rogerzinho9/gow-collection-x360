@@ -22,13 +22,33 @@ const uint32_t xsdk_sbrk_max_bytes = 80u << 20;
 /* Etapa 3: the collection's menu (eboot.bin) with libc and libfios2, recompiled and linked into the XEX; their
  * images (eboot.img, libc.img, libfios2.img) and System.psarc sit beside the .xex. */
 #include <string.h>
+#include "xsdk/kernel.h"
 #include "xsdk/xam.h"
 
-/* sceAppMgrLoadExec: the Vita replaces the process; here the XEX starts again with the chosen program as launch data */
+/* the console's memory as the kernel counts it: the title's free pages and what its image, heap and stacks hold */
+static void log_memory(const char *when)
+{
+	MM_QUERY_STATISTICS_RESULT st;
+	memset(&st, 0, sizeof st);
+	st.size = sizeof st;
+	if (!NT_SUCCESS(MmQueryStatistics(&st))) {
+		xsdk_log_write("gow: memory %s: MmQueryStatistics failed", when);
+		return;
+	}
+	const MM_QUERY_STATISTICS_SECTION *t = &st.title;
+	xsdk_log_write("gow: memory %s: title free %u MB (image %u MB, heap %u MB, physical %u MB, virtual %u MB, stack %u MB)",
+		when, (unsigned)(t->available_pages >> 8), (unsigned)(t->image_pages >> 8), (unsigned)(t->heap_pages >> 8),
+		(unsigned)(t->physical_pages >> 8), (unsigned)(t->virtual_pages >> 8), (unsigned)(t->stack_pages >> 8));
+}
+
+/* sceAppMgrLoadExec: the Vita replaces the process; here an XEX starts with the chosen program as launch data. God of
+ * War II is an XEX of its own (gow2.xex: the menu and GoW II), the collection and GoW I another (gow_collection.xex):
+ * one XEX with both games took 80 MB of the console's 480 MB, and with what the games commit the console ran out. */
 static void relaunch(const char *path)
 {
-	xsdk_log_write("gow: relaunching for %s", path);
-	xsdk_launch("game:\\gow_collection.xex", path, strlen(path) + 1u);
+	const char *xex = strstr(path, "GOW2") || strstr(path, "gow2") ? "game:\\gow2.xex" : "game:\\gow_collection.xex";
+	xsdk_log_write("gow: relaunching %s for %s", xex, path);
+	xsdk_launch(xex, path, strlen(path) + 1u);
 	xsdk_log_write("gow: relaunch failed");
 }
 
@@ -44,6 +64,7 @@ static void *menu_thread(void *arg)
 	static const char *const program_images[] = {"eboot.img", "gow1.img", "gow2.img"};
 	const uint32_t entries[] = {GOW_MENU_ENTRY, GOW_GOW1_ENTRY, GOW_GOW2_ENTRY};
 	const char *program = programs[game];
+	log_memory("at start");
 	uint32_t entry = entries[game];
 	xsdk_log_write("gow: launch data \"%s\": starting %s", launch, program);
 	gow_vita_status_set("Loading %s...", titles[game]);
@@ -55,8 +76,15 @@ static void *menu_thread(void *arg)
 			relaunch("");
 		return 0;
 	}
-	if (!gow_vita_runtime_init() || !gow_vita_select_program(program)) {
-		gow_vita_status_set("%s is not linked into this XEX", program);
+	if (!gow_vita_runtime_init()) {
+		gow_vita_status_set("The Vita runtime didn't start");
+		return 0;
+	}
+	if (!gow_vita_select_program(program)) {
+		/* the game is in the other XEX (relaunch picks it) */
+		xsdk_log_write("gow: %s is not linked into this XEX: starting the one that has it", program);
+		gow_vita_status_set("Loading %s...", titles[game]);
+		relaunch(game ? (game == 1 ? "app0:GOW1.self" : "app0:GOW2.self") : "");
 		return 0;
 	}
 	gow_vita_load_exec_hook = relaunch;
@@ -67,6 +95,7 @@ static void *menu_thread(void *arg)
 			return 0;
 		}
 	}
+	log_memory("before the game starts");
 	int r = gow_vita_boot(entry);
 	gow_guest_memory_log();
 	if (!r)
