@@ -49,7 +49,7 @@ a per-game bootstrap screen; press **Back** to exit. xsdk writes `gow_collection
 - **Step 4 (first pass):** GXM over a CPU rasterizer; the collection's selection menu (God of War, God of War II,
   Credits) draws and takes the pad on Xenon at 4-15 fps; audio (NGS) is silent. Choosing a game stops at
   `sceAppMgrLoadExec`.
-- Not done: launching GoW 1/2 from the menu (Etapa 5), real audio, GPU (Xenos) rendering instead of the CPU.
+- Not done: launching GoW 1/2 from the menu (Step 5), real audio, GPU (Xenos) rendering instead of the CPU.
 
 ## Planned module boundaries
 
