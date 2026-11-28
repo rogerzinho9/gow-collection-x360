@@ -175,8 +175,21 @@ if(GOW_RECOMPILED_SOURCES)
 	set_source_files_properties(${GOW_RECOMPILED_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 
+# The dashboard's name and icon (the user's cover, assets/xbox_ui/cover.jpg): an XDBF database in section .xsdk.title,
+# which xsdk's elf2xex makes the title's resource
+set(GOW_TITLE_NAME "God Of War Collection")
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(GOW_TITLE_DB_C "${CMAKE_BINARY_DIR}/title_db.c")
+add_custom_command(OUTPUT "${GOW_TITLE_DB_C}"
+	COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/make_title_db.py" "${CMAKE_SOURCE_DIR}/assets/xbox_ui/cover.jpg"
+		"${GOW_TITLE_NAME}" "${GOW_TITLE_DB_C}"
+	DEPENDS "${CMAKE_SOURCE_DIR}/tools/make_title_db.py" "${CMAKE_SOURCE_DIR}/assets/xbox_ui/cover.jpg"
+	COMMENT "The title's dashboard database (name and icon)")
+target_sources(gow_collection PRIVATE "${GOW_TITLE_DB_C}")
+set_source_files_properties("${GOW_TITLE_DB_C}" PROPERTIES COMPILE_OPTIONS "-w;-O0")
+
 xsdk_add_xex(gow_collection
 	TITLE_ID 0x47574331
-	NAME "God of War Collection"
+	NAME "${GOW_TITLE_NAME}"
 	VERSION 0.1.0.0
 )
