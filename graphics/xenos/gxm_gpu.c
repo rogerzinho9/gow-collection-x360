@@ -326,6 +326,16 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 	/* mip levels, as the Vita samples them: without, textures drawn small (distant scenery, particles) came out as
 	 * scattered, flickering texels. A texture rewritten as it's used (a movie frame) gets its base level only; one
 	 * rewritten a few times (streamed in as a level loads) keeps them (without, the scenery shimmered). */
+	/* a texture pack's replacement (the Xbox font): its own size, uploaded in place of the game's */
+	const uint32_t *pack = 0;
+	uint32_t pw = 0, ph = 0;
+	if (!g_yuv_cr && gxm_soft_texture_pack(tex, &pack, &pw, &ph)) {
+		w = pw;
+		h = ph;
+		static unsigned said;
+		if (said++ < 4u)
+			xsdk_log_write("gow: GPU: texture %08X from its texture pack (%ux%u)", (unsigned)tex[0], (unsigned)w, (unsigned)h);
+	}
 	uint32_t levels = 1;
 	extern unsigned gxm_gpu_debug; /* diagnostics: 0x100000 no mip levels */
 	if (rewrites < 4u && !g_yuv_cr && !(gxm_gpu_debug & 0x100000u))
@@ -351,7 +361,9 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 			return &g_white;
 		}
 	}
-	if (g_yuv_cr ? !gxm_soft_decode_yuv(tex, g_yuv_cr, g_yuv_cb, g_yuv_k, g_upload) : !gxm_soft_decode_texture(tex, palette, g_upload)) {
+	if (pack)
+		memcpy(g_upload, pack, (size_t)w * h * 4u);
+	else if (g_yuv_cr ? !gxm_soft_decode_yuv(tex, g_yuv_cr, g_yuv_cb, g_yuv_k, g_upload) : !gxm_soft_decode_texture(tex, palette, g_upload)) {
 		pool_release(off, (nt.size_bytes + PAGE - 1u) & ~(PAGE - 1u));
 		return &g_white;
 	}
@@ -1167,6 +1179,11 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 	g_premul_next = d->premultiply ? 1.f : 0.f;
 	g_fkind_next = (float)d->fkind;
 	g_atest_next = (float)d->atest;
+	{
+		extern unsigned gxm_gpu_debug; /* diagnostics: 0x8000000 the models drawn with a white texture */
+		if (prog == 2 && (gxm_gpu_debug & 0x8000000u))
+			t = &g_white;
+	}
 	if (prog == 1)
 		set_program(t, d->clamp ? 1 : 0, d->alpha_ref);
 	else

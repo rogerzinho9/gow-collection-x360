@@ -129,6 +129,9 @@ void gxm_gpu_draw_mesh(const GxmGpuMesh *mesh);
 
 /* from gxm_soft.c: a texture decoded to 0xAABBGGRR (red low), w x h; and the hash that tells it changed */
 bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *rgba);
+/* a replacement for the texture from the game folder's texture packs (tools/make_texpack.py: xbox_font_gow1.bin and
+ * the like), keyed as the Android port's packs; its texels 0xAABBGGRR, w x h; false: none */
+bool gxm_soft_texture_pack(const uint32_t tex[4], const uint32_t **rgba, uint32_t *w, uint32_t *h);
 uint32_t gxm_soft_texture_hash(const uint32_t tex[4], uint32_t palette);
 /* k: the movie's constants (yscale, crc, cbc, adj, consta): rgba is its colour; 0: the planes packed (r y, g cr, b cb) */
 bool gxm_soft_decode_yuv(const uint32_t y[4], const uint32_t cr[4], const uint32_t cb[4], const float k[20],
