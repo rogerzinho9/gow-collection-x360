@@ -787,6 +787,82 @@ bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *
 	return true;
 }
 
+/* ---- texture packs ----
+ * Replacements in the game folder (tools/make_texpack.py, from your own copy of the Android port's packs): the Xbox
+ * font, xbox_font_gow1.bin / xbox_font_gow2.bin, puts the controller's buttons where the game's font has the Vita's
+ * (its tutorials, quick-time events and menus write them as letters of the font). Keyed as the Android port's packs:
+ * FNV-1a 64 of the width and height (u32, little-endian) and the texture's first 4096 bytes. */
+static struct {
+	char program[8];
+	bool loaded;
+	uint64_t key;
+	uint32_t w, h, *rgba;
+} g_pack;
+
+static void pack_load(void)
+{
+	const char *program = gow_vita_program();
+	if (g_pack.loaded && !strcmp(g_pack.program, program))
+		return;
+	free(g_pack.rgba);
+	memset(&g_pack, 0, sizeof g_pack);
+	snprintf(g_pack.program, sizeof g_pack.program, "%s", program);
+	g_pack.loaded = true;
+	char name[48];
+	snprintf(name, sizeof name, "xbox_font_%s.bin", program);
+	FILE *f = fopen(name, "rb");
+	if (!f)
+		return;
+	uint8_t head[20];
+	if (fread(head, 1, sizeof head, f) == sizeof head && !memcmp(head, "XTEX", 4)) {
+		uint32_t w = head[4] | head[5] << 8 | head[6] << 16 | (uint32_t)head[7] << 24;
+		uint32_t h = head[8] | head[9] << 8 | head[10] << 16 | (uint32_t)head[11] << 24;
+		uint64_t key = 0;
+		for (int b = 7; b >= 0; --b)
+			key = key << 8 | head[12 + b];
+		uint32_t *rgba = w && h && w <= 2048u && h <= 2048u ? malloc((size_t)w * h * 4u) : 0;
+		uint8_t row[2048 * 4];
+		bool ok = rgba != 0;
+		for (uint32_t y = 0; ok && y < h; ++y) {
+			ok = fread(row, 4, w, f) == w;
+			for (uint32_t x = 0; ok && x < w; ++x)
+				rgba[y * w + x] = row[x * 4] | row[x * 4 + 1] << 8 | row[x * 4 + 2] << 16 | (uint32_t)row[x * 4 + 3] << 24;
+		}
+		if (ok) {
+			g_pack.key = key;
+			g_pack.w = w;
+			g_pack.h = h;
+			g_pack.rgba = rgba;
+			xsdk_log_write("vita: texture pack %s: %ux%u for key %016llx", name, (unsigned)w, (unsigned)h,
+				(unsigned long long)key);
+		} else {
+			free(rgba);
+		}
+	}
+	fclose(f);
+}
+
+bool gxm_soft_texture_pack(const uint32_t tex[4], const uint32_t **rgba, uint32_t *w, uint32_t *h)
+{
+	pack_load();
+	uint32_t tw = tex[2] & 0xFFFFu, th = tex[2] >> 16;
+	if (!g_pack.rgba || !tex[0] || !tw || !th || !gow_guest_range_valid(tex[0], 4096u))
+		return false;
+	uint64_t f = 0xCBF29CE484222325ull;
+	for (int b = 0; b < 4; ++b)
+		f = (f ^ (uint8_t)(tw >> (8 * b))) * 0x100000001B3ull;
+	for (int b = 0; b < 4; ++b)
+		f = (f ^ (uint8_t)(th >> (8 * b))) * 0x100000001B3ull;
+	for (uint32_t i = 0; i < 4096u; ++i)
+		f = (f ^ RD8(tex[0] + i)) * 0x100000001B3ull;
+	if (f != g_pack.key)
+		return false;
+	*rgba = g_pack.rgba;
+	*w = g_pack.w;
+	*h = g_pack.h;
+	return true;
+}
+
 uint32_t gxm_soft_texture_hash(const uint32_t tex[4], uint32_t palette) { return tex_hash(tex, palette); }
 
 /* a Bink frame's three linear U8 planes in one texture of the luma's size: red luma, green Cr, blue Cb (the chroma
@@ -2674,8 +2750,8 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 	}
 	m.prim = prim;
 	m.cull = s->cull;
-	if (!m.cull && d->vp.model && (gxm_gpu_debug & 0x18000000u)) /* diagnostics: models culled one way or the other */
-		m.cull = (gxm_gpu_debug & 0x8000000u) ? 1u : 2u;
+	if (!m.cull && d->vp.model && (gxm_gpu_debug & 0x10000000u)) /* diagnostics: models culled */
+		m.cull = 2u;
 	m.vertices = vb;
 	m.indices = ib;
 	m.index_count = count;
