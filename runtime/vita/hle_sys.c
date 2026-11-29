@@ -74,11 +74,19 @@ static Sync *sync_get(uint32_t uid, bool is_flag)
 
 static bool wait_until(struct timespec *deadline)
 {
-	if (!deadline) {
+	/* (g_lock is let go before the FIOS turn is given back and taken again: never the turn while holding g_lock) */
+	pthread_mutex_unlock(&g_lock);
+	gow_hle_block_begin();
+	pthread_mutex_lock(&g_lock);
+	bool ok = true;
+	if (!deadline)
 		pthread_cond_wait(&g_changed, &g_lock);
-		return true;
-	}
-	return pthread_cond_timedwait(&g_changed, &g_lock, deadline) == 0;
+	else
+		ok = pthread_cond_timedwait(&g_changed, &g_lock, deadline) == 0;
+	pthread_mutex_unlock(&g_lock);
+	gow_hle_block_end();
+	pthread_mutex_lock(&g_lock);
+	return ok;
 }
 
 static struct timespec *deadline_from(uint32_t timeout_ptr, struct timespec *ts)

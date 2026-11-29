@@ -104,6 +104,9 @@ void gow_vita_dump_threads(const char *why);
 /* the calling game thread's name ("main" outside the game's threads) */
 const char *gow_hle_thread_name(void);
 uint32_t gow_hle_thread_mutex_id(void);
+/* around a blocking wait: a FIOS thread gives its turn back (the Vita runs FIOS's threads one at a time) */
+void gow_hle_block_begin(void);
+void gow_hle_block_end(void);
 void gow_hle_dump_mutexes(void);
 extern uint32_t g_trace_calls;
 /* GXM frames drawn so far */

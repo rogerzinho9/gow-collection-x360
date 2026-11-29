@@ -298,7 +298,10 @@ static void h_read(Cpu *c)
 	void *dst = gow_guest_host_ptr(A1, A2);
 	if (A2 && !dst)
 		gow_vita_stop("sceIoRead into 0x%08X +%u outside guest memory", (unsigned)A1, (unsigned)A2);
-	RET(A2 ? fread(dst, 1, A2, f->file) : 0);
+	gow_hle_block_begin(); /* a file read blocks the thread: a FIOS thread lets the others run meanwhile */
+	size_t got = A2 ? fread(dst, 1, A2, f->file) : 0;
+	gow_hle_block_end();
+	RET(got);
 }
 
 static void h_write_file(Cpu *c)
@@ -348,7 +351,9 @@ static void h_pread(Cpu *c)
 	pthread_mutex_lock(&g_lock);
 	off_t saved = ftello(f->file);
 	fseeko(f->file, (off_t)offset, SEEK_SET);
+	gow_hle_block_begin();
 	size_t n = A2 ? fread(dst, 1, A2, f->file) : 0;
+	gow_hle_block_end();
 	fseeko(f->file, saved, SEEK_SET);
 	pthread_mutex_unlock(&g_lock);
 	RET(n);
