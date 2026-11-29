@@ -22,6 +22,7 @@ static bool g_initialized;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static const GowGuestRegion *g_heap;
+static uint32_t g_heap_commit_bytes; /* committed by allocations (granules, a page counted once per commit) */
 static uint32_t g_heap_top;
 
 static uint32_t round_up(uint32_t v, uint32_t to)
@@ -237,7 +238,32 @@ static void free_insert(uint32_t a, uint32_t n)
 	}
 }
 
+/* commits [address, address + bytes) of the heap (whole granules; committing a committed page is harmless) */
+static bool commit_range_locked(uint32_t address, uint32_t bytes)
+{
+	if (!bytes)
+		return true;
+	uint32_t start = (address - g_heap->base) & ~(GOW_HOST_COMMIT_GRANULE - 1u);
+	uint32_t end = round_up(address + bytes - g_heap->base, GOW_HOST_COMMIT_GRANULE);
+	if (end > g_heap->size)
+		end = g_heap->size;
+	if (!gow_host_commit(g_heap->host + start, end - start)) {
+		xsdk_log_write("gow: guest heap: commit of 0x%08X +%u KiB failed", (unsigned)(g_heap->base + start),
+			(unsigned)((end - start) >> 10));
+		return false;
+	}
+	if (end > g_heap->committed)
+		((GowGuestRegion *)g_heap)->committed = end;
+	g_heap_commit_bytes += end - start;
+	return true;
+}
+
 uint32_t gow_guest_alloc(uint32_t size, uint32_t align)
+{
+	return gow_guest_alloc_ex(size, align, size);
+}
+
+uint32_t gow_guest_alloc_ex(uint32_t size, uint32_t align, uint32_t commit_bytes)
 {
 	if (!g_heap || size == 0)
 		return 0;
@@ -269,14 +295,23 @@ uint32_t gow_guest_alloc(uint32_t size, uint32_t align)
 		result = a;
 		break;
 	}
+	if (commit_bytes > size)
+		commit_bytes = size;
 	if (result) {
-		/* callers count on zeroed memory, as fresh pages are (the heap is one host mapping) */
-		memset((uint8_t *)g_heap->host + (result - g_heap->base), 0, size);
+		/* callers count on zeroed memory, as fresh pages are (the heap is one host mapping); a freed range may lie in a
+		 * block that was committed only in part */
+		if (!commit_range_locked(result, commit_bytes)) {
+			free_insert(result, size);
+			result = 0;
+		} else {
+			memset((uint8_t *)g_heap->host + (result - g_heap->base), 0, commit_bytes);
+		}
 	} else {
 		uint32_t a = (g_heap_top + align - 1u) & ~(align - 1u);
 		uint32_t end = g_heap->base + g_heap->size;
-		if (a >= g_heap_top && a <= end && size <= end - a &&
-			commit_locked((GowGuestRegion *)g_heap, a + size - g_heap->base)) {
+		/* only what the caller will touch is committed: the console takes physical memory for every committed page,
+		 * and the games reserve far more than they use (the menu's 310 MB left the console 12 MB) */
+		if (a >= g_heap_top && a <= end && size <= end - a && commit_range_locked(a, commit_bytes)) {
 			free_insert(g_heap_top, a - g_heap_top); /* the alignment gap is usable later */
 			g_heap_top = a + size;
 			result = a;

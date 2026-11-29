@@ -69,6 +69,8 @@ bool gow_guest_read(void *destination, uint32_t address, uint32_t length);
  * memory-block HLE (Etapa 3). */
 bool gow_guest_heap_init(uint32_t size_bytes);
 uint32_t gow_guest_alloc(uint32_t size, uint32_t align);
+/* The same with only its first commit_bytes committed (zeroed); the rest stays reserved: touching it faults. */
+uint32_t gow_guest_alloc_ex(uint32_t size, uint32_t align, uint32_t commit_bytes);
 /* Gives back a block from gow_guest_alloc (its size as asked); the space is reused by later allocations. */
 void gow_guest_free(uint32_t address, uint32_t size);
 uint32_t gow_guest_heap_used(void);
