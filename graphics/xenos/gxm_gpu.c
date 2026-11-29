@@ -227,20 +227,23 @@ static void buf_drop(GxmGpuBuf *b)
 }
 
 /* the least recently used texture or buffer not drawn in the last frames goes, to make room */
-static bool tex_evict_one(void)
+static bool tex_evict_one_aged(uint32_t age);
+static bool tex_evict_one(void) { return tex_evict_one_aged(REUSE_FRAMES); }
+/* the least recently used texture or buffer not drawn in the last age frames let go */
+static bool tex_evict_one_aged(uint32_t age)
 {
 	GpuTex *lru = 0;
 	for (int s = 0; s < TEX_SETS; ++s)
 		for (int w = 0; w < TEX_WAYS; ++w) {
 			GpuTex *t = &g_tex[s][w];
-			if (t->live && t->used + REUSE_FRAMES <= g_frame && (!lru || t->used < lru->used))
+			if (t->live && t->used + age <= g_frame && (!lru || t->used < lru->used))
 				lru = t;
 		}
 	GxmGpuBuf *blru = 0;
 	for (int s = 0; s < BUF_SETS; ++s)
 		for (int w = 0; w < BUF_WAYS; ++w) {
 			GxmGpuBuf *b = &g_buf[s][w];
-			if (b->live && b->used + REUSE_FRAMES <= g_frame && (!blru || b->used < blru->used))
+			if (b->live && b->used + age <= g_frame && (!blru || b->used < blru->used))
 				blru = b;
 		}
 	if (blru && (!lru || blru->used < lru->used)) {
@@ -266,6 +269,13 @@ static bool pool_get(uint32_t bytes, uint32_t *off)
 		pool_collect(true);
 		got = pool_alloc(bytes, off);
 		while (!got && tex_evict_one()) {
+			pool_collect(true);
+			got = pool_alloc(bytes, off);
+		}
+		/* still none: what wasn't drawn this frame goes too (the GPU has finished with it after the wait), then the
+		 * free memory is waited for again */
+		while (!got && tex_evict_one_aged(1u)) {
+			xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
 			pool_collect(true);
 			got = pool_alloc(bytes, off);
 		}
