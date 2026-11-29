@@ -28,6 +28,9 @@
 #define GXM_OK 0u
 #define GXM_ERROR_INVALID_POINTER 0x805B0005u
 
+static uint64_t g_frames_shown; /* GXM frames drawn (the watchdog in source/main.c reads it) */
+unsigned gow_hle_gxm_frames(void) { return (unsigned)__atomic_load_n(&g_frames_shown, __ATOMIC_RELAXED); }
+
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---- the context's state ---- */
@@ -743,10 +746,11 @@ static void h_display_queue_add(Cpu *c)
 			usleep((useconds_t)atoi(getenv("GOW_SLOW_MS")) * 1000u); /* host test: frames as slow as on the phone */
 	}
 #endif
-	static uint64_t shown, last_us;
+	uint64_t shown = ++g_frames_shown;
+	static uint64_t last_us;
 	uint64_t us = gow_hle_now_us();
 	static uint64_t last_shown;
-	if (++shown == 1 || (shown % 60u) == 0 || us - last_us > 5000000u) {
+	if (shown == 1 || (shown % 60u) == 0 || us - last_us > 5000000u) {
 		uint64_t frames = shown - last_shown ? shown - last_shown : 1u;
 		xsdk_log_write("vita: GXM: frame %u (%u draws so far, %.1f fps, raster %.1f ms/frame, %u skipped, heap %u KiB)",
 			(unsigned)shown, (unsigned)g_draws, last_us && shown > 1 ? frames * 1e6 / (double)(us - last_us) : 0.0,

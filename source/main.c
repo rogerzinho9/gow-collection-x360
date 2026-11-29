@@ -155,7 +155,27 @@ int main(void)
 		xsdk_log_write("gow: could not start the menu thread");
 	pthread_attr_destroy(&attr);
 #endif
+	/* the watchdog: no new GXM frame for 20 s (the console once stopped before its first) dumps where each game thread
+	 * is to the log, up to 5 times */
+	uint64_t last_change = 0;
+	unsigned last_frames = ~0u, dumps = 0;
 	while (gow_xbox360_frame(&platform, game->title)) {
+#if defined(GOW_MENU)
+		uint64_t now = 0;
+		KeQuerySystemTime(&now);
+		unsigned frames = gow_hle_gxm_frames();
+		if (frames != last_frames || !last_change) {
+			last_frames = frames;
+			last_change = now;
+		} else if (now - last_change > 200000000ull && dumps < 5u) { /* 100 ns units: 20 s */
+			char why[64];
+			snprintf(why, sizeof why, "no frame for 20 s, %u frames drawn", frames);
+			gow_vita_dump_threads(why);
+			log_memory("at the watchdog");
+			++dumps;
+			last_change = now;
+		}
+#endif
 	}
 
 	gow_xbox360_shutdown(&platform);
