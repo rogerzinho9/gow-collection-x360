@@ -828,6 +828,29 @@ static void pack_load(void)
 			for (uint32_t x = 0; ok && x < w; ++x)
 				rgba[y * w + x] = row[x * 4] | row[x * 4 + 1] << 8 | row[x * 4 + 2] << 16 | (uint32_t)row[x * 4 + 3] << 24;
 		}
+		/* down to 512 at most (2x2 boxes, straight alpha weighed): the 1024 font took 5.6 MB of the console's GPU pool
+		 * with its levels and found none in God of War II (the text came out as white blocks) */
+		while (ok && (w > 512u || h > 512u) && w >= 2u && h >= 2u) {
+			uint32_t nw = w / 2u, nh = h / 2u;
+			for (uint32_t y = 0; y < nh; ++y)
+				for (uint32_t x = 0; x < nw; ++x) {
+					uint32_t px[4] = {rgba[(2u * y) * w + 2u * x], rgba[(2u * y) * w + 2u * x + 1u],
+						rgba[(2u * y + 1u) * w + 2u * x], rgba[(2u * y + 1u) * w + 2u * x + 1u]};
+					uint32_t a = 0, ch[3] = {0, 0, 0};
+					for (int k = 0; k < 4; ++k) {
+						uint32_t pa = px[k] >> 24;
+						a += pa;
+						for (int j = 0; j < 3; ++j)
+							ch[j] += ((px[k] >> (8 * j)) & 255u) * pa;
+					}
+					uint32_t o = ((a + 2u) / 4u) << 24;
+					for (int j = 0; j < 3; ++j)
+						o |= (a ? (ch[j] + a / 2u) / a : 0u) << (8 * j);
+					rgba[y * nw + x] = o;
+				}
+			w = nw;
+			h = nh;
+		}
 		if (ok) {
 			g_pack.key = key;
 			g_pack.w = w;
