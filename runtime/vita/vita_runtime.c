@@ -327,6 +327,15 @@ void gow_vita_stop(const char *format, ...)
 /* ---- calls out of recompiled code ---- */
 static uint64_t g_import_calls; /* (approximate across threads) */
 #define LOG_FIRST_CALLS 400u
+/* the last call of each thread that made one (gow_vita_dump_threads: where each is when the game stops drawing) */
+enum { LAST_SLOTS = 64 };
+typedef struct {
+	const char *thread, *call;
+	uint32_t r0, r1, r2, r3, lr;
+	uint64_t k;
+} LastCall;
+static LastCall g_last[LAST_SLOTS];
+static uint32_t g_last_count;
 
 uint64_t gow_vita_import_calls(void)
 {
@@ -423,6 +432,19 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 	pthread_mutex_unlock(&g_resolve_lock);
 resolved:;
 	uint64_t k = ++g_import_calls;
+	{
+		/* each thread's last call, for the watchdog's dump (gow_vita_dump_threads) */
+		static __thread int slot = -1;
+		if (slot < 0) {
+			uint32_t i = __atomic_fetch_add(&g_last_count, 1u, __ATOMIC_RELAXED);
+			slot = i < LAST_SLOTS ? (int)i : LAST_SLOTS - 1;
+			g_last[slot].thread = gow_hle_thread_name();
+		}
+		LastCall *l = &g_last[slot];
+		l->call = name;
+		l->r0 = c->r[0], l->r1 = c->r[1], l->r2 = c->r[2], l->r3 = c->r[3], l->lr = c->r[14];
+		l->k = k;
+	}
 	if ((k & 0x3FFu) == 0)
 		gow_vita_status_set("Menu running: %u system calls, last %.60s", (unsigned)k, name);
 	if (g_resolved[h].target) {
@@ -577,4 +599,20 @@ int gow_vita_boot(uint32_t program_entry)
 	run_entry("program module_start", program_entry, 1u << 20);
 	t_unwind = 0;
 	return 0;
+}
+
+void gow_vita_dump_threads(const char *why)
+{
+	uint32_t n = __atomic_load_n(&g_last_count, __ATOMIC_RELAXED);
+	if (n > LAST_SLOTS)
+		n = LAST_SLOTS;
+	uint64_t now = g_import_calls;
+	xsdk_log_write("vita: threads (%s): %u, %llu system calls so far; each one's last call:", why, (unsigned)n,
+		(unsigned long long)now);
+	for (uint32_t i = 0; i < n; ++i) {
+		const LastCall *l = &g_last[i];
+		xsdk_log_write("vita:   %-24s %-34s %08X %08X %08X %08X lr %08X (%llu calls ago)", l->thread ? l->thread : "?",
+			l->call ? l->call : "?", (unsigned)l->r0, (unsigned)l->r1, (unsigned)l->r2, (unsigned)l->r3, (unsigned)l->lr,
+			(unsigned long long)(now - l->k));
+	}
 }

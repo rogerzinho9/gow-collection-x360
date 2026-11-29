@@ -99,6 +99,12 @@ void gow_hle_ctrl_set_sticks(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry);
 /* One line for the screen: what the guest is doing (set by the runtime, read by the renderer; any thread). */
 void gow_vita_status_set(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void gow_vita_status_get(char *out, unsigned size);
+/* the last system call of each game thread, to the log (where each one waits when the game stops drawing) */
+void gow_vita_dump_threads(const char *why);
+/* the calling game thread's name ("main" outside the game's threads) */
+const char *gow_hle_thread_name(void);
+/* GXM frames drawn so far */
+unsigned gow_hle_gxm_frames(void);
 
 /* counters for the log */
 uint64_t gow_vita_import_calls(void);
