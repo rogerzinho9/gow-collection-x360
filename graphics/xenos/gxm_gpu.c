@@ -776,7 +776,7 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 	}
 	g_ring = xsdk_gpu_alloc(RING_BYTES);
 	/* 48 MB first (64 with the rest left the console short: its title gets 480 MB, the XEX and the game's heap most) */
-	static const uint32_t pools[] = {48u << 20, 40u << 20, 32u << 20, 24u << 20, 16u << 20};
+	static const uint32_t pools[] = {32u << 20, 24u << 20, 16u << 20};
 	for (unsigned i = 0; i < sizeof pools / sizeof pools[0] && !g_pool; ++i) {
 		g_pool = xsdk_gpu_alloc(pools[i]);
 		g_pool_bytes = g_pool ? pools[i] : 0;

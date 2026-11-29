@@ -331,10 +331,11 @@ static uint64_t g_import_calls; /* (approximate across threads) */
 enum { LAST_SLOTS = 64 };
 typedef struct {
 	const char *thread, *call;
-	uint32_t r0, r1, r2, r3, lr;
+	uint32_t r0, r1, r2, r3, lr, mutex_id;
 	uint64_t k;
 } LastCall;
 static LastCall g_last[LAST_SLOTS];
+uint32_t g_trace_calls; /* calls still to log one by one (set when the game opens its sound bank: where the console stopped) */
 static uint32_t g_last_count;
 
 uint64_t gow_vita_import_calls(void)
@@ -439,6 +440,7 @@ resolved:;
 			uint32_t i = __atomic_fetch_add(&g_last_count, 1u, __ATOMIC_RELAXED);
 			slot = i < LAST_SLOTS ? (int)i : LAST_SLOTS - 1;
 			g_last[slot].thread = gow_hle_thread_name();
+			g_last[slot].mutex_id = gow_hle_thread_mutex_id();
 		}
 		LastCall *l = &g_last[slot];
 		l->call = name;
@@ -464,7 +466,7 @@ resolved:;
 		g_ring[j].lr = c->r[14];
 		g_ring[j].k = k;
 	}
-	if (k <= LOG_FIRST_CALLS)
+	if (k <= LOG_FIRST_CALLS || (g_trace_calls && __atomic_sub_fetch(&g_trace_calls, 1u, __ATOMIC_RELAXED) < 100000u))
 		xsdk_log_write("vita: %5u %-36s %08X %08X %08X %08X lr %08X%s", (unsigned)k, name, (unsigned)c->r[0],
 			(unsigned)c->r[1], (unsigned)c->r[2], (unsigned)c->r[3], (unsigned)c->r[14],
 			g_resolved[h].fn ? "" : "  (stub)");
@@ -611,8 +613,10 @@ void gow_vita_dump_threads(const char *why)
 		(unsigned long long)now);
 	for (uint32_t i = 0; i < n; ++i) {
 		const LastCall *l = &g_last[i];
-		xsdk_log_write("vita:   %-24s %-34s %08X %08X %08X %08X lr %08X (%llu calls ago)", l->thread ? l->thread : "?",
-			l->call ? l->call : "?", (unsigned)l->r0, (unsigned)l->r1, (unsigned)l->r2, (unsigned)l->r3, (unsigned)l->lr,
-			(unsigned long long)(now - l->k));
+		xsdk_log_write("vita:   %-24s (id %u) %-34s %08X %08X %08X %08X lr %08X (%llu calls ago)", l->thread ? l->thread : "?",
+			(unsigned)l->mutex_id, l->call ? l->call : "?", (unsigned)l->r0, (unsigned)l->r1, (unsigned)l->r2,
+			(unsigned)l->r3, (unsigned)l->lr, (unsigned long long)(now - l->k));
 	}
+	xsdk_log_write("vita: mutexes held:");
+	gow_hle_dump_mutexes();
 }

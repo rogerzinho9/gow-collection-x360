@@ -103,6 +103,9 @@ void gow_vita_status_get(char *out, unsigned size);
 void gow_vita_dump_threads(const char *why);
 /* the calling game thread's name ("main" outside the game's threads) */
 const char *gow_hle_thread_name(void);
+uint32_t gow_hle_thread_mutex_id(void);
+void gow_hle_dump_mutexes(void);
+extern uint32_t g_trace_calls;
 /* GXM frames drawn so far */
 unsigned gow_hle_gxm_frames(void);
 
