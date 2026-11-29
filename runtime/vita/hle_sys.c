@@ -74,10 +74,10 @@ static Sync *sync_get(uint32_t uid, bool is_flag)
 
 static bool wait_until(struct timespec *deadline)
 {
-	/* (g_lock is let go before the FIOS turn is given back and taken again: never the turn while holding g_lock) */
-	pthread_mutex_unlock(&g_lock);
+	/* the FIOS turn given back while g_lock is still held (letting g_lock go first lost the signals that came in between:
+	 * on the console, the game stopped waiting for a semaphore already posted); taken again only once g_lock is let
+	 * go, never while holding it. The caller checks its condition again after. */
 	gow_hle_block_begin();
-	pthread_mutex_lock(&g_lock);
 	bool ok = true;
 	if (!deadline)
 		pthread_cond_wait(&g_changed, &g_lock);
