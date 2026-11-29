@@ -163,6 +163,20 @@ static bool mx_unlock(Obj *o, uint32_t n)
 	return ok;
 }
 
+/* the mutexes held now, and by which thread (gow_hle_thread_mutex_id: each thread's id here) */
+uint32_t gow_hle_thread_mutex_id(void) { return mutex_self(); }
+void gow_hle_dump_mutexes(void)
+{
+	pthread_mutex_lock(&g_mx);
+	for (int i = 0; i < MAX_OBJS; ++i) {
+		Obj *o = &g_objs[i];
+		if ((o->kind == OBJ_LWMUTEX || o->kind == OBJ_MUTEX) && o->mcount)
+			xsdk_log_write("vita:   %s %-20s work %08X held %u times by thread id %u", o->kind == OBJ_LWMUTEX ? "lwmutex" : "mutex",
+				o->name, (unsigned)o->work, (unsigned)o->mcount, (unsigned)o->mowner);
+	}
+	pthread_mutex_unlock(&g_mx);
+}
+
 /* sceKernelCreateLwMutex(work, name, attr, init_count, opt) */
 static void h_create_lwmutex(Cpu *c)
 {
@@ -405,7 +419,12 @@ static void h_alloc_memblock(Cpu *c)
 	 * committing them whole left it 12 MB (the menu never drew). Blocks over 8 MB but libc's heap get 40% committed,
 	 * the rest reserved. */
 	uint32_t commit = size;
-	if (size > (8u << 20) && strcmp(name, "SceLibcMalloc"))
+	static int partial = -1;
+	if (partial < 0) {
+		char t[8];
+		partial = gow_hle_app0_text("partial_commit.txt", t, sizeof t) ? 1 : 0;
+	}
+	if (partial && size > (8u << 20) && strcmp(name, "SceLibcMalloc"))
 		commit = (size / 5u * 2u + 0xFFFFu) & ~0xFFFFu;
 	uint32_t base = gow_guest_alloc_ex(size, align, commit);
 	if (!base) {
@@ -970,6 +989,9 @@ static void h_io_write(Cpu *c)
 			text[i] = (char)RD8(buf + i);
 		text[m] = 0;
 		log_guest_text(fd == 0x10000001u ? "stdout" : "stderr", text);
+		/* the console stopped as the game read its sound bank: every call after it logged, a few thousand */
+		if (strstr(text, "SFX_Common.bnk") && !g_trace_calls)
+			g_trace_calls = 4000u;
 		RET(size);
 		return;
 	}
