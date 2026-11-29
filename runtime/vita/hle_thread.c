@@ -6,6 +6,7 @@
 #include "vita_runtime.h"
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -230,7 +231,19 @@ static void h_trylock_lwmutex(Cpu *c)
 		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
 		return;
 	}
-	RET(mx_trylock(o, A1 ? A1 : 1u) ? 0 : 0x80028116u /* LW_MUTEX_FAILED_TO_OWN */);
+	bool ok = mx_trylock(o, A1 ? A1 : 1u);
+	if (!ok) {
+		/* a FIOS thread trying again and again would keep the turn from the one holding the lock: it gives it up for
+		 * a moment (GoW I's first level stopped loading, its calls spinning) */
+		gow_hle_block_begin();
+#if defined(__PPC__) || defined(__powerpc__)
+		xsdk_thread_sleep(0);
+#else
+		sched_yield();
+#endif
+		gow_hle_block_end();
+	}
+	RET(ok ? 0 : 0x80028116u /* LW_MUTEX_FAILED_TO_OWN */);
 }
 
 static void h_unlock_lwmutex(Cpu *c)
