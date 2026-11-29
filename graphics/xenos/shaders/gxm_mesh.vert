@@ -5,8 +5,8 @@
 layout(location = 0) in vec4 a_position;
 layout(location = 1) in vec4 a_color;
 layout(location = 2) in vec2 a_uv;
-layout(location = 3) in vec3 a_bone; // bone indices, then the first bone's weight
-layout(location = 4) in vec3 a_normal;
+layout(location = 3) in vec4 a_bone; // bone indices (x, y); the first bone's weight is a_position.w
+layout(location = 4) in vec4 a_normal;
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec2 v_uv;
 layout(set = 0, binding = 0) uniform Mesh {
@@ -25,7 +25,7 @@ void main()
 {
 	vec4 p = a_position;
 	vec4 c;
-	vec3 n = a_normal;
+	vec3 n = a_normal.xyz;
 	vec2 uv = a_uv;
 	if (u.flags.y > 0.5) {
 		vec4 q = vec4(p.xyz, 1.0);
@@ -33,10 +33,10 @@ void main()
 		int b1 = int(a_bone.y) * 4;
 		vec4 v0 = q.x * u.bones[b0] + q.y * u.bones[b0 + 1] + q.z * u.bones[b0 + 2] + q.w * u.bones[b0 + 3];
 		vec4 v1 = q.x * u.bones[b1] + q.y * u.bones[b1 + 1] + q.z * u.bones[b1 + 2] + q.w * u.bones[b1 + 3];
-		vec4 v = a_bone.z * v0 + (1.0 - a_bone.z) * v1;
+		vec4 v = a_position.w * v0 + (1.0 - a_position.w) * v1;
 		vec3 n0 = a_normal.x * u.bones[b0].xyz + a_normal.y * u.bones[b0 + 1].xyz + a_normal.z * u.bones[b0 + 2].xyz;
 		vec3 n1 = a_normal.x * u.bones[b1].xyz + a_normal.y * u.bones[b1 + 1].xyz + a_normal.z * u.bones[b1 + 2].xyz;
-		n = a_bone.z * n0 + (1.0 - a_bone.z) * n1;
+		n = a_position.w * n0 + (1.0 - a_position.w) * n1;
 		c = v;
 		if (u.flags.x > 0.5)
 			c = v.x * u.m[0] + v.y * u.m[1] + v.z * u.m[2] + v.w * u.m[3];

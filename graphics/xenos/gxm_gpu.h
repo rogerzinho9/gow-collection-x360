@@ -104,8 +104,9 @@ GxmGpuBuf *gxm_gpu_buffer_alloc(const uint32_t key[4], uint32_t bytes, uint32_t 
 void gxm_gpu_buffer_written(GxmGpuBuf *b);
 
 /* a draw of cached buffers, its vertices transformed by the GPU as GoW's vertex programs do (shaders/gxm_mesh.vert) */
-enum { GXM_MESH_VERTEX_BYTES = 64 }; /* position f32 x4, colour f32 x4, uv f32 x2, bone indices and weight f32 x3,
-                                      normal f32 x3 */
+enum { GXM_MESH_VERTEX_BYTES = 40 }; /* position f32 x4 (w the first bone's weight when skinned), colour f16 x4, uv f32
+                                      x2, bone indices u8 x4, normal s8n x4 (40 bytes: 64 with floats took the console's
+                                      GPU pool) */
 typedef struct {
 	GxmGpuDraw st;
 	uint32_t prim;           /* SceGxmPrimitiveType >> 26: 0 triangles, 3 strip, 4 fan */

@@ -2504,6 +2504,34 @@ static void attr_desc(GxmSoftState *s, uint32_t vp, int reg, Attr *a)
 	}
 }
 
+/* a float as a half (round to nearest; big values to the largest, tiny ones to zero, NaN to zero) */
+static inline uint32_t half_of(float f)
+{
+	if (!(f == f))
+		return 0;
+	uint32_t u;
+	memcpy(&u, &f, 4);
+	uint32_t sign = (u >> 16) & 0x8000u;
+	int e = (int)((u >> 23) & 0xFFu) - 127 + 15;
+	uint32_t m = u & 0x7FFFFFu;
+	if (e >= 31)
+		return sign | 0x7BFFu;
+	if (e <= 0)
+		return sign;
+	uint32_t h = sign | (uint32_t)e << 10 | m >> 13;
+	if (m & 0x1000u)
+		++h; /* (a carry into the exponent is right) */
+	return h & 0xFFFFu;
+}
+
+/* -1..1 as a signed normalized byte */
+static inline uint32_t snorm8_of(float f)
+{
+	f = f > 1.f ? 1.f : f < -1.f ? -1.f : (f == f ? f : 0.f);
+	int v = (int)lrintf(f * 127.f);
+	return (uint32_t)(uint8_t)(int8_t)v;
+}
+
 static inline uint32_t fbits(float f)
 {
 	uint32_t u;
@@ -2721,19 +2749,21 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 					c[k] *= 1.f / 128.f;
 				c[3] *= 1.f / 255.f; /* rgb / 128, alpha / 255, as most of the game's programs read input.color */
 			}
-			o[0] = fbits(p[0]), o[1] = fbits(p[1]), o[2] = fbits(p[2]), o[3] = fbits(p[3]);
-			o[4] = fbits(c[0]), o[5] = fbits(c[1]), o[6] = fbits(c[2]), o[7] = fbits(c[3]);
+			/* 40 bytes (gxm_gpu.h): w the first bone's weight when skinned (it is p[3] then), colour as halves, bones and
+			 * normal as bytes */
+			o[0] = fbits(p[0]), o[1] = fbits(p[1]), o[2] = fbits(p[2]), o[3] = fbits(bone.ok ? w : p[3]);
+			o[4] = half_of(c[0]) | half_of(c[1]) << 16;
+			o[5] = half_of(c[2]) | half_of(c[3]) << 16;
 			amin = c[3] < amin ? c[3] : amin;
-			o[8] = fbits(t[0]), o[9] = fbits(t[1]);
+			o[6] = fbits(t[0]), o[7] = fbits(t[1]);
 			uint32_t b0 = (uint32_t)bi[0] & 15u, b1 = (uint32_t)bi[1] & 15u;
-			o[10] = fbits((float)b0), o[11] = fbits((float)b1);
+			o[8] = b0 | b1 << 8;
 			top_bone = b0 > top_bone ? b0 : top_bone;
 			top_bone = b1 > top_bone ? b1 : top_bone;
-			o[12] = fbits(w);
 			float nv[4] = {0, 0, 1, 0};
 			if (nrm.ok)
 				read_attr(&nrm, v, nv);
-			o[13] = fbits(nv[0]), o[14] = fbits(nv[1]), o[15] = fbits(nv[2]);
+			o[9] = snorm8_of(nv[0]) | snorm8_of(nv[1]) << 8 | snorm8_of(nv[2]) << 16;
 		}
 		vb->user = n;
 		vb->bones = top_bone + 1u;

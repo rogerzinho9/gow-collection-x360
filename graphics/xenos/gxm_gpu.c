@@ -95,10 +95,10 @@ static const XsdkVertexElement g_layout[] = {
 enum { VERTEX_BYTES = 28 };
 static const XsdkVertexElement g_mesh_layout[] = {
 	{.usage = XSDK_USAGE_POSITION, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 0},
-	{.usage = XSDK_USAGE_COLOR, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 16},
-	{.usage = XSDK_USAGE_TEXCOORD, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 32},
-	{.usage = XSDK_USAGE_TEXCOORD, .usage_index = 1, .format = XSDK_VERTEX_FLOAT3, .offset_bytes = 40},
-	{.usage = XSDK_USAGE_TEXCOORD, .usage_index = 2, .format = XSDK_VERTEX_FLOAT3, .offset_bytes = 52},
+	{.usage = XSDK_USAGE_COLOR, .format = XSDK_VERTEX_HALF4, .offset_bytes = 16},
+	{.usage = XSDK_USAGE_TEXCOORD, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 24},
+	{.usage = XSDK_USAGE_TEXCOORD, .usage_index = 1, .format = XSDK_VERTEX_UBYTE4, .offset_bytes = 32},
+	{.usage = XSDK_USAGE_TEXCOORD, .usage_index = 2, .format = XSDK_VERTEX_BYTE4N, .offset_bytes = 36},
 };
 
 /* ---- the texture pool: one block of GPU memory, in 4 KiB pages ---- */
