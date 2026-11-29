@@ -126,11 +126,21 @@ static void mx_lock(Obj *o, uint32_t n)
 {
 	uint32_t me = mutex_self();
 	pthread_mutex_lock(&g_mx);
+	bool blocked = false;
+	if (o->mcount && o->mowner != me) {
+		/* held by another: this thread blocks (a FIOS thread gives its turn back, taking it again after) */
+		blocked = true;
+		pthread_mutex_unlock(&g_mx);
+		gow_hle_block_begin();
+		pthread_mutex_lock(&g_mx);
+	}
 	while (o->mcount && o->mowner != me)
 		pthread_cond_wait(&o->cond, &g_mx);
 	o->mowner = me;
 	o->mcount += n;
 	pthread_mutex_unlock(&g_mx);
+	if (blocked)
+		gow_hle_block_end();
 }
 
 static bool mx_trylock(Obj *o, uint32_t n)
@@ -338,6 +348,7 @@ static void h_wait_lwcond(Cpu *c)
 		return;
 	}
 	uint32_t me = mutex_self();
+	gow_hle_block_begin();
 	pthread_mutex_lock(&g_mx);
 	/* the mutex let go (however often it was locked), the condition waited for, the mutex taken back as it was */
 	uint32_t held = m->mowner == me ? m->mcount : 1u;
@@ -364,6 +375,7 @@ static void h_wait_lwcond(Cpu *c)
 	m->mowner = me;
 	m->mcount = held ? held : 1u;
 	pthread_mutex_unlock(&g_mx);
+	gow_hle_block_end();
 	RET(r ? SCE_KERNEL_ERROR_WAIT_TIMEOUT : 0);
 }
 
@@ -512,6 +524,28 @@ static void h_free_memblock(Cpu *c)
 /* ---- threads ---- */
 static __thread Obj *t_self;
 
+/* ---- the Vita's scheduling, for FIOS ----
+ * The Vita doesn't preempt a thread for another of its priority: FIOS's threads (SceFiosCallback, SceFiosIO, ...) take
+ * its locks in orders that would deadlock if two of them ran at once, and on the Vita they never do. On the console
+ * they did (SceFiosCallback held SceFiosChunk and waited for a SceFiosScheduler that SceFiosIO held, waiting for
+ * SceFiosChunk: the game stopped before its first frame). They run one at a time here: each holds g_fios_turn while it
+ * runs and lets it go only where it blocks (a lock taken by another, a condition, a sleep, a file read, a wait). */
+static pthread_mutex_t g_fios_turn = PTHREAD_MUTEX_INITIALIZER;
+static __thread bool t_fios;
+static __thread int t_fios_out; /* nested blocks: the turn is given back once */
+
+void gow_hle_block_begin(void)
+{
+	if (t_fios && t_fios_out++ == 0)
+		pthread_mutex_unlock(&g_fios_turn);
+}
+
+void gow_hle_block_end(void)
+{
+	if (t_fios && --t_fios_out == 0)
+		pthread_mutex_lock(&g_fios_turn);
+}
+
 /* the calling thread's name (the game's), for traces */
 const char *gow_hle_thread_name(void) { return t_self ? t_self->name : "main"; }
 static __thread uint32_t t_tls_keys; /* guest area for sceKernelGetTLSAddr */
@@ -529,6 +563,10 @@ static void *thread_main(void *arg)
 		xsdk_thread_move(hw);
 	}
 #endif
+	if (!strncmp(o->name, "SceFios", 7)) {
+		t_fios = true;
+		pthread_mutex_lock(&g_fios_turn);
+	}
 	recomp_tpidruro = gow_vita_tls_block();
 	Cpu c;
 	memset(&c, 0, sizeof c);
@@ -550,6 +588,11 @@ static void *thread_main(void *arg)
 		xsdk_log_write("vita: thread %s stopped: %s", o->name, gow_vita_stop_reason());
 	}
 	*gow_vita_unwind_slot() = 0;
+	if (t_fios) {
+		t_fios = false;
+		if (!t_fios_out)
+			pthread_mutex_unlock(&g_fios_turn);
+	}
 	/* the thread's own guest memory goes back to the heap */
 	gow_vita_tls_free(recomp_tpidruro);
 	recomp_tpidruro = 0;
@@ -648,8 +691,16 @@ static void h_wait_thread_end(Cpu *c)
 		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
 		return;
 	}
-	while (!o->finished)
-		pthread_cond_wait(&o->ended, &g_lock);
+	if (!o->finished) {
+		pthread_mutex_unlock(&g_lock);
+		gow_hle_block_begin();
+		pthread_mutex_lock(&g_lock);
+		while (!o->finished)
+			pthread_cond_wait(&o->ended, &g_lock);
+		pthread_mutex_unlock(&g_lock);
+		gow_hle_block_end();
+		pthread_mutex_lock(&g_lock);
+	}
 	uint32_t status = o->exit_status;
 	pthread_mutex_unlock(&g_lock);
 	if (A1)
@@ -699,12 +750,14 @@ static void h_exit_delete_thread(Cpu *c)
 static void h_delay_thread(Cpu *c)
 {
 	uint32_t us = A0;
+	gow_hle_block_begin();
 #if defined(__PPC__) || defined(__powerpc__)
 	xsdk_thread_sleep(us >= 1000u ? us / 1000u : (us ? 1u : 0u));
 #else
 	struct timespec ts = {us / 1000000u, (long)(us % 1000000u) * 1000};
 	nanosleep(&ts, 0);
 #endif
+	gow_hle_block_end();
 	RET(0);
 }
 
