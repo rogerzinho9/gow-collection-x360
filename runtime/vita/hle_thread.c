@@ -400,7 +400,14 @@ static void h_alloc_memblock(Cpu *c)
 	uint32_t type = A1, size = A2;
 	/* CDRAM and physically contiguous blocks are 256 KiB aligned on the Vita; user RW 4 KiB */
 	uint32_t align = (type == 0x09408060u || type == 0x0C80D060u) ? 0x40000u : 0x1000u;
-	uint32_t base = gow_guest_alloc(size, align);
+	/* what the game reserves and what it uses differ: GoW's graphics blocks (75, 46, 16 MB) were touched 5, 4 and 0 MB
+	 * deep through the menu and the first level. The console commits physical memory for every committed page, and
+	 * committing them whole left it 12 MB (the menu never drew). Blocks over 8 MB but libc's heap get 40% committed,
+	 * the rest reserved. */
+	uint32_t commit = size;
+	if (size > (8u << 20) && strcmp(name, "SceLibcMalloc"))
+		commit = (size / 5u * 2u + 0xFFFFu) & ~0xFFFFu;
+	uint32_t base = gow_guest_alloc_ex(size, align, commit);
 	if (!base) {
 		xsdk_log_write("vita: sceKernelAllocMemBlock(%s, 0x%08X, %u KiB) failed: guest heap full", name,
 			(unsigned)type, (unsigned)(size >> 10));
@@ -412,9 +419,35 @@ static void h_alloc_memblock(Cpu *c)
 	o->base = base;
 	o->size = size;
 	pthread_mutex_unlock(&g_lock);
-	xsdk_log_write("vita: memblock %-24s type 0x%08X %7u KiB at 0x%08X (uid 0x%08X)", name, (unsigned)type,
-		(unsigned)(size >> 10), (unsigned)base, (unsigned)o->uid);
+	xsdk_log_write("vita: memblock %-24s type 0x%08X %7u KiB at 0x%08X (uid 0x%08X), %u KiB committed", name, (unsigned)type,
+		(unsigned)(size >> 10), (unsigned)base, (unsigned)o->uid, (unsigned)(commit >> 10));
 	RET(o->uid);
+}
+
+/* how much of each large memory block the game has touched: its last page holding anything but zeros (fresh pages
+ * are zero); the console commits what the game reserves, and the reservations outgrow its memory */
+void gow_hle_memblock_usage(void)
+{
+	uint32_t total = 0, used_total = 0;
+	for (int i = 0; i < MAX_OBJS; ++i) {
+		Obj *o = &g_objs[i];
+		if (o->kind != OBJ_MEMBLOCK || o->size < (1u << 20))
+			continue;
+		uint32_t used = 0;
+		for (uint32_t off = o->size & ~0xFFFu; off > 0 && !used; off -= 0x1000u) {
+			uint32_t page = o->base + off - 0x1000u;
+			for (uint32_t w = 0; w < 0x1000u; w += 64u)
+				if (RD32(page + w) | RD32(page + w + 16u) | RD32(page + w + 32u) | RD32(page + w + 48u)) {
+					used = off;
+					break;
+				}
+		}
+		total += o->size >> 10;
+		used_total += used >> 10;
+		xsdk_log_write("vita: memblock %-16s %7u KiB, touched up to %7u KiB", o->name, (unsigned)(o->size >> 10),
+			(unsigned)(used >> 10));
+	}
+	xsdk_log_write("vita: memblocks over 1 MiB: %u KiB, touched %u KiB", (unsigned)total, (unsigned)used_total);
 }
 
 static void h_get_memblock_base(Cpu *c)

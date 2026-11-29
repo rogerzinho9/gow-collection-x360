@@ -747,6 +747,10 @@ static void h_display_queue_add(Cpu *c)
 	}
 #endif
 	uint64_t shown = ++g_frames_shown;
+	if (shown % 900u == 450u) {
+		extern void gow_hle_memblock_usage(void);
+		gow_hle_memblock_usage();
+	}
 	static uint64_t last_us;
 	uint64_t us = gow_hle_now_us();
 	static uint64_t last_shown;
