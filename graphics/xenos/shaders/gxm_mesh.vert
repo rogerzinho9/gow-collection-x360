@@ -60,7 +60,9 @@ void main()
 		/* light[7].w: 1 with input.vertexcolor; 0.5 without (those programs compute M (diffuse + A / 2)) */
 		col = vec4(min(u.light[5].rgb * (2.0 * diffuse + u.light[4].rgb) * (a_color.rgb * u.light[7].w) + u.light[6].rgb, vec3(2.0)),
 			min(a_color.a * u.light[7].x + u.light[7].y, 1.0));
-		if (u.light[7].z > 0.5) {
+		if (u.light[0].w < -100.0) /* diagnostics: the normal as a colour */
+			col = vec4(nn * 0.5 + 0.5, 0.0); /* (alpha 0: the gloss pixel shader adds it) */
+		else if (u.light[7].z > 0.5) {
 			/* with input.vertexcolor the alpha is the specular: min(1, (A.w M.w + M.w / 4 (C0.w max(n.H0 s + 1 - s, 0)
 			 * + C1.w max(n.H1 s + 1 - s, 0))) c.a + E.w), H the half vectors to a viewer down z, s g_specular.x */
 			vec3 h0 = normalize(u.light[0].xyz + vec3(0.0, 0.0, 1.0));
