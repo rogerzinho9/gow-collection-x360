@@ -5,6 +5,7 @@
  * pthread object for it in a table. */
 #include "vita_runtime.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -188,7 +189,13 @@ static void mx_release_locked(Obj *o)
  * SceFiosScheduler and waited for the SceFiosChunk the main thread held; let go free, SceFiosCallback, which had the
  * turn, took SceFiosChunk and then waited for SceFiosScheduler. Handed over always, SceFiosIO let SceFiosChunk go to
  * SceFiosCallback, took SceFiosScheduler and wanted SceFiosChunk back. */
-static void mx_lock(Obj *o, uint32_t n)
+static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline);
+static void mx_lock(Obj *o, uint32_t n) { mx_lock_until(o, n, 0); }
+
+/* mx_lock, giving up at deadline (absolute, CLOCK_REALTIME; NULL never): false then, the lock not taken. FIOS locks
+ * SceFiosChunk with a timeout while holding SceFiosScheduler, and backs off when it runs out: waiting for ever there,
+ * SceFiosIO and SceFiosCallback waited for each other (the boot's deadlock) */
+static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 {
 	uint32_t me = mutex_self();
 	pthread_mutex_lock(&g_mx);
@@ -208,7 +215,7 @@ static void mx_lock(Obj *o, uint32_t n)
 		pthread_mutex_unlock(&g_mx);
 		gow_hle_block_begin_for(owner); /* the owner runs next and lets it go */
 		pthread_mutex_lock(&g_mx);
-		bool have_turn = false;
+		bool have_turn = false, timed_out = false;
 		for (;;) {
 			if (o->mowner == me) {
 				t_held++; /* handed over, with its count */
@@ -224,7 +231,14 @@ static void mx_lock(Obj *o, uint32_t n)
 					t_held++;
 					break;
 				}
-				pthread_cond_wait(&o->cond, &g_mx);
+				if (deadline && pthread_cond_timedwait(&o->cond, &g_mx, deadline) == ETIMEDOUT && o->mowner != me) {
+					if (queued)
+						mx_dequeue(o, me);
+					timed_out = true;
+					break;
+				}
+				if (!deadline)
+					pthread_cond_wait(&o->cond, &g_mx);
 				continue;
 			}
 			if (!o->mcount) {
@@ -252,12 +266,30 @@ static void mx_lock(Obj *o, uint32_t n)
 				pthread_mutex_lock(&g_mx);
 				continue;
 			}
-			pthread_cond_wait(&o->cond, &g_mx);
+			if (deadline) {
+				if (pthread_cond_timedwait(&o->cond, &g_mx, deadline) == ETIMEDOUT && o->mowner != me && o->mcount) {
+					if (queued)
+						mx_dequeue(o, me);
+					timed_out = true;
+					break;
+				}
+			} else {
+				pthread_cond_wait(&o->cond, &g_mx);
+			}
 		}
 		if (!have_turn) {
 			pthread_mutex_unlock(&g_mx);
 			gow_hle_block_end();
 			pthread_mutex_lock(&g_mx);
+		}
+		if (timed_out) {
+			lock_note('x', o->work);
+			/* (handed over while the turn was being taken back: kept) */
+			if (o->mowner != me) {
+				pthread_mutex_unlock(&g_mx);
+				return false;
+			}
+			t_held++;
 		}
 	} else {
 		if (!o->mcount)
@@ -267,6 +299,7 @@ static void mx_lock(Obj *o, uint32_t n)
 	}
 	lock_note('L', o->work);
 	pthread_mutex_unlock(&g_mx);
+	return true;
 }
 
 static bool mx_trylock(Obj *o, uint32_t n)
@@ -355,6 +388,30 @@ static Obj *lwmutex(uint32_t work)
 	return o;
 }
 
+/* sceKernelLockLwMutex / sceKernelLockMutex (work or uid, count, timeout in microseconds or NULL): false when the
+ * timeout ran out (written back as 0) */
+static bool lock_with_timeout(Cpu *c, Obj *o)
+{
+	uint32_t n = A1 ? A1 : 1u;
+	if (!A2 || !gow_guest_range_valid(A2, 4u)) {
+		mx_lock(o, n);
+		return true;
+	}
+	uint32_t us = RD32(A2);
+	struct timespec dl;
+	clock_gettime(CLOCK_REALTIME, &dl);
+	dl.tv_sec += us / 1000000u;
+	dl.tv_nsec += (long)(us % 1000000u) * 1000;
+	if (dl.tv_nsec >= 1000000000L) {
+		dl.tv_sec++;
+		dl.tv_nsec -= 1000000000L;
+	}
+	if (mx_lock_until(o, n, &dl))
+		return true;
+	WR32(A2, 0);
+	return false;
+}
+
 static void h_lock_lwmutex(Cpu *c)
 {
 	Obj *o = lwmutex(A0);
@@ -362,8 +419,7 @@ static void h_lock_lwmutex(Cpu *c)
 		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
 		return;
 	}
-	mx_lock(o, A1 ? A1 : 1u);
-	RET(0);
+	RET(lock_with_timeout(c, o) ? 0 : 0x80028005u /* WAIT_TIMEOUT */);
 }
 
 static void h_trylock_lwmutex(Cpu *c)
@@ -436,8 +492,7 @@ static void h_lock_mutex(Cpu *c)
 		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
 		return;
 	}
-	mx_lock(o, A1 ? A1 : 1u);
-	RET(0);
+	RET(lock_with_timeout(c, o) ? 0 : 0x80028005u /* WAIT_TIMEOUT */);
 }
 
 static void h_trylock_mutex(Cpu *c)
