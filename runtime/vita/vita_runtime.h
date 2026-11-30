@@ -92,6 +92,7 @@ void gow_hle_ctrl_set_buttons(uint32_t buttons);
 /* the movie playing is skipped, as at its end (hle_io.c) */
 void gow_hle_video_skip(void);
 bool gow_hle_app0_text(const char *name, char *out, unsigned n);
+bool gow_hle_app0_path(const char *name, char *out, unsigned n);
 /* touches on the front screen and the rear panel (hle_sys.c) */
 void gow_hle_touch_set(bool front, bool rear);
 void gow_hle_ctrl_set_sticks(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry);

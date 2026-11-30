@@ -650,9 +650,11 @@ static void set_raster(int k)
 			++g_nbiased;
 		else
 			i = 15;
-		/* GXM's units (the depth's least step) and slope factor; depth here is z' = (z + 1) / 2, the slope halved */
+		/* GXM's units (the depth's least step, 2^-24 of the 24-bit depth here: Xenos's offset is a depth, as Xenia's
+		 * scaling of it by 2^24 shows) and slope factor; depth here is z' = (z + 1) / 2, the slope halved */
 		XsdkRaster r = {.cull = k == 0 ? XSDK_CULL_NONE : k == 1 ? XSDK_CULL_FRONT : XSDK_CULL_BACK,
-			.front_clockwise = true, .fill = XSDK_FILL_SOLID, .depth_bias = (float)u, .depth_bias_slope = 0.5f * (float)f};
+			.front_clockwise = true, .fill = XSDK_FILL_SOLID, .depth_bias = (float)u * (1.f / 16777216.f),
+			.depth_bias_slope = 0.5f * (float)f};
 		g_biased[i].k = k;
 		g_biased[i].factor = f;
 		g_biased[i].units = u;
@@ -728,7 +730,21 @@ static bool put_triangles(const GxmGpuVertex *v, uint32_t nv, const uint32_t *id
 	xsdk_gpu_invalidate(va, nv * VERTEX_BYTES);
 	xsdk_gpu_invalidate(ia, ni * 4u);
 	xsdk_gpu_set_vertices(0, va, nv * VERTEX_BYTES);
-	xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, ia, ni, true);
+	/* in pieces of at most 65535 indices (xsdk's limit for a draw; a batch of the CPU path's went past it, and the
+	 * assertion ended the game) */
+	for (uint32_t off = 0; off + 3u <= ni;) {
+		uint32_t k = ni - off > 65535u / 3u * 3u ? 65535u / 3u * 3u : (ni - off) / 3u * 3u;
+		uint32_t at = ia + off * 4u;
+		if (!k || k > 65535u || (at & 3u)) {
+			static unsigned said;
+			if (said++ < 8u)
+				xsdk_log_write("gow: GPU: a CPU-path draw left out: %u indices at %08X (%u of %u, %u vertices)", (unsigned)k,
+					(unsigned)at, (unsigned)off, (unsigned)ni, (unsigned)nv);
+			break;
+		}
+		xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, at, k, true);
+		off += k;
+	}
 	if (!g_set.valid)
 		g_set.raster = 0; /* the target's: none */
 	g_set.valid = true;
@@ -1554,4 +1570,326 @@ void gxm_gpu_draw_mesh(const GxmGpuMesh *m)
 	g_tris += n / 3u;
 	g_ns_draw += now_ns() - t0;
 	gxm_gpu_unlock();
+}
+
+/* ---- the game's own shaders (gxm_gpu.h): its programs as the Android port translated them, compiled for Xenos ----
+ * The pack (tools/build_shader_pack.py): "GXSP", version 1, count, then {u64 hash, u32 offset, u32 size} sorted by
+ * hash; each shader: stage (0 vertex, 1 pixel), the container's size and the container, its literal constants
+ * {register, 4 floats}, its resources {kind (0 block, 1 sampler), set, binding, register, registers}. Block set 0
+ * binding 0 is the default uniform buffer (word n in register + n / 4), binding 1 the viewport (tools/spv2glsl.py);
+ * sampler binding n the texture unit n. Shaders are read from the file as programs are first drawn. */
+#include <stdio.h>
+
+typedef struct {
+	uint64_t hash;
+	uint32_t off, size;
+} PackEntry;
+static FILE *g_pack;
+static PackEntry *g_pack_index;
+static uint32_t g_pack_count;
+
+enum { NATIVE_SLOTS = 4096, NATIVE_LAYOUTS = 8 };
+struct GxmGpuShader {
+	uint64_t hash;
+	bool used, ok;
+	uint32_t stage;
+	uint32_t *blob;
+	const uint32_t *container;
+	uint32_t container_bytes;
+	uint32_t nlit;
+	const uint8_t *lit; /* {u32 register, 4 floats} each, in the blob (little-endian) */
+	int ureg, uregs, xreg;
+	int sreg[4];
+	XsdkShader ps; /* a pixel shader's */
+	struct {
+		uint32_t key;
+		XsdkShader sh;
+		bool ok;
+	} lay[NATIVE_LAYOUTS];
+	uint32_t nlay;
+};
+static GxmGpuShader g_native[NATIVE_SLOTS];
+
+static uint32_t le32_at(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static float lef_at(const uint8_t *p)
+{
+	uint32_t u = le32_at(p);
+	float f;
+	memcpy(&f, &u, 4);
+	return f;
+}
+
+bool gxm_gpu_shader_pack_open(const char *path)
+{
+	if (g_pack)
+		return true;
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return false;
+	uint8_t h[12];
+	if (fread(h, 1, 12, f) != 12 || memcmp(h, "GXSP", 4) || le32_at(h + 4) != 1u) {
+		fclose(f);
+		return false;
+	}
+	uint32_t n = le32_at(h + 8);
+	PackEntry *ix = n ? malloc(sizeof *ix * n) : 0;
+	uint8_t *raw = n ? malloc(16u * n) : 0;
+	if (!ix || !raw || fread(raw, 16, n, f) != n) {
+		free(ix);
+		free(raw);
+		fclose(f);
+		return false;
+	}
+	for (uint32_t i = 0; i < n; ++i) {
+		ix[i].hash = (uint64_t)le32_at(raw + 16u * i) | (uint64_t)le32_at(raw + 16u * i + 4) << 32;
+		ix[i].off = le32_at(raw + 16u * i + 8);
+		ix[i].size = le32_at(raw + 16u * i + 12);
+	}
+	free(raw);
+	g_pack = f;
+	g_pack_index = ix;
+	g_pack_count = n;
+	xsdk_log_write("gow: GPU: the game's shaders: %u in %s", (unsigned)n, path);
+	return true;
+}
+
+static bool native_load(GxmGpuShader *s)
+{
+	uint32_t lo = 0, hi = g_pack_count;
+	while (lo < hi) {
+		uint32_t mid = (lo + hi) / 2u;
+		if (g_pack_index[mid].hash < s->hash)
+			lo = mid + 1u;
+		else
+			hi = mid;
+	}
+	if (lo >= g_pack_count || g_pack_index[lo].hash != s->hash)
+		return false;
+	uint32_t size = g_pack_index[lo].size;
+	uint8_t *b = malloc((size + 3u) & ~3u);
+	if (!b)
+		return false;
+	if (fseek(g_pack, (long)g_pack_index[lo].off, SEEK_SET) != 0 || fread(b, 1, size, g_pack) != size || size < 12u) {
+		free(b);
+		return false;
+	}
+	s->blob = (uint32_t *)b;
+	s->stage = le32_at(b);
+	uint32_t cb = le32_at(b + 4), o = 8u + cb;
+	if (o + 8u > size) {
+		free(b);
+		return false;
+	}
+	/* the container as words in the host's order (xsdk_shader_load reads it as such): xost writes it big-endian */
+	uint32_t *cont = malloc((cb + 3u) & ~3u);
+	if (!cont) {
+		free(b);
+		return false;
+	}
+	for (uint32_t i = 0; i < cb / 4u; ++i)
+		cont[i] = (uint32_t)b[8u + 4u * i] << 24 | (uint32_t)b[9u + 4u * i] << 16 | (uint32_t)b[10u + 4u * i] << 8 |
+			b[11u + 4u * i];
+	s->container = cont;
+	s->container_bytes = cb;
+	s->nlit = le32_at(b + o);
+	s->lit = b + o + 4u;
+	o += 4u + 20u * s->nlit;
+	uint32_t nres = o + 4u <= size ? le32_at(b + o) : 0u;
+	o += 4u;
+	s->ureg = s->xreg = -1;
+	s->uregs = 0;
+	for (int k = 0; k < 4; ++k)
+		s->sreg[k] = -1;
+	for (uint32_t i = 0; i < nres && o + 20u <= size; ++i, o += 20u) {
+		uint32_t kind = le32_at(b + o), set = le32_at(b + o + 4), binding = le32_at(b + o + 8);
+		uint32_t reg = le32_at(b + o + 12), regs = le32_at(b + o + 16);
+		if (kind == 0u && set == 0u && binding == 0u) {
+			s->ureg = (int)reg;
+			s->uregs = (int)regs;
+		} else if (kind == 0u && set == 0u && binding == 1u) {
+			s->xreg = (int)reg;
+		} else if (kind == 1u && binding < 4u) {
+			s->sreg[binding] = (int)reg;
+		}
+	}
+	if (s->stage == 1u && !NT_SUCCESS(xsdk_shader_load(&s->ps, s->container, s->container_bytes)))
+		return false;
+	return true;
+}
+
+const GxmGpuShader *gxm_gpu_shader(uint64_t hash)
+{
+	if (!g_pack || !hash)
+		return 0;
+	gxm_gpu_lock();
+	uint32_t i = (uint32_t)(hash ^ hash >> 29) & (NATIVE_SLOTS - 1u);
+	while (g_native[i].used && g_native[i].hash != hash)
+		i = (i + 1u) & (NATIVE_SLOTS - 1u);
+	GxmGpuShader *s = &g_native[i];
+	if (!s->used) {
+		s->used = true;
+		s->hash = hash;
+		s->ok = native_load(s);
+		static unsigned said;
+		if (said++ < 40u)
+			xsdk_log_write("gow: GPU: the game's shader %016llx: %s", (unsigned long long)hash, s->ok ? "loaded" : "not in the pack");
+	}
+	gxm_gpu_unlock();
+	return s->ok ? s : 0;
+}
+
+uint32_t gxm_gpu_shader_uniform_regs(const GxmGpuShader *s) { return s && s->uregs > 0 ? (uint32_t)s->uregs : 0u; }
+bool gxm_gpu_shader_samples(const GxmGpuShader *s, unsigned unit) { return s && unit < 4u && s->sreg[unit] >= 0; }
+
+/* a vertex shader patched for a layout: one copy for each layout it's drawn with (patching one the GPU may run isn't
+ * allowed) */
+static XsdkShader *native_vs(GxmGpuShader *s, const GxmGpuNative *n)
+{
+	uint32_t key = 2166136261u;
+	for (uint32_t i = 0; i < n->nattrs; ++i) {
+		const GxmGpuAttr *a = &n->attrs[i];
+		uint32_t v[5] = {a->usage, a->usage_index, a->format, a->stream, a->offset};
+		for (int k = 0; k < 5; ++k)
+			key = (key ^ v[k]) * 16777619u;
+	}
+	for (uint32_t i = 0; i < n->nstreams; ++i)
+		key = (key ^ n->strides[i]) * 16777619u;
+	for (uint32_t i = 0; i < s->nlay; ++i)
+		if (s->lay[i].key == key)
+			return s->lay[i].ok ? &s->lay[i].sh : 0;
+	if (s->nlay >= NATIVE_LAYOUTS)
+		return 0;
+	uint32_t i = s->nlay++;
+	s->lay[i].key = key;
+	s->lay[i].ok = false;
+	if (!NT_SUCCESS(xsdk_shader_load(&s->lay[i].sh, s->container, s->container_bytes)))
+		return 0;
+	XsdkVertexElement el[16];
+	memset(el, 0, sizeof el);
+	for (uint32_t k = 0; k < n->nattrs; ++k) {
+		el[k].usage = n->attrs[k].usage;
+		el[k].usage_index = n->attrs[k].usage_index;
+		el[k].format = n->attrs[k].format;
+		el[k].stream = n->attrs[k].stream;
+		el[k].offset_bytes = n->attrs[k].offset;
+	}
+	uint32_t strides[XSDK_VERTEX_STREAMS];
+	memset(strides, 0, sizeof strides);
+	for (uint32_t k = 0; k < n->nstreams; ++k)
+		strides[k] = n->strides[k];
+	NTSTATUS st = xsdk_shader_set_vertex_layout(&s->lay[i].sh, el, n->nattrs, strides);
+	if (!NT_SUCCESS(st)) {
+		static unsigned said;
+		if (said++ < 12u)
+			xsdk_log_write("gow: GPU: shader %016llx refused its vertex layout (%08X)", (unsigned long long)s->hash, (unsigned)st);
+		return 0;
+	}
+	s->lay[i].ok = true;
+	return &s->lay[i].sh;
+}
+
+static void native_literals(const GxmGpuShader *s, bool pixel)
+{
+	for (uint32_t i = 0; i < s->nlit; ++i) {
+		const uint8_t *p = s->lit + 20u * i;
+		float v[4] = {lef_at(p + 4), lef_at(p + 8), lef_at(p + 12), lef_at(p + 16)};
+		if (pixel)
+			xsdk_gpu_set_pixel_constants(le32_at(p), v, 1);
+		else
+			xsdk_gpu_set_vertex_constants(le32_at(p), v, 1);
+	}
+}
+
+bool gxm_gpu_draw_native(const GxmGpuNative *n)
+{
+	if (!g_ready || !n->vs || !n->ps || !n->indices || n->index_count < 3u || n->vs->stage != 0u || n->ps->stage != 1u)
+		return false;
+	gxm_gpu_lock();
+	uint64_t t0 = now_ns();
+	if (!g_cur) {
+		gxm_gpu_unlock();
+		return false;
+	}
+	/* textures: a render target's is left to the emulated path (it scales its coordinates: the target's texture is
+	 * larger than the surface) */
+	const XsdkTexture *tx[4] = {0, 0, 0, 0};
+	for (unsigned u = 0; u < 4u; ++u) {
+		if (n->ps->sreg[u] < 0)
+			continue;
+		if (n->tex[u][0] && rt_of(n->tex[u][0])) {
+			gxm_gpu_unlock();
+			return false;
+		}
+		tx[u] = n->tex[u][0] ? texture_of(n->tex[u], n->palette[u]) : &g_white;
+	}
+	XsdkShader *vs = native_vs((GxmGpuShader *)n->vs, n);
+	if (!vs) {
+		gxm_gpu_unlock();
+		return false;
+	}
+	++g_meshes;
+	++g_draw_seq;
+	g_bias_factor = n->st.bias_factor;
+	g_bias_units = n->st.bias_units;
+	uint32_t mask = n->st.depth_only ? 0u : n->st.blend ? xmask(n->st.blend_info & 0xFu) : XSDK_WRITE_ALL;
+	set_blend(n->st.blend, n->st.blend_info, mask);
+	set_depth(n->st.depth_test, n->st.depth_func, n->st.depth_write);
+	set_scissor(n->st.clip_x0, n->st.clip_y0, n->st.clip_x1, n->st.clip_y1);
+	set_raster(n->cull == 1 ? 1 : n->cull == 2 ? 2 : 0);
+	xsdk_gpu_set_shaders(vs, &((GxmGpuShader *)n->ps)->ps);
+	native_literals(n->vs, false);
+	native_literals(n->ps, true);
+	if (n->vs->ureg >= 0 && n->vs->uregs > 0 && n->vu)
+		xsdk_gpu_set_vertex_constants((uint32_t)n->vs->ureg, n->vu, (uint32_t)n->vs->uregs);
+	if (n->ps->ureg >= 0 && n->ps->uregs > 0 && n->fu)
+		xsdk_gpu_set_pixel_constants((uint32_t)n->ps->ureg, n->fu, (uint32_t)n->ps->uregs);
+	if (n->vs->xreg >= 0) {
+		/* the viewport to clip space for this target, as gxm_gpu_draw_mesh's */
+		float aw = (float)g_cur->aw, ah = (float)g_cur->ah, c[8];
+		c[0] = 2.f * n->vp[0] / aw;
+		c[1] = 2.f * (n->vp[1] - 0.5f) / aw - 1.f;
+		c[2] = -2.f * n->vp[2] / ah;
+		c[3] = 1.f - 2.f * (n->vp[3] - 0.5f) / ah;
+		c[4] = 0.5f * n->vp[4];
+		c[5] = 0.5f * (n->vp[5] + 1.f);
+		c[6] = c[7] = 0.f;
+		xsdk_gpu_set_vertex_constants((uint32_t)n->vs->xreg, c, 2);
+	}
+	for (unsigned u = 0; u < 4u; ++u)
+		if (n->ps->sreg[u] >= 0)
+			xsdk_gpu_set_texture((uint32_t)n->ps->sreg[u], tx[u], &g_sampler[n->clamp[u] ? 1 : 0]);
+	for (uint32_t k = 0; k < n->nstreams; ++k)
+		xsdk_gpu_set_vertices(k, n->streams[k]->gpu, n->streams[k]->bytes);
+	uint32_t cnt = n->index_count, ia = n->indices->gpu;
+	switch (n->prim) {
+	case 0:
+		for (uint32_t off = 0; off + 3u <= cnt;) {
+			uint32_t k = cnt - off > 65535u / 3u * 3u ? 65535u / 3u * 3u : (cnt - off) / 3u * 3u;
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, ia + off * 4u, k, true);
+			off += k;
+		}
+		break;
+	case 3:
+		for (uint32_t off = 0; off + 2u < cnt;) {
+			uint32_t k = cnt - off > 65534u ? 65534u : cnt - off;
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_STRIP, ia + off * 4u, k, true);
+			if (off + k >= cnt)
+				break;
+			off += k - 2u;
+		}
+		break;
+	case 4:
+		if (cnt <= 65535u)
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_FAN, ia, cnt, true);
+		break;
+	default:
+		break;
+	}
+	/* the emulated path's shaders and constants are set again by its next draw */
+	state_reset();
+	g_bias_factor = g_bias_units = 0;
+	g_tris += cnt / 3u;
+	g_ns_draw += now_ns() - t0;
+	gxm_gpu_unlock();
+	return true;
 }
