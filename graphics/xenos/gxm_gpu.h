@@ -174,5 +174,18 @@ bool gxm_soft_decode_yuv(const uint32_t y[4], const uint32_t cr[4], const uint32
 void gxm_soft_button_image(int button, uint32_t *rgba, int size);
 /* from gxm_soft.c: its time per frame, by step */
 void gxm_soft_stats(char *out, unsigned size, double frames);
+/* from gxm_soft.c: the debug tool's modes (each a gpu_debug value with a name), the one picked on the pad, and the
+ * draw path's counters for the overlay */
+int gxm_soft_debug_mode_count(void);
+int gxm_soft_debug_mode(void);
+const char *gxm_soft_debug_mode_name(int i);
+void gxm_soft_debug_select(int i);
+void gxm_soft_counters(uint64_t *draw_ns, uint64_t *draws, uint64_t *native);
+
+/* ---- the debug tool on the console (platform/xbox360/adaptation.c's pad: Back + LB shows it, Back + RB / Back + X the
+ * next / previous mode): frame rate and times, where a frame's time goes, the draws, the mode; a line a second in the
+ * log while it shows ---- */
+void gxm_gpu_overlay_toggle(void);
+void gxm_gpu_overlay_mode_step(int step);
 
 #endif

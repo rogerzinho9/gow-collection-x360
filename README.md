@@ -72,11 +72,29 @@ God Of War Collection/
   System.psarc
   exec/            dados dos jogos (do Vita)
   movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
+  debug_overlay.txt  (opcional) o painel de depuração desde o início
   shaders_x360.pack  os shaders do próprio jogo para o Xenos (tools/build_shader_pack.py): sem ele, os modelos usam
                    os shaders aproximados do port
 ```
 
 O jogo grava `default.log` (ou `gow2.log`) na mesma pasta, com a memória livre e o que deu errado, se algo der.
+
+### Ferramenta de depuração (gráficos e fps)
+
+Um painel por cima do jogo com FPS, tempo do quadro (médio, mínimo e máximo), quanto dele é do jogo na CPU e quanto do
+caminho de desenho, o envio à GPU, as malhas (e quantas usam os shaders do jogo), os desenhos 2D, os triângulos e o
+modo de depuração.
+
+| Controle | O quê |
+|---|---|
+| Back + LB | mostra / esconde o painel (`debug_overlay.txt` ao lado do XEX: aparece desde o início) |
+| Back + RB | próximo modo |
+| Back + X | modo anterior |
+
+Modos: normal; shaders do jogo desligados; neblina desligada; nada desenhado (o limite da CPU do jogo); normais como
+cor; sem mipmaps; sem desenhos aditivos; sem segundas passadas; tudo pelo caminho de CPU; magenta onde a superfície foi
+restaurada; modelos com textura branca; luz plana. Com o painel visível, cada segundo vai uma linha com os números para
+o `default.log` / `gow2.log`, e cada troca de modo também: dá para comparar os modos no console e trazer o log.
 
 ## Build
 

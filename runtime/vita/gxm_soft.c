@@ -2094,8 +2094,53 @@ static bool fog_layer(const DrawCtx *d)
  * the CPU-transform path, 4 leave out the models' second pass (depth LESS, no write) */
 /* gpu_debug.txt beside the game's files: hex switch values, one after another for 60 frames each (logged), so one
  * recording of the screen shows each */
+/* the debug tool's modes (graphics/xenos/gxm_gpu.c's overlay, Back + RB / Back + X on the pad): each a gpu_debug value
+ * and what it shows; picked on the pad, it stands in for gpu_debug.txt */
+static const struct {
+	unsigned value;
+	const char *name;
+} k_debug_modes[] = {
+	{0u, "normal"},
+	{0xFFFFFFFDu, "shaders do jogo desligados (caminho emulado)"},
+	{0x200000u, "neblina desligada"},
+	{0xFFFFFFFFu, "nada desenhado (limite da CPU do jogo)"},
+	{0xFFFFFFFEu, "normais dos modelos iluminados como cor"},
+	{0x100000u, "sem mipmaps"},
+	{0x8u, "sem desenhos aditivos (particulas, brilhos)"},
+	{0x4u, "sem segundas passadas (profundidade LESS)"},
+	{0x2u, "tudo pelo caminho de CPU"},
+	{0x200u, "magenta onde a superficie foi restaurada"},
+	{0x8000000u, "modelos com textura branca"},
+	{0x80000u, "luz plana (so ambiente)"},
+};
+static int g_pad_mode = -1; /* -1: gpu_debug.txt decides */
+static uint64_t g_native_total; /* draws by the game's own shaders so far */
+
+int gxm_soft_debug_mode_count(void) { return (int)(sizeof k_debug_modes / sizeof k_debug_modes[0]); }
+int gxm_soft_debug_mode(void) { return g_pad_mode < 0 ? 0 : g_pad_mode; }
+const char *gxm_soft_debug_mode_name(int i)
+{
+	return i >= 0 && i < gxm_soft_debug_mode_count() ? k_debug_modes[i].name : "?";
+}
+void gxm_soft_debug_select(int i)
+{
+	int n = gxm_soft_debug_mode_count();
+	g_pad_mode = ((i % n) + n) % n;
+	xsdk_log_write("vita: debug: mode %d/%d %X: %s", g_pad_mode + 1, n, k_debug_modes[g_pad_mode].value,
+		k_debug_modes[g_pad_mode].name);
+}
+/* the draw path's time and draws so far (ns, count; reset by gxm_soft_stats every few seconds) and the game's own
+ * shaders' draws (never reset) */
+void gxm_soft_counters(uint64_t *draw_ns, uint64_t *draws, uint64_t *native);
+
 static void gpu_debug_update(void)
 {
+	if (g_pad_mode >= 0) {
+		unsigned v = k_debug_modes[g_pad_mode].value;
+		g_debug_value = v >= 0xFFFFFFFDu ? v : 0u;
+		gxm_gpu_debug = g_debug_value ? 0u : v;
+		return;
+	}
 	static int count = -1;
 	static unsigned modes[16], last = ~0u, read_at;
 	if (gxm_gpu_frame() - read_at >= 300u) {
@@ -2151,6 +2196,13 @@ static inline uint64_t tns(void)
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
+void gxm_soft_counters(uint64_t *draw_ns, uint64_t *draws, uint64_t *native)
+{
+	*draw_ns = g_t_ns[0];
+	*draws = g_t_n[0];
+	*native = g_native_total;
+}
+
 void gxm_soft_stats(char *out, unsigned size, double frames)
 {
 	snprintf(out, size, "draw %.1f ms (%.0f), idx check %.1f (%.0f) conv %.1f (%.0f), vtx check %.1f (%.0f) conv %.1f (%.0f), "
@@ -3376,6 +3428,7 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	TEND(7);
 	if (drawn) {
 		g_native_drawn++;
+		g_native_total++;
 		return true;
 	}
 	NATIVE_FAIL(99);
