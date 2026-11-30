@@ -29,7 +29,7 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Gameplay | ✅ primeira fase testada | ✅ primeira fase testada |
 | Áudio (música, vozes, efeitos) | ✅ | ✅ |
 | Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
-| Gráficos | ⚠️ remendos no rosto do Kratos no menu, texturas piscando, neblina desligada | ⚠️ igual |
+| Gráficos | ⚠️ remendos no rosto do Kratos no menu, texturas piscando | ⚠️ igual |
 | Desempenho no celular (X360 Mobile) | ⚠️ 5–11 fps no gameplay, 20+ fps em menus | ⚠️ ~7 fps |
 | Console Xbox 360 real | ❓ em teste | ❓ em teste |
 | Jogo inteiro do começo ao fim | ❌ não testado | ❌ não testado |
@@ -54,8 +54,8 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 
 - Remendos (pedaços mais claros) no rosto do Kratos no menu do GoW, em alguns quadros.
 - Texturas e letras que piscam em alguns quadros.
-- A neblina das fases está desligada: o depth resolve que ela usa derrubava a GPU do X360 Mobile depois de alguns
-  minutos. Liga com `200000` no `gpu_debug.txt`.
+- No celular (X360 Mobile), o gameplay roda a 8–10 fps limitado pelo código do jogo emulado: sem desenhar nada ele
+  chega a ~9,5 fps. O custo da renderização é só ~15% do quadro.
 - Botões PlayStation ainda aparecem em alguns tutoriais e QTEs (os que vêm da fonte do jogo).
 - Desempenho baixo no emulador do celular; no console real deve ser outro.
 
