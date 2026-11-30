@@ -2964,6 +2964,8 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 	uint32_t vgxp = RD32(vp), fgxp = RD32(fp);
 	inspect_cached(vgxp, &d.vp, false);
 	inspect_cached(fgxp, &d.fp, true);
+	if (d.fp.yuv[0] && d.fp.yuv[1] && d.fp.yuv[2])
+		gow_movie_fill(s->textures[0], s->textures[1], s->textures[2]); /* a converted movie's frame (movie.c) */
 	if (d.fp.yuv[0] && d.fp.yuv[1] && d.fp.yuv[2]) {
 		/* diagnostics: each new Bink frame's planes, hashed (the x86 build and the console's compared frame by frame:
 		 * the movies' colours drift on the console) */

@@ -25,6 +25,7 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Boot, menu da coleção e troca entre os jogos | ✅ | ✅ |
 | Menus do jogo (título, pausa, opções, Power-Up) | ✅ | ✅ (menos testado) |
 | Cutscenes (vídeos Bink) com cores corretas | ✅ | ✅ |
+| Cutscenes sem travar (vídeos convertidos para MPEG-1, `movies_x360/`) | ✅ | ✅ |
 | Gameplay | ✅ primeira fase testada | ✅ primeira fase testada |
 | Áudio (música, vozes, efeitos) | ✅ | ✅ |
 | Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
@@ -70,6 +71,7 @@ God Of War Collection/
   eboot.img gow1.img gow2.img libc.img libfios2.img
   System.psarc
   exec/            dados dos jogos (do Vita)
+  movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
 ```
 
 O jogo grava `default.log` (ou `gow2.log`) na mesma pasta, com a memória livre e o que deu errado, se algo der.
@@ -89,6 +91,17 @@ COMMON=(-G Ninja -DCMAKE_TOOLCHAIN_FILE=/home/roginho/Ports/xsdk_link/cmake/xsdk
 cmake -S . -B build-stage1 "${COMMON[@]}" -DGOW_LINK_GOW1=ON -DGOW_LINK_GOW2=OFF   # -> default.xex
 cmake -S . -B build-gow2   "${COMMON[@]}" -DGOW_LINK_GOW1=OFF -DGOW_LINK_GOW2=ON   # -> gow2.xex
 cmake --build build-stage1 && cmake --build build-gow2
+```
+
+### Cutscenes
+
+O Bink 2 recompilado decodifica uns 3 quadros por segundo no console, então as cutscenes são convertidas uma vez para
+MPEG-1 (tocadas por `runtime/vita/movie.c` com pl_mpeg; o Bink continua com o tempo e o som). A conversão usa o build
+x86 de teste (`host_test/`): o próprio Bink do jogo decodifica cada quadro e o ffmpeg codifica. São 114 vídeos, 2,1 GB,
+cerca de 4 horas com 3 em paralelo. A saída é dado do jogo: vai para o pendrive, nunca para o repositório.
+
+```sh
+tools/convert_movies.sh host_test/menu gow_recomp/img gow_decrypted movies_x360 3
 ```
 
 Os dois jogos ficam em XEXs separados porque o console dá 480 MB ao título: um XEX com os dois tinha 80 MB de

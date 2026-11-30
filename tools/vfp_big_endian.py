@@ -13,6 +13,10 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import neon_locals  # noqa: E402
+import recomp_hooks  # noqa: E402
+
 PATTERN = re.compile(r"\.(s|f)\[(\d+)\]")
 # element copies between d registers and temporary arrays (vmovl, vshll, vext, vector arithmetic...) and lane loads and
 # stores: memcpy takes the host's byte order, so on big-endian they go through rt.h's VFP_GETV / VFP_SETV (arrays) and
@@ -30,14 +34,32 @@ ELEM_GET = re.compile(r"memcpy\(&(\w+), (\w+) \+ k \* ([248]), \3\)")
 ELEM_SET = re.compile(r"memcpy\((\w+) \+ k \* ([248]), &(\w+), \2\)")
 
 
+# functions doing much NEON work (Bink's IDCT and motion compensation, the games' skinning and math): built at -O3,
+# which keeps more of the temporary lane arrays in registers. On the in-order Xenon each of them stored and loaded back
+# from the stack stalls (load-hit-store); -O3 for the whole game takes hours to build and does little for scalar code.
+NEON_FUNC = re.compile(r"^(void \w+\(Cpu \*c\) \{\n)(.*?^\}\n)", re.S | re.M)
+NEON_HEAVY = 20
+
+
+def hot_neon(text):
+    def mark(m):
+        if m.group(2).count("VFP_GETV") + m.group(2).count("VFP_SETV") < NEON_HEAVY:
+            return m.group(0)
+        return '__attribute__((optimize("O3"))) ' + m.group(0)
+    return NEON_FUNC.sub(mark, text)
+
+
 def convert(text):
+    # first, on the Vita's view: NEON-heavy functions keep their registers in locals (tools/neon_locals.py)
+    text = neon_locals.transform(text, lambda body: body.count("memcpy(") >= NEON_HEAVY)[0]
     text = PATTERN.sub(lambda m: ".%s[%d]" % (m.group(1), int(m.group(2)) ^ 1), text)
     text = GET.sub(r"VFP_GETV(\1, \2, \3)", text)
     text = SET.sub(r"VFP_SETV(\1, \2, \3)", text)
     text = STB.sub(r"VFP_STB(\1, \2, \3, \4)", text)
     text = LDB.sub(r"VFP_LDB(\1, \2, \3, \4)", text)
     text = ELEM_GET.sub(r"VFP_LE_GET(&\1, \2 + k * \3, \3)", text)
-    return ELEM_SET.sub(r"VFP_LE_SET(\1 + k * \2, &\3, \2)", text)
+    text = ELEM_SET.sub(r"VFP_LE_SET(\1 + k * \2, &\3, \2)", text)
+    return recomp_hooks.apply(hot_neon(text))
 
 
 def main(argv):

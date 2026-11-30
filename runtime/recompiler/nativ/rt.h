@@ -75,6 +75,8 @@ static inline const void *recomp_addr_map_find(const RecompAddrMap *m, uint32_t 
 	for (;;) { const uint32_t k = m->keys[i]; if (k == a) return m->vals[i]; if (!k) return 0; i = (i + 1) & m->mask; }
 }
 
+/* the hot helpers below are always inlined: in the recompiled functions (thousands of lines each) GCC gave up inlining
+ * them, and every guest load and store became a call (RD32 and WR32 alone took 9% of a Bink movie on the host) */
 #define G(a) ((uint8_t *)(gow_guest_slice[(uint32_t)(a) >> 24] + (uintptr_t)(uint32_t)(a)))
 /* Guest memory is little-endian (the Vita's order). On the big-endian Xenon each multi-byte access swaps; an aligned
  * one is a single load or store (lwbrx/stwbrx), a misaligned one goes byte by byte. Elsewhere (host-side tests) the
@@ -308,34 +310,52 @@ static inline float RECPS_F32(float a, float b) {
  * the like): the array's elements are the register's lanes, lane 0 in the low bits of d[k] as on the Vita. A plain
  * memcpy does that only on a little-endian host; on the big-endian Xenon tools/vfp_big_endian.py turns those memcpy
  * into these, which go by value (es: the array's element size). */
-static inline void vfp_get(void *dst, unsigned es, const uint64_t *d, unsigned n)
+static inline __attribute__((always_inline)) void vfp_get(void *dst, unsigned es, const uint64_t *d, unsigned n)
 {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	/* a whole d register at a time, read once and its lanes shifted out of a host register: lane by lane from memory
+	 * the in-order Xenon stalled on each load after the store before it (NEON code does nothing else) */
 	uint8_t *o = (uint8_t *)dst;
-	for (unsigned i = 0; i + es <= n; i += es) {
+	unsigned i = 0;
+	for (; i + 8u <= n; i += 8u) {
+		uint64_t v = d[i >> 3];
+		if (es == 1) { for (unsigned k = 0; k < 8u; ++k) o[i + k] = (uint8_t)(v >> (8u * k)); }
+		else if (es == 2) { for (unsigned k = 0; k < 4u; ++k) { uint16_t x = (uint16_t)(v >> (16u * k)); memcpy(o + i + 2u * k, &x, 2); } }
+		else if (es == 4) { uint32_t x0 = (uint32_t)v, x1 = (uint32_t)(v >> 32); memcpy(o + i, &x0, 4); memcpy(o + i + 4u, &x1, 4); }
+		else { memcpy(o + i, &v, 8); }
+	}
+	for (; i + es <= n; i += es) {
 		unsigned bit = i * 8u;
 		uint64_t v = d[bit >> 6] >> (bit & 63u);
 		if (es == 1) { o[i] = (uint8_t)v; }
 		else if (es == 2) { uint16_t x = (uint16_t)v; memcpy(o + i, &x, 2); }
-		else if (es == 4) { uint32_t x = (uint32_t)v; memcpy(o + i, &x, 4); }
-		else { memcpy(o + i, &d[bit >> 6], 8); }
+		else { uint32_t x = (uint32_t)v; memcpy(o + i, &x, 4); }
 	}
 #else
 	(void)es;
 	memcpy(dst, d, n);
 #endif
 }
-static inline void vfp_set(uint64_t *d, unsigned es, const void *src, unsigned n)
+static inline __attribute__((always_inline)) void vfp_set(uint64_t *d, unsigned es, const void *src, unsigned n)
 {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	/* a whole d register built in a host register and stored once (see vfp_get); only a partial one is merged */
 	const uint8_t *in = (const uint8_t *)src;
-	for (unsigned i = 0; i + es <= n; i += es) {
+	unsigned i = 0;
+	for (; i + 8u <= n; i += 8u) {
+		uint64_t v;
+		if (es == 1) { v = 0; for (unsigned k = 0; k < 8u; ++k) v |= (uint64_t)in[i + k] << (8u * k); }
+		else if (es == 2) { v = 0; for (unsigned k = 0; k < 4u; ++k) { uint16_t t; memcpy(&t, in + i + 2u * k, 2); v |= (uint64_t)t << (16u * k); } }
+		else if (es == 4) { uint32_t t0, t1; memcpy(&t0, in + i, 4); memcpy(&t1, in + i + 4u, 4); v = (uint64_t)t0 | (uint64_t)t1 << 32; }
+		else { memcpy(&v, in + i, 8); }
+		d[i >> 3] = v;
+	}
+	for (; i + es <= n; i += es) {
 		unsigned bit = i * 8u, sh = bit & 63u;
 		uint64_t x, mask;
 		if (es == 1) { x = in[i]; mask = 0xFFull; }
 		else if (es == 2) { uint16_t t; memcpy(&t, in + i, 2); x = t; mask = 0xFFFFull; }
-		else if (es == 4) { uint32_t t; memcpy(&t, in + i, 4); x = t; mask = 0xFFFFFFFFull; }
-		else { memcpy(&d[bit >> 6], in + i, 8); continue; }
+		else { uint32_t t; memcpy(&t, in + i, 4); x = t; mask = 0xFFFFFFFFull; }
 		d[bit >> 6] = (d[bit >> 6] & ~(mask << sh)) | (x << sh);
 	}
 #else
@@ -343,6 +363,23 @@ static inline void vfp_set(uint64_t *d, unsigned es, const void *src, unsigned n
 	memcpy(d, src, n);
 #endif
 }
+/* tools/neon_locals.py: a function's d registers as uint64_t locals; single registers are their halves (s[2k] the low
+ * one of d[k], as on the Vita), floats and doubles their bits */
+static inline __attribute__((always_inline)) uint32_t VS_OF(uint64_t d, unsigned half) { return (uint32_t)(d >> (32u * half)); }
+static inline __attribute__((always_inline)) uint64_t VS_PUT(uint64_t d, unsigned half, uint32_t v)
+{
+	return half ? (d & 0xFFFFFFFFull) | (uint64_t)v << 32 : (d & 0xFFFFFFFF00000000ull) | v;
+}
+static inline __attribute__((always_inline)) float VF_OF(uint64_t d, unsigned half)
+{
+	uint32_t u = VS_OF(d, half); float f; memcpy(&f, &u, 4); return f;
+}
+static inline __attribute__((always_inline)) uint64_t VF_PUT(uint64_t d, unsigned half, float f)
+{
+	uint32_t u; memcpy(&u, &f, 4); return VS_PUT(d, half, u);
+}
+static inline __attribute__((always_inline)) double VFD_OF(uint64_t d) { double x; memcpy(&x, &d, 8); return x; }
+static inline __attribute__((always_inline)) uint64_t VFD_BITS(double x) { uint64_t d; memcpy(&d, &x, 8); return d; }
 /* bytes k.. of a d register's image (the Vita's little-endian one) to or from memory: lane stores and loads */
 static inline void vfp_store_bytes(void *dst, const uint64_t *d, unsigned k, unsigned n)
 {

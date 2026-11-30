@@ -91,7 +91,7 @@ endif()
 # Etapa 3: the Vita runtime and, with GOW_MENU_RECOMP_DIR, the menu's recompiled modules.
 target_sources(gow_collection PRIVATE
 	runtime/vita/vita_runtime.c runtime/vita/hle.c runtime/vita/hle_kernel.c runtime/vita/hle_thread.c
-	runtime/vita/hle_io.c runtime/vita/hle_sys.c runtime/vita/hle_ngs.c runtime/vita/hle_gxm.c runtime/vita/gxm_soft.c)
+	runtime/vita/hle_io.c runtime/vita/hle_sys.c runtime/vita/hle_ngs.c runtime/vita/hle_gxm.c runtime/vita/gxm_soft.c runtime/vita/movie.c)
 # ATRAC9 (NGS voices): LibAtrac9's C decoder, MIT (third_party/libatrac9/LICENSE)
 file(GLOB GOW_LIBATRAC9_SOURCES "${CMAKE_SOURCE_DIR}/third_party/libatrac9/*.c")
 target_sources(gow_collection PRIVATE ${GOW_LIBATRAC9_SOURCES})
@@ -150,15 +150,15 @@ if(GOW_MENU_RECOMP_DIR)
 	add_custom_command(OUTPUT ${GOW_MENU_OUTPUTS}
 		COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/vfp_big_endian.py" "${GOW_MENU_RECOMP_DIR}"
 			"${GOW_MENU_BE}" ${GOW_MENU_ORIGINALS}
-		DEPENDS "${CMAKE_SOURCE_DIR}/tools/vfp_big_endian.py" ${GOW_MENU_INPUTS}
+		DEPENDS "${CMAKE_SOURCE_DIR}/tools/vfp_big_endian.py" "${CMAKE_SOURCE_DIR}/tools/neon_locals.py" "${CMAKE_SOURCE_DIR}/tools/recomp_hooks.py" ${GOW_MENU_INPUTS}
 		COMMENT "Fixing the VFP register view of the menu's recompiled C for big-endian")
 	target_sources(gow_collection PRIVATE ${GOW_MENU_SOURCES})
 	set_source_files_properties(${GOW_MENU_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-O1"
 		INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/runtime/recompiler/nativ")
-	# The games get -O2 (about a tenth less code than -O1, faster on the console, at 1.6 times the compile time);
-	# the collection menu stays at -O1.
+	# The games, libc (memcpy, memset, strings: called all the time) and libfios2 (file reads) get -O2 (about a tenth
+	# less code than -O1, faster on the console, at 1.6 times the compile time); the collection menu stays at -O1.
 	set(GOW_HOT_SOURCES ${GOW_MENU_SOURCES})
-	list(FILTER GOW_HOT_SOURCES INCLUDE REGEX "/gow[12]_linked/")
+	list(FILTER GOW_HOT_SOURCES INCLUDE REGEX "/(gow[12]_linked|libc|libfios2)/")
 	if(GOW_HOT_SOURCES)
 		set_source_files_properties(${GOW_HOT_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-O2")
 	endif()
