@@ -127,21 +127,24 @@ static void mx_lock(Obj *o, uint32_t n)
 {
 	uint32_t me = mutex_self();
 	pthread_mutex_lock(&g_mx);
-	bool blocked = false;
-	if (o->mcount && o->mowner != me) {
-		/* held by another: this thread blocks (a FIOS thread gives its turn back, taking it again after) */
-		blocked = true;
+	while (o->mcount && o->mowner != me) {
+		/* held by another: this thread blocks (a FIOS thread gives its turn back) until it is free, takes its turn
+		 * back, and only then takes the lock. Taking the lock first and waiting for the turn while owning it let the
+		 * FIOS thread that had the turn run into it while holding another (SceFiosIO held SceFiosScheduler and waited
+		 * for the SceFiosChunk that SceFiosCallback had just been given, SceFiosCallback then waited for
+		 * SceFiosScheduler: the game stopped before its first frame) */
 		pthread_mutex_unlock(&g_mx);
 		gow_hle_block_begin();
 		pthread_mutex_lock(&g_mx);
+		while (o->mcount && o->mowner != me)
+			pthread_cond_wait(&o->cond, &g_mx);
+		pthread_mutex_unlock(&g_mx);
+		gow_hle_block_end();
+		pthread_mutex_lock(&g_mx);
 	}
-	while (o->mcount && o->mowner != me)
-		pthread_cond_wait(&o->cond, &g_mx);
 	o->mowner = me;
 	o->mcount += n;
 	pthread_mutex_unlock(&g_mx);
-	if (blocked)
-		gow_hle_block_end();
 }
 
 static bool mx_trylock(Obj *o, uint32_t n)
@@ -383,12 +386,10 @@ static void h_wait_lwcond(Cpu *c)
 	} else {
 		pthread_cond_wait(&cv->cond, &g_mx);
 	}
-	while (m->mcount && m->mowner != me)
-		pthread_cond_wait(&m->cond, &g_mx);
-	m->mowner = me;
-	m->mcount = held ? held : 1u;
 	pthread_mutex_unlock(&g_mx);
+	/* the turn first, then the mutex (mx_lock: never owning a lock while waiting for the turn) */
 	gow_hle_block_end();
+	mx_lock(m, held ? held : 1u);
 	RET(r ? SCE_KERNEL_ERROR_WAIT_TIMEOUT : 0);
 }
 

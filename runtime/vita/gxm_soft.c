@@ -2070,17 +2070,18 @@ static void raster_all(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t ind
 
 unsigned gxm_gpu_debug; /* the diagnostic switches (gpu_debug.txt); 0 on the x86 build */
 
-/* GoW's fog, drawn on the GPU (gxm_gpu.c): the factor pass (the depth sampled) and its layers (sfogsampler). Off
- * unless gpu_debug.txt's 0x200000: the depth resolved for it every scene lost X360 Mobile's GPU after a few minutes
- * (the menu and the Power-Up screen closed; 9000 frames without it, none lost) */
+/* GoW's fog, drawn on the GPU (gxm_gpu.c): the factor pass (the depth sampled) and its layers (sfogsampler). On
+ * unless gpu_debug.txt's 0x200000. It was off for a while: the depth resolved for it every scene lost X360 Mobile's GPU
+ * after a few minutes then; with the GPU fixes since (bones read every draw, the pool's eviction), 20 minutes of the
+ * ship with it lost nothing */
 static bool fog_pass(const DrawCtx *d)
 {
-	return GPU_ON() && d->fp.depth_sampler && d->vp.fog_params >= 0 && (gxm_gpu_debug & 0x200000u);
+	return GPU_ON() && d->fp.depth_sampler && d->vp.fog_params >= 0 && !(gxm_gpu_debug & 0x200000u);
 }
 
 static bool fog_layer(const DrawCtx *d)
 {
-	return GPU_ON() && d->fp.fog && d->vp.fog_offset >= 0 && (gxm_gpu_debug & 0x200000u);
+	return GPU_ON() && d->fp.fog && d->vp.fog_offset >= 0 && !(gxm_gpu_debug & 0x200000u);
 }
 #ifdef GOW_GPU
 /* a diagnostic switch the pad cycles (Back + LB, platform/xbox360/adaptation.c): 1 no premultiply, 2 meshes through
@@ -2131,8 +2132,9 @@ static struct {
 	uint32_t vp, verts, rebuilds;
 } g_rb[16]; /* vertex buffer rebuilds by vertex program (gxp), for the stats */
 static uint64_t g_rb_verts;
-static uint64_t g_t_ns[6], g_t_n[6]; /* 0 whole draw, 1 index check, 2 index convert, 3 vertex check, 4 vertex
-                                          convert, 5 fallback (CPU transform) */
+static uint64_t g_t_ns[8], g_t_n[8]; /* 0 whole draw, 1 index check, 2 index convert, 3 vertex check, 4 vertex
+                                          convert, 5 fallback (CPU transform), 6 the draw's setup (before the GPU
+                                          path), 7 the mesh's state and submission */
 static inline uint64_t tns(void)
 {
 	struct timespec t;
@@ -2142,9 +2144,10 @@ static inline uint64_t tns(void)
 void gxm_soft_stats(char *out, unsigned size, double frames)
 {
 	snprintf(out, size, "draw %.1f ms (%.0f), idx check %.1f (%.0f) conv %.1f (%.0f), vtx check %.1f (%.0f) conv %.1f (%.0f), "
-		"cpu path %.1f (%.0f)", g_t_ns[0] / 1e6 / frames, g_t_n[0] / frames, g_t_ns[1] / 1e6 / frames, g_t_n[1] / frames,
-		g_t_ns[2] / 1e6 / frames, g_t_n[2] / frames, g_t_ns[3] / 1e6 / frames, g_t_n[3] / frames, g_t_ns[4] / 1e6 / frames,
-		g_t_n[4] / frames, g_t_ns[5] / 1e6 / frames, g_t_n[5] / frames);
+		"cpu path %.1f (%.0f), setup %.1f, mesh submit %.1f", g_t_ns[0] / 1e6 / frames, g_t_n[0] / frames,
+		g_t_ns[1] / 1e6 / frames, g_t_n[1] / frames, g_t_ns[2] / 1e6 / frames, g_t_n[2] / frames, g_t_ns[3] / 1e6 / frames,
+		g_t_n[3] / frames, g_t_ns[4] / 1e6 / frames, g_t_n[4] / frames, g_t_ns[5] / 1e6 / frames, g_t_n[5] / frames,
+		g_t_ns[6] / 1e6 / frames, g_t_ns[7] / 1e6 / frames);
 	memset(g_t_ns, 0, sizeof g_t_ns);
 	memset(g_t_n, 0, sizeof g_t_n);
 	size_t len = strlen(out);
@@ -2476,6 +2479,10 @@ static inline void read_attr(const Attr *a, uint32_t v, float out[4])
 		for (uint32_t i = 0; i < n; ++i)
 			out[i] = (float)p[i] * (1.f / 255.f);
 		break;
+	case 5: /* s8n (the models' normals) */
+		for (uint32_t i = 0; i < n; ++i)
+			out[i] = fmaxf((float)(int8_t)p[i] * (1.f / 127.f), -1.f);
+		break;
 	default: /* 0: u8 */
 		for (uint32_t i = 0; i < n; ++i)
 			out[i] = (float)p[i];
@@ -2486,7 +2493,7 @@ static inline void read_attr(const Attr *a, uint32_t v, float out[4])
 static void attr_host(Attr *a, uint32_t n)
 {
 	a->host = 0;
-	if (!a->ok || !n || !(a->format == 9u || a->format == 8u || a->format == 4u || a->format == 0u))
+	if (!a->ok || !n || !(a->format == 9u || a->format == 8u || a->format == 5u || a->format == 4u || a->format == 0u))
 		return;
 	uint32_t first = a->base + a->offset, last = first + (n - 1u) * a->stride + 16u;
 	if (first >> 24 == last >> 24 && last > first && gow_guest_range_valid(first, last - first))
@@ -2562,6 +2569,122 @@ static uint32_t vtx_hash_all(const void *arg)
 			h = guest_hash(p->as[k]->base, p->as[k]->stride * p->n, h);
 	}
 	return h;
+}
+
+/* a colour byte as the half the GPU vertex holds, for each way the game's colours are read: u8 (0) or u8n (4), in the
+ * PS2's scale (rgb / 128, alpha / 255) or not; made once */
+static const uint16_t *colour_table(uint32_t format, bool ps2, bool alpha)
+{
+	static uint16_t tab[8][256];
+	static bool made[8];
+	int k = (format == 4u ? 4 : 0) | (ps2 ? 2 : 0) | (alpha ? 1 : 0);
+	if (!made[k]) {
+		for (int b = 0; b < 256; ++b) {
+			float c = format == 4u ? (float)b * (1.f / 255.f) : (float)b;
+			if (ps2)
+				c *= alpha ? 1.f / 255.f : 1.f / 128.f;
+			tab[k][b] = (uint16_t)half_of(c);
+		}
+		made[k] = true;
+	}
+	return tab[k];
+}
+
+/* the vertices of the formats GoW's models and effects use (f32 positions, u8 / u8n colours, f32 / f16 uv, u8 bones,
+ * s8n normals), straight from host memory into the GPU's 40-byte vertices: the same values as gpu_mesh's general loop
+ * (read_attr), without going through floats for the colours, bones and normals. That loop cost the console about a
+ * microsecond a vertex, and the effects (the blades' fire, ~15000 vertices) are made again every frame. false: a format
+ * it doesn't take (the general loop then) */
+static bool convert_fast(volatile uint32_t *o, uint32_t n, const Attr *pos, const Attr *col, const Attr *uv,
+	const Attr *bone, const Attr *nrm, bool ps2, float *amin_out, uint32_t *top_out)
+{
+	if (!pos->ok || !pos->host || pos->format != 9u || pos->comps < 3u)
+		return false;
+	if (col->ok && (!col->host || (col->format != 0u && col->format != 4u) || col->comps < 3u))
+		return false;
+	if (uv->ok && (!uv->host || (uv->format != 9u && uv->format != 8u) || uv->comps < 2u))
+		return false;
+	if (bone->ok && (!bone->host || bone->format != 0u || bone->comps < 2u))
+		return false;
+	if (nrm->ok && (!nrm->host || nrm->format != 5u || nrm->comps < 3u))
+		return false;
+	const uint16_t *trgb = col->ok ? colour_table(col->format, ps2, false) : 0;
+	const uint16_t *ta = col->ok ? colour_table(col->format, ps2, true) : 0;
+	/* without a fourth component the alpha is 1 before the scale (read_attr) */
+	uint32_t a_one = col->ok ? (col->format == 4u ? 255u : 1u) : 0u;
+	uint32_t half_one = half_of(ps2 && col->ok ? 1.f / 255.f : 1.f);
+	if (col->ok && col->comps < 4u && col->format == 0u)
+		half_one = half_of(ps2 ? 1.f / 255.f : 1.f);
+	uint32_t amin_b = 255u, top = 0;
+	bool any_alpha = false;
+	for (uint32_t v = 0; v < n; ++v, o += GXM_MESH_VERTEX_BYTES / 4u) {
+		const uint8_t *pp = pos->host + (size_t)v * pos->stride;
+		uint32_t w[4];
+		memcpy(w, pp, pos->comps >= 4u ? 16u : 12u);
+		w[0] = GOW_LE32(w[0]), w[1] = GOW_LE32(w[1]), w[2] = GOW_LE32(w[2]);
+		w[3] = pos->comps >= 4u ? GOW_LE32(w[3]) : 0x3F800000u;
+		for (int k = 0; k < 4; ++k)
+			if (((w[k] >> 23) & 0xFFu) >= 0xBCu)
+				w[k] = 0u; /* |x| >= 2^61, infinite or NaN: a vertex not yet written must not reach the GPU as NaN */
+		o[0] = w[0], o[1] = w[1], o[2] = w[2], o[3] = w[3];
+		if (col->ok) {
+			const uint8_t *cp = col->host + (size_t)v * col->stride;
+			o[4] = trgb[cp[0]] | (uint32_t)trgb[cp[1]] << 16;
+			if (col->comps >= 4u) {
+				o[5] = trgb[cp[2]] | (uint32_t)ta[cp[3]] << 16;
+				amin_b = cp[3] < amin_b ? cp[3] : amin_b;
+				any_alpha = true;
+			} else {
+				o[5] = trgb[cp[2]] | half_one << 16;
+			}
+		} else {
+			o[4] = o[5] = 0x3C003C00u;
+		}
+		if (uv->ok) {
+			const uint8_t *up = uv->host + (size_t)v * uv->stride;
+			if (uv->format == 9u) {
+				uint32_t t2[2];
+				memcpy(t2, up, 8);
+				o[6] = GOW_LE32(t2[0]), o[7] = GOW_LE32(t2[1]);
+			} else {
+				o[6] = fbits(f16_of((uint16_t)(up[0] | up[1] << 8)));
+				o[7] = fbits(f16_of((uint16_t)(up[2] | up[3] << 8)));
+			}
+		} else {
+			o[6] = o[7] = 0u;
+		}
+		if (bone->ok) {
+			const uint8_t *bp = bone->host + (size_t)v * bone->stride;
+			uint32_t b0 = bp[0] & 15u, b1 = bp[1] & 15u;
+			o[8] = b0 | b1 << 8;
+			top = b0 > top ? b0 : top;
+			top = b1 > top ? b1 : top;
+		} else {
+			o[8] = 0u;
+		}
+		if (nrm->ok) {
+			/* s8n as it is (snorm8_of of its float is the same byte, -128 aside) */
+			const uint8_t *np = nrm->host + (size_t)v * nrm->stride;
+			uint32_t x = np[0] == 0x80u ? 0x81u : np[0], y = np[1] == 0x80u ? 0x81u : np[1];
+			uint32_t z = np[2] == 0x80u ? 0x81u : np[2];
+			o[9] = x | y << 8 | z << 16;
+		} else {
+			o[9] = 0x7Fu << 16; /* (0, 0, 1) */
+		}
+	}
+	float amin = 1.f;
+	if (any_alpha) {
+		float a = col->format == 4u ? (float)amin_b * (1.f / 255.f) : (float)amin_b;
+		if (ps2)
+			a *= 1.f / 255.f;
+		amin = a < 1.f ? a : 1.f;
+	} else if (col->ok && a_one) {
+		float a = ps2 ? 1.f / 255.f : 1.f;
+		amin = a < 1.f ? a : 1.f;
+	}
+	*amin_out = amin;
+	*top_out = top;
+	return true;
 }
 
 static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index_type, uint32_t indices,
@@ -2723,7 +2846,8 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 			}
 		}
 		float amin = 1.f;
-		for (uint32_t v = 0; v < n; ++v, o += GXM_MESH_VERTEX_BYTES / 4u) {
+		bool fast = convert_fast(o, n, &pos, &col, &uv, &bone, &nrm, ps2, &amin, &top_bone);
+		for (uint32_t v = 0; v < n && !fast; ++v, o += GXM_MESH_VERTEX_BYTES / 4u) {
 			float p[4] = {0, 0, 0, 1}, c[4] = {1, 1, 1, 1}, t[4] = {0, 0, 0, 0}, bi[4] = {0, 0, 0, 0};
 			read_attr(&pos, v, p);
 			if (pos.comps < 4)
@@ -2783,6 +2907,7 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 	}
 	GxmGpuMesh m;
 	memset(&m, 0, sizeof m);
+	TSTART(7);
 	gpu_state(d, &m.st);
 	uint32_t base_fmt = s->textures[0][1] & 0xFF000000u;
 	bool smooth_alpha = d->fp.textured && (base_fmt == 0x86000000u || base_fmt == 0x87000000u); /* UBC2, UBC3 */
@@ -2944,6 +3069,7 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 		}
 	}
 	gxm_gpu_draw_mesh(&m);
+	TEND(7);
 	return true;
 }
 #endif
@@ -3283,7 +3409,14 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 #endif
 #ifdef GOW_GPU
 	if (GPU_ON()) {
+		g_t_ns[6] += tns() - t_0;
 		gpu_debug_update();
+		if (gxm_gpu_debug == 0xFFFFFFFFu) {
+			/* diagnostics (FFFFFFFF, every switch bit being taken): nothing drawn, how fast the game runs without the
+			 * draws' cost */
+			TEND(0);
+			return;
+		}
 		if ((gxm_gpu_debug & 0x1000u) && gxm_gpu_frame() % 150u == 0u) {
 			/* diagnostics: every draw of the frame */
 			static uint32_t lf, nl;
