@@ -788,8 +788,23 @@ static void turn_give(uint32_t prefer)
 }
 
 /* the turn given back, to go to the thread prefer (0: any) first */
+/* the main thread's time blocked (waits for other threads, sleeps): the debug overlay's figure of the game's own
+ * work is its frame less this */
+static __thread int t_main_depth;
+static __thread uint64_t t_main_since;
+static volatile uint64_t g_main_wait_ns;
+uint64_t gow_hle_main_wait_ns(void) { return g_main_wait_ns; }
+static uint64_t wait_clock_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
 static void gow_hle_block_begin_for(uint32_t prefer)
 {
+	if (!t_self && !t_fios && t_main_depth++ == 0)
+		t_main_since = wait_clock_ns();
 	if (t_fios && t_fios_out++ == 0)
 		turn_give(prefer);
 }
@@ -798,6 +813,8 @@ void gow_hle_block_begin(void) { gow_hle_block_begin_for(0); }
 
 void gow_hle_block_end(void)
 {
+	if (!t_self && !t_fios && t_main_depth > 0 && --t_main_depth == 0)
+		g_main_wait_ns += wait_clock_ns() - t_main_since;
 	if (t_fios && --t_fios_out == 0)
 		turn_take();
 }

@@ -3209,6 +3209,18 @@ static void native_uniforms(uint32_t U, uint32_t regs, float *out)
 		memset(out, 0, words * 4u);
 		return;
 	}
+	/* the whole run checked once and read straight from host memory (a check and a read a word, over 128 registers a
+	 * draw, took the console 8 ms a frame); only a run that leaves its slice or the valid range goes word by word */
+	if ((U >> 24) == ((U + words * 4u - 1u) >> 24) && gow_guest_range_valid(U, words * 4u)) {
+		const uint8_t *p = G(U);
+		for (uint32_t i = 0; i < words; ++i) {
+			uint32_t w;
+			memcpy(&w, p + 4u * i, 4);
+			w = GOW_LE32(w);
+			memcpy(&out[i], &w, 4);
+		}
+		return;
+	}
 	for (uint32_t i = 0; i < words; ++i)
 		out[i] = gow_guest_range_valid(U + i * 4u, 4u) ? f32_of(RD32(U + i * 4u)) : 0.f;
 }
@@ -3255,7 +3267,7 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	 * a slot of its own on a 4-byte boundary of one stream, its words then in the console's order */
 	uint32_t na = RD32(vp + 4), nstreams = RD32(vp + 8);
 	struct {
-		uint32_t stream, offset, src_bytes, slot, slot_bytes;
+		uint32_t stream, offset, src_bytes, slot, slot_bytes, format, comps;
 	} at[16];
 	uint32_t out_stride = 0;
 	if (na > 16u)
@@ -3273,6 +3285,8 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 		at[i].src_bytes = esize * comps;
 		at[i].slot = out_stride;
 		at[i].slot_bytes = slot_bytes;
+		at[i].format = format;
+		at[i].comps = comps;
 		uint32_t loc = reg / 4u;
 		GxmGpuAttr *g = &n.attrs[n.nattrs++];
 		g->usage = loc == 0u ? XSDK_USAGE_POSITION : loc == 1u ? XSDK_USAGE_COLOR : XSDK_USAGE_TEXCOORD;
@@ -3284,6 +3298,26 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	}
 	if (out_stride > 128u)
 		NATIVE_FAIL(12);
+	/* a stream the GPU can read as it is (one stream, its stride and every attribute on 4-byte boundaries, and none
+	 * whose missing components the fetch would fill other than GXM does): copied word for word, the attributes where
+	 * the game put them */
+	bool direct = na > 0u;
+	uint32_t direct_stream = na ? at[0].stream : 0u, direct_stride = 0;
+	for (uint32_t i = 0; i < na && direct; ++i) {
+		bool whole = at[i].format == 9u || at[i].comps == 4u ||
+			(at[i].comps == 2u && (at[i].format == 8u || (at[i].format >= 2u && at[i].format <= 3u) || at[i].format == 6u ||
+				at[i].format == 7u));
+		direct = at[i].stream == direct_stream && !(at[i].offset & 3u) && whole;
+	}
+	if (direct) {
+		direct_stride = RD16(vp + 16u + 16u * 8u + direct_stream * 4u);
+		direct = direct_stride && !(direct_stride & 3u) && direct_stride <= 256u;
+	}
+	if (direct) {
+		out_stride = direct_stride;
+		for (uint32_t i = 0; i < na; ++i)
+			n.attrs[i].offset = at[i].offset;
+	}
 	n.nstreams = 1;
 	n.strides[0] = out_stride;
 	/* the indices, as gpu_mesh's */
@@ -3371,8 +3405,38 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 			NATIVE_FAIL(7);
 		volatile uint32_t *o = vb->data;
 		uint8_t tmp[128];
-		for (uint32_t v = 0; v < need; ++v) {
+		if (direct) {
+			/* word for word, each word's bytes swapped */
+			uint32_t base = sbase[direct_stream], words = out_stride * need / 4u;
+			if ((base >> 24) == ((base + words * 4u - 1u) >> 24)) {
+				const uint8_t *src = G(base);
+				for (uint32_t w = 0; w < words; ++w) {
+					uint32_t x;
+					memcpy(&x, src + 4u * w, 4);
+					o[w] = GOW_LE32(x);
+				}
+			} else {
+				for (uint32_t w = 0; w < words; ++w)
+					o[w] = RD32(base + 4u * w);
+			}
+		}
+		for (uint32_t v = 0; v < need && !direct; ++v) {
 			memset(tmp, 0, out_stride);
+			for (uint32_t i = 0; i < na; ++i) {
+				/* the components GXM fills, as it fills them: the last one 1 (u8n/s8n/u16n/s16n at their 1.0, f16 1.0,
+				 * the plain integers 1); the rest stay 0 */
+				uint32_t es = at[i].format == 9u ? 4u : at[i].format == 8u || (at[i].format >= 2u && at[i].format <= 3u) ||
+					at[i].format == 6u || at[i].format == 7u ? 2u : 1u;
+				uint32_t have = at[i].comps, slots = at[i].slot_bytes / es;
+				if (es != 4u && have < slots) {
+					uint8_t *w = tmp + at[i].slot + (slots - 1u) * es;
+					uint32_t one = at[i].format == 4u ? 0xFFu : at[i].format == 5u ? 0x7Fu : at[i].format == 8u ? 0x3C00u :
+						at[i].format == 6u ? 0xFFFFu : at[i].format == 7u ? 0x7FFFu : 1u;
+					w[0] = (uint8_t)one;
+					if (es == 2u)
+						w[1] = (uint8_t)(one >> 8);
+				}
+			}
 			for (uint32_t i = 0; i < na; ++i) {
 				uint32_t src = sbase[at[i].stream] + v * sstride[at[i].stream] + at[i].offset;
 				const uint8_t *p = G(src);
@@ -3889,11 +3953,13 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 		/* not a Bink movie frame: its three planes are packed on the mesh path (the CPU-transform one sampled the
 		 * luma plane alone, and the movies came out magenta) */
 		bool movie = d.fp.yuv[0] && d.fp.yuv[1] && d.fp.yuv[2] && d.fp.yuv[3];
-		if (!movie && d.vp.model && native_draw(&d, vp, fp, primitive, index_type, indices, count)) {
+		bool small2d = !d.vp.model && count <= 64u && !movie && !(gxm_gpu_debug & 0x400u);
+		/* the game's own shaders for every draw but the movie's and the small 2D ones (letters, icons: their own way
+		 * below); fog's and the others reading a render target fall back by themselves (gxm_gpu_draw_native) */
+		if (!movie && !small2d && native_draw(&d, vp, fp, primitive, index_type, indices, count)) {
 			TEND(0);
 			return;
 		}
-		bool small2d = !d.vp.model && count <= 64u && !movie && !(gxm_gpu_debug & 0x400u);
 		bool on_gpu = !(gxm_gpu_debug & 2u) && !small2d && gpu_mesh(&d, vp, primitive, index_type, indices, count, mp, ucol);
 		if (!on_gpu && d.vp.model && !small2d) {
 			static unsigned said;

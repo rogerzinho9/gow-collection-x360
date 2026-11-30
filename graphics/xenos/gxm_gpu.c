@@ -462,7 +462,12 @@ static struct {
 	uint32_t scissor[4];
 } g_set;
 
-static void state_reset(void) { memset(&g_set, 0, sizeof g_set); }
+static const XsdkShader *g_native_vs_set, *g_native_ps_set; /* the pair last set by a native draw (NULL: another) */
+static void state_reset(void)
+{
+	memset(&g_set, 0, sizeof g_set);
+	g_native_vs_set = g_native_ps_set = 0;
+}
 
 static void set_target(Rt *rt)
 {
@@ -677,6 +682,7 @@ static void set_program_of(int prog, const XsdkTexture *tex, int sampler, float 
 		xsdk_built_shader_set_literals(prog == 2 ? &gxm_mesh_vert : &gxm_draw_vert);
 		xsdk_built_shader_set_literals(&gxm_draw_frag);
 		g_set.prog = prog;
+		g_native_vs_set = g_native_ps_set = 0;
 	}
 	if (!g_set.valid || g_set.tex != tex || g_set.tex_address != (uint32_t)tex->address || g_set.sampler != sampler) {
 		xsdk_gpu_set_texture(GXM_DRAW_FRAG_SAMPLER_0_0, tex, &g_sampler[sampler]);
@@ -1124,6 +1130,7 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 		set_scissor(d->clip_x0, d->clip_y0, d->clip_x1, d->clip_y1);
 		if (!g_set.valid || g_set.prog != prog || !g_set.yuv) {
 			xsdk_gpu_set_shaders(prog == 2 ? &g_vs_mesh : &g_vs, &g_ps_fog);
+			g_native_vs_set = g_native_ps_set = 0;
 			xsdk_built_shader_set_literals(prog == 2 ? &gxm_mesh_vert : &gxm_draw_vert);
 			xsdk_built_shader_set_literals(&gxm_fog_frag);
 			g_set.prog = prog;
@@ -1189,6 +1196,7 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 		set_scissor(d->clip_x0, d->clip_y0, d->clip_x1, d->clip_y1);
 		if (!g_set.valid || g_set.prog != prog || !g_set.yuv) {
 			xsdk_gpu_set_shaders(prog == 2 ? &g_vs_mesh : &g_vs, &g_ps_yuv);
+			g_native_vs_set = g_native_ps_set = 0;
 			xsdk_built_shader_set_literals(prog == 2 ? &gxm_mesh_vert : &gxm_draw_vert);
 			xsdk_built_shader_set_literals(&gxm_yuv_frag);
 			g_set.prog = prog;
@@ -1313,8 +1321,8 @@ static struct {
 	uint32_t frames;
 	double min_ms, max_ms, sum_ms;
 	/* the last second's figures, shown */
-	double fps, avg_ms, lo_ms, hi_ms, draw_ms, gpu_ms, upload_ms, tris, meshes, draws2d, native;
-	uint64_t prev_draw_ns, prev_draws, prev_native, prev_gns, prev_upns, prev_tris, prev_meshes, prev_2d;
+	double fps, avg_ms, lo_ms, hi_ms, draw_ms, gpu_ms, upload_ms, tris, meshes, draws2d, native, wait_ms;
+	uint64_t prev_wait_ns, prev_draw_ns, prev_draws, prev_native, prev_gns, prev_upns, prev_tris, prev_meshes, prev_2d;
 	bool have;
 } g_ov;
 
@@ -1375,6 +1383,10 @@ static void overlay_update(void)
 	g_ov.lo_ms = g_ov.min_ms;
 	g_ov.hi_ms = g_ov.max_ms;
 	g_ov.draw_ms = (double)ov_delta(dns, &g_ov.prev_draw_ns) / 1e6 / f;
+	{
+		extern uint64_t gow_hle_main_wait_ns(void);
+		g_ov.wait_ms = (double)ov_delta(gow_hle_main_wait_ns(), &g_ov.prev_wait_ns) / 1e6 / f;
+	}
 	(void)ov_delta(dn, &g_ov.prev_draws);
 	g_ov.native = (double)ov_delta(nat, &g_ov.prev_native) / f;
 	g_ov.gpu_ms = (double)ov_delta(g_ns_draw, &g_ov.prev_gns) / 1e6 / f;
@@ -1388,9 +1400,9 @@ static void overlay_update(void)
 	g_ov.second_start = now;
 	if (g_overlay_on)
 		xsdk_log_write("gow: debug: %.1f fps, frame %.1f ms (%.1f-%.1f), draw path %.1f ms, GPU submit %.1f ms, uploads %.1f ms, "
-			"%.0f meshes (%.0f the game's shaders), %.0f 2d, %.0f triangles; mode %d %s", g_ov.fps, g_ov.avg_ms, g_ov.lo_ms,
-			g_ov.hi_ms, g_ov.draw_ms, g_ov.gpu_ms, g_ov.upload_ms, g_ov.meshes, g_ov.native, g_ov.draws2d, g_ov.tris,
-			gxm_soft_debug_mode() + 1, gxm_soft_debug_mode_name(gxm_soft_debug_mode()));
+			"%.0f meshes (%.0f the game's shaders), %.0f 2d, %.0f triangles, main thread waiting %.1f ms; mode %d %s", g_ov.fps,
+			g_ov.avg_ms, g_ov.lo_ms, g_ov.hi_ms, g_ov.draw_ms, g_ov.gpu_ms, g_ov.upload_ms, g_ov.meshes, g_ov.native, g_ov.draws2d, g_ov.tris,
+			g_ov.wait_ms, gxm_soft_debug_mode() + 1, gxm_soft_debug_mode_name(gxm_soft_debug_mode()));
 }
 
 /* the overlay over the display target, before its resolve */
@@ -1404,12 +1416,13 @@ static void overlay_draw(void)
 		snprintf(t, sizeof t,
 			"GOW DEBUG   Back+LB esconde   Back+RB / Back+X modo\n"
 			"FPS %.1f   quadro %.1f ms (min %.1f  max %.1f)\n"
-			"jogo (CPU) ~%.1f ms   caminho de desenho %.1f ms\n"
+			"jogo (CPU) ~%.1f ms   desenho %.1f ms   espera %.1f ms\n"
 			"GPU envio %.1f ms   texturas %.1f ms\n"
 			"malhas %.0f (shaders do jogo %.0f)   2D %.0f   triangulos %.0f\n"
 			"modo %d/%d: %s",
-			g_ov.fps, g_ov.avg_ms, g_ov.lo_ms, g_ov.hi_ms, g_ov.avg_ms - g_ov.draw_ms > 0 ? g_ov.avg_ms - g_ov.draw_ms : 0.0,
-			g_ov.draw_ms, g_ov.gpu_ms, g_ov.upload_ms, g_ov.meshes, g_ov.native, g_ov.draws2d, g_ov.tris, mode + 1,
+			g_ov.fps, g_ov.avg_ms, g_ov.lo_ms, g_ov.hi_ms,
+			g_ov.avg_ms - g_ov.draw_ms - g_ov.wait_ms > 0 ? g_ov.avg_ms - g_ov.draw_ms - g_ov.wait_ms : 0.0, g_ov.draw_ms,
+			g_ov.wait_ms, g_ov.gpu_ms, g_ov.upload_ms, g_ov.meshes, g_ov.native, g_ov.draws2d, g_ov.tris, mode + 1,
 			gxm_soft_debug_mode_count(), gxm_soft_debug_mode_name(mode));
 	else
 		snprintf(t, sizeof t, "GOW DEBUG   medindo...\nmodo %d/%d: %s", mode + 1, gxm_soft_debug_mode_count(),
@@ -1918,15 +1931,28 @@ static XsdkShader *native_vs(GxmGpuShader *s, const GxmGpuNative *n)
 	return &s->lay[i].sh;
 }
 
+/* the shader's literal constants, a call for each run of consecutive registers (a call each cost a packet each) */
 static void native_literals(const GxmGpuShader *s, bool pixel)
 {
-	for (uint32_t i = 0; i < s->nlit; ++i) {
-		const uint8_t *p = s->lit + 20u * i;
-		float v[4] = {lef_at(p + 4), lef_at(p + 8), lef_at(p + 12), lef_at(p + 16)};
-		if (pixel)
-			xsdk_gpu_set_pixel_constants(le32_at(p), v, 1);
-		else
-			xsdk_gpu_set_vertex_constants(le32_at(p), v, 1);
+	float run[64 * 4];
+	uint32_t first = 0, n = 0;
+	for (uint32_t i = 0; i <= s->nlit; ++i) {
+		const uint8_t *p = i < s->nlit ? s->lit + 20u * i : 0;
+		uint32_t reg = p ? le32_at(p) : ~0u;
+		if (n && (reg != first + n || n == 64u)) {
+			if (pixel)
+				xsdk_gpu_set_pixel_constants(first, run, n);
+			else
+				xsdk_gpu_set_vertex_constants(first, run, n);
+			n = 0;
+		}
+		if (!p)
+			break;
+		if (!n)
+			first = reg;
+		for (int k = 0; k < 4; ++k)
+			run[n * 4u + (uint32_t)k] = lef_at(p + 4 + 4 * k);
+		n++;
 	}
 }
 
@@ -1966,9 +1992,14 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 	set_depth(n->st.depth_test, n->st.depth_func, n->st.depth_write);
 	set_scissor(n->st.clip_x0, n->st.clip_y0, n->st.clip_x1, n->st.clip_y1);
 	set_raster(n->cull == 1 ? 1 : n->cull == 2 ? 2 : 0);
-	xsdk_gpu_set_shaders(vs, &((GxmGpuShader *)n->ps)->ps);
-	native_literals(n->vs, false);
-	native_literals(n->ps, true);
+	const XsdkShader *ps = &((GxmGpuShader *)n->ps)->ps;
+	if (g_native_vs_set != vs || g_native_ps_set != ps) {
+		xsdk_gpu_set_shaders(vs, ps);
+		native_literals(n->vs, false);
+		native_literals(n->ps, true);
+		g_native_vs_set = vs;
+		g_native_ps_set = ps;
+	}
 	if (n->vs->ureg >= 0 && n->vs->uregs > 0 && n->vu)
 		xsdk_gpu_set_vertex_constants((uint32_t)n->vs->ureg, n->vu, (uint32_t)n->vs->uregs);
 	if (n->ps->ureg >= 0 && n->ps->uregs > 0 && n->fu)
@@ -2015,8 +2046,11 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 	default:
 		break;
 	}
-	/* the emulated path's shaders and constants are set again by its next draw */
-	state_reset();
+	/* the emulated path's shaders, texture and constants are set again by its next draw (blend, depth, scissor and
+	 * raster stay as recorded: set through the same calls) */
+	g_set.prog = -1;
+	g_set.tex = 0;
+	g_set.alpha_ref = -12345.f;
 	g_bias_factor = g_bias_units = 0;
 	g_tris += cnt / 3u;
 	g_ns_draw += now_ns() - t0;
