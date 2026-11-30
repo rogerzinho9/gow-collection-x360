@@ -2069,6 +2069,9 @@ static void raster_all(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t ind
 }
 
 unsigned gxm_gpu_debug; /* the diagnostic switches (gpu_debug.txt); 0 on the x86 build */
+/* gpu_debug.txt's whole values, not switches (every bit is one): FFFFFFFF nothing drawn, FFFFFFFE the lit models'
+ * normals as colours; 0 none */
+static unsigned g_debug_value;
 
 /* GoW's fog, drawn on the GPU (gxm_gpu.c): the factor pass (the depth sampled) and its layers (sfogsampler). On
  * unless gpu_debug.txt's 0x200000. It was off for a while: the depth resolved for it every scene lost X360 Mobile's GPU
@@ -2117,12 +2120,16 @@ static void gpu_debug_update(void)
 	}
 	if (!count) {
 		gxm_gpu_debug = 0;
+		g_debug_value = 0;
 		return;
 	}
 	unsigned k = (gxm_gpu_frame() / 60u) % (unsigned)count;
 	if (k != last) {
 		last = k;
 		gxm_gpu_debug = modes[k];
+		g_debug_value = gxm_gpu_debug >= 0xFFFFFFFEu ? gxm_gpu_debug : 0u;
+		if (g_debug_value)
+			gxm_gpu_debug = 0;
 		xsdk_log_write("vita: gpu debug mode %X (frame %u)", gxm_gpu_debug, (unsigned)gxm_gpu_frame());
 	}
 }
@@ -2984,6 +2991,8 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 		m.light[3] = d->vp.specular >= 0 ? UNI(d->vp.specular) : 0.f;
 		m.light[11] = UNI(d->vp.light_color + 3);
 		m.light[15] = nl >= 2 ? UNI(d->vp.light_color + 7) : 0.f;
+		if (g_debug_value == 0xFFFFFFFEu)
+			m.light[3] = -1000.f; /* diagnostics (FFFFFFFE): the normals as colours (gxm_mesh.vert) */
 #undef UNI
 		for (int k = 0; k < 32; ++k)
 			if (!(fabsf(m.light[k]) < 1e9f))
@@ -3411,7 +3420,7 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 	if (GPU_ON()) {
 		g_t_ns[6] += tns() - t_0;
 		gpu_debug_update();
-		if (gxm_gpu_debug == 0xFFFFFFFFu) {
+		if (g_debug_value == 0xFFFFFFFFu) {
 			/* diagnostics (FFFFFFFF, every switch bit being taken): nothing drawn, how fast the game runs without the
 			 * draws' cost */
 			TEND(0);
