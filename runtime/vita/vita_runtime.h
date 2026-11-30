@@ -103,6 +103,12 @@ void gow_vita_status_get(char *out, unsigned size);
 void gow_vita_dump_threads(const char *why);
 /* the calling game thread's name ("main" outside the game's threads) */
 const char *gow_hle_thread_name(void);
+/* the movies from MPEG-1 conversions (movie.c) */
+void gow_movie_open(const char *host_path);
+void gow_movie_close(void);
+void gow_movie_do_frame(Cpu *c);
+int gow_movie_skip_decode(void);
+void gow_movie_fill(const uint32_t *y, const uint32_t *cr, const uint32_t *cb);
 uint32_t gow_hle_thread_mutex_id(void);
 /* around a blocking wait: a FIOS thread gives its turn back (the Vita runs FIOS's threads one at a time) */
 void gow_hle_block_begin(void);

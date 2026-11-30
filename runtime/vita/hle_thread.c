@@ -542,7 +542,8 @@ static __thread Obj *t_self;
  * its locks in orders that would deadlock if two of them ran at once, and on the Vita they never do. On the console
  * they did (SceFiosCallback held SceFiosChunk and waited for a SceFiosScheduler that SceFiosIO held, waiting for
  * SceFiosChunk: the game stopped before its first frame). They run one at a time here: each holds g_fios_turn while it
- * runs and lets it go only where it blocks (a lock taken by another, a condition, a sleep, a file read, a wait). */
+ * runs and lets it go only where it blocks on another thread (a lock taken by another, a condition, a sleep, a wait).
+ * A file read keeps it: it ends by itself, and giving the turn back there let the deadlock above happen again. */
 static pthread_mutex_t g_fios_turn = PTHREAD_MUTEX_INITIALIZER;
 static __thread bool t_fios;
 static __thread int t_fios_out; /* nested blocks: the turn is given back once */

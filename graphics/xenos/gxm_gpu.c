@@ -274,6 +274,11 @@ static bool pool_get(uint32_t bytes, uint32_t *off)
 		}
 		/* still none: what wasn't drawn this frame goes too (the GPU has finished with it after the wait), then the
 		 * free memory is waited for again */
+		if (!got) {
+			static unsigned said;
+			if (said++ < 20u)
+				xsdk_log_write("gow: GPU: pool full for %u bytes: letting go of what the last frame drew", (unsigned)bytes);
+		}
 		while (!got && tex_evict_one_aged(1u)) {
 			xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
 			pool_collect(true);

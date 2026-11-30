@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -223,6 +224,17 @@ static void h_open(Cpu *c)
 		RET(SCE_ERROR_ERRNO_ENOENT);
 		return;
 	}
+#ifndef __PPC__
+	/* the x86 build converting a movie (runtime/vita/movie.c): the game's first movie is the one asked for */
+	static bool redirected;
+	if (is_video_path(shown) && getenv("GOW_MOVIE_REDIRECT") && !redirected) {
+		redirected = true;
+		snprintf(path, sizeof path, "%s%cexec%c_movies%cPSP2%c%s", g_app0, SEP, SEP, SEP, SEP, getenv("GOW_MOVIE_REDIRECT"));
+		for (char *q = path + strlen(g_app0); *q; ++q)
+			if (*q == '/' || *q == '\\')
+				*q = SEP;
+	}
+#endif
 	uint32_t flags = A1;
 	const char *mode = "rb";
 	if ((flags & SCE_O_RDWR) == SCE_O_RDWR)
@@ -232,6 +244,10 @@ static void h_open(Cpu *c)
 	FILE *f = fopen(path, mode);
 	if (!f && (flags & SCE_O_CREAT) && !strcmp(mode, "r+b"))
 		f = fopen(path, "w+b");
+	if (f && !strcmp(mode, "rb"))
+		/* 64 KiB a read (newlib's default is a page or less): the games read their archives in small pieces, each one
+		 * a trip to the USB drive or the hard disk */
+		setvbuf(f, 0, _IOFBF, 64u << 10);
 	if (!f) {
 		xsdk_log_write("vita: sceIoOpen(%s, 0x%X) -> not found (%s)", shown, (unsigned)flags, path);
 		RET(SCE_ERROR_ERRNO_ENOENT);
@@ -259,6 +275,7 @@ static void h_open(Cpu *c)
 		}
 		fseek(f, 0, SEEK_SET);
 		g_fds[i].video = true;
+		gow_movie_open(path);
 		g_video_open++;
 		g_video_gen++;
 	}
@@ -274,6 +291,8 @@ static void h_close(Cpu *c)
 	if (f) {
 		if (f->video && g_video_open)
 			g_video_open--;
+		if (f->video)
+			gow_movie_close();
 		if (f->file)
 			fclose(f->file);
 		if (f->d)
@@ -298,9 +317,10 @@ static void h_read(Cpu *c)
 	void *dst = gow_guest_host_ptr(A1, A2);
 	if (A2 && !dst)
 		gow_vita_stop("sceIoRead into 0x%08X +%u outside guest memory", (unsigned)A1, (unsigned)A2);
-	gow_hle_block_begin(); /* a file read blocks the thread: a FIOS thread lets the others run meanwhile */
+	/* a FIOS thread keeps its turn (hle_thread.c) through a read: one that gave it back here while holding SceFiosChunk
+	 * let another take a SceFiosScheduler and wait for the chunk, and the first then waited for that scheduler (the
+	 * collection menu stopped before its first frame). A read ends by itself; no other thread has to run for it. */
 	size_t got = A2 ? fread(dst, 1, A2, f->file) : 0;
-	gow_hle_block_end();
 	RET(got);
 }
 
@@ -351,9 +371,7 @@ static void h_pread(Cpu *c)
 	pthread_mutex_lock(&g_lock);
 	off_t saved = ftello(f->file);
 	fseeko(f->file, (off_t)offset, SEEK_SET);
-	gow_hle_block_begin();
-	size_t n = A2 ? fread(dst, 1, A2, f->file) : 0;
-	gow_hle_block_end();
+	size_t n = A2 ? fread(dst, 1, A2, f->file) : 0; /* (the turn kept: see sceIoRead) */
 	fseeko(f->file, saved, SEEK_SET);
 	pthread_mutex_unlock(&g_lock);
 	RET(n);

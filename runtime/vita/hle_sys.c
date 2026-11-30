@@ -6,6 +6,7 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -350,6 +351,15 @@ uint64_t gow_hle_now_us(void)
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	uint64_t t = (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+#ifndef __PPC__
+	/* the x86 build converting a movie (movie.c): the game's time at a fraction of the real one, so Bink is never late
+	 * and decodes every frame (on time it skipped one in eight, which the conversion would show as stutter) */
+	static double scale = -1;
+	if (scale < 0)
+		scale = getenv("GOW_TIME_SCALE") ? atof(getenv("GOW_TIME_SCALE")) : 1.0;
+	if (scale != 1.0)
+		t = (uint64_t)(t * scale);
+#endif
 	uint64_t last = __atomic_load_n(&g_clock_last, __ATOMIC_RELAXED);
 	for (;;) {
 		if (t <= last) {
