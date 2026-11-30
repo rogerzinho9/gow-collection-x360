@@ -1712,6 +1712,18 @@ static bool native_load(GxmGpuShader *s)
 			s->sreg[binding] = (int)reg;
 		}
 	}
+	/* every constant within the stage's 256 (a vertex shader whose 128-register uniform block left its literals past
+	 * them ended the game on xsdk's assertion): one that isn't keeps the emulated path */
+	bool fits = (s->ureg < 0 || s->ureg + s->uregs <= XSDK_FLOAT_CONSTANTS) && (s->xreg < 0 || s->xreg + 2 <= XSDK_FLOAT_CONSTANTS);
+	for (uint32_t i = 0; i < s->nlit && fits; ++i)
+		fits = le32_at(s->lit + 20u * i) < XSDK_FLOAT_CONSTANTS;
+	if (!fits) {
+		static unsigned said;
+		if (said++ < 8u)
+			xsdk_log_write("gow: GPU: the game's shader %016llx needs constants past %u: left to the emulated path",
+				(unsigned long long)s->hash, (unsigned)XSDK_FLOAT_CONSTANTS);
+		return false;
+	}
 	if (s->stage == 1u && !NT_SUCCESS(xsdk_shader_load(&s->ps, s->container, s->container_bytes)))
 		return false;
 	return true;
