@@ -93,6 +93,8 @@ void gow_hle_ctrl_set_buttons(uint32_t buttons);
 void gow_hle_video_skip(void);
 bool gow_hle_app0_text(const char *name, char *out, unsigned n);
 bool gow_hle_app0_path(const char *name, char *out, unsigned n);
+/* the game's main thread's time blocked so far (ns): waits for its other threads, the vblank, sleeps */
+uint64_t gow_hle_main_wait_ns(void);
 /* touches on the front screen and the rear panel (hle_sys.c) */
 void gow_hle_touch_set(bool front, bool rear);
 void gow_hle_ctrl_set_sticks(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry);

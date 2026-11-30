@@ -497,8 +497,11 @@ static void wait_vblanks(uint32_t n)
 	pthread_mutex_unlock(&g_clock_lock);
 	if (due > now) {
 		uint32_t ms = (uint32_t)((due - now) / 1000u);
-		if (ms)
+		if (ms) {
+			gow_hle_block_begin(); /* (counted as waiting: the debug overlay) */
 			sleep_ms(ms);
+			gow_hle_block_end();
+		}
 	}
 	__atomic_add_fetch(&g_vblank_count, n, __ATOMIC_RELAXED);
 }
