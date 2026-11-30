@@ -1,6 +1,7 @@
 #include "gxm_gpu.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1303,6 +1304,121 @@ void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *
 }
 
 /* the present itself, the lock held */
+/* ---- the debug overlay ---- */
+#include "xsdk/text.h"
+static volatile bool g_overlay_on;
+static volatile int g_overlay_step; /* mode steps asked from the pad thread, done at the next present */
+static struct {
+	uint64_t last_ns, second_start;
+	uint32_t frames;
+	double min_ms, max_ms, sum_ms;
+	/* the last second's figures, shown */
+	double fps, avg_ms, lo_ms, hi_ms, draw_ms, gpu_ms, upload_ms, tris, meshes, draws2d, native;
+	uint64_t prev_draw_ns, prev_draws, prev_native, prev_gns, prev_upns, prev_tris, prev_meshes, prev_2d;
+	bool have;
+} g_ov;
+
+void gxm_gpu_overlay_toggle(void)
+{
+	g_overlay_on = !g_overlay_on;
+	xsdk_log_write("gow: debug overlay %s", g_overlay_on ? "on" : "off");
+}
+
+void gxm_gpu_overlay_mode_step(int step) { __atomic_add_fetch(&g_overlay_step, step, __ATOMIC_RELAXED); }
+
+static uint64_t ov_delta(uint64_t now, uint64_t *prev)
+{
+	uint64_t d = now >= *prev ? now - *prev : now; /* (the 5 s log resets the counters) */
+	*prev = now;
+	return d;
+}
+
+/* once a present: the frame's time, and once a second the figures */
+static void overlay_update(void)
+{
+	{
+		/* debug_overlay.txt beside the XEX: shown from the start */
+		static bool checked;
+		if (!checked) {
+			checked = true;
+			FILE *f = fopen("debug_overlay.txt", "r");
+			if (f) {
+				fclose(f);
+				g_overlay_on = true;
+				xsdk_log_write("gow: debug overlay on (debug_overlay.txt)");
+			}
+		}
+	}
+	int step = __atomic_exchange_n(&g_overlay_step, 0, __ATOMIC_RELAXED);
+	if (step)
+		gxm_soft_debug_select(gxm_soft_debug_mode() + step);
+	uint64_t now = now_ns();
+	if (g_ov.last_ns) {
+		double ms = (double)(now - g_ov.last_ns) / 1e6;
+		if (!g_ov.frames || ms < g_ov.min_ms)
+			g_ov.min_ms = ms;
+		if (!g_ov.frames || ms > g_ov.max_ms)
+			g_ov.max_ms = ms;
+		g_ov.sum_ms += ms;
+		g_ov.frames++;
+	}
+	g_ov.last_ns = now;
+	if (!g_ov.second_start)
+		g_ov.second_start = now;
+	if (now - g_ov.second_start < 1000000000ull || !g_ov.frames)
+		return;
+	double f = (double)g_ov.frames, secs = (double)(now - g_ov.second_start) / 1e9;
+	uint64_t dns, dn, nat;
+	gxm_soft_counters(&dns, &dn, &nat);
+	g_ov.fps = f / secs;
+	g_ov.avg_ms = g_ov.sum_ms / f;
+	g_ov.lo_ms = g_ov.min_ms;
+	g_ov.hi_ms = g_ov.max_ms;
+	g_ov.draw_ms = (double)ov_delta(dns, &g_ov.prev_draw_ns) / 1e6 / f;
+	(void)ov_delta(dn, &g_ov.prev_draws);
+	g_ov.native = (double)ov_delta(nat, &g_ov.prev_native) / f;
+	g_ov.gpu_ms = (double)ov_delta(g_ns_draw, &g_ov.prev_gns) / 1e6 / f;
+	g_ov.upload_ms = (double)ov_delta(g_ns_upload, &g_ov.prev_upns) / 1e6 / f;
+	g_ov.tris = (double)ov_delta(g_tris, &g_ov.prev_tris) / f;
+	g_ov.meshes = (double)ov_delta(g_meshes, &g_ov.prev_meshes) / f;
+	g_ov.draws2d = (double)ov_delta(g_draws2d, &g_ov.prev_2d) / f;
+	g_ov.have = true;
+	g_ov.frames = 0;
+	g_ov.sum_ms = 0;
+	g_ov.second_start = now;
+	if (g_overlay_on)
+		xsdk_log_write("gow: debug: %.1f fps, frame %.1f ms (%.1f-%.1f), draw path %.1f ms, GPU submit %.1f ms, uploads %.1f ms, "
+			"%.0f meshes (%.0f the game's shaders), %.0f 2d, %.0f triangles; mode %d %s", g_ov.fps, g_ov.avg_ms, g_ov.lo_ms,
+			g_ov.hi_ms, g_ov.draw_ms, g_ov.gpu_ms, g_ov.upload_ms, g_ov.meshes, g_ov.native, g_ov.draws2d, g_ov.tris,
+			gxm_soft_debug_mode() + 1, gxm_soft_debug_mode_name(gxm_soft_debug_mode()));
+}
+
+/* the overlay over the display target, before its resolve */
+static void overlay_draw(void)
+{
+	if (!g_overlay_on)
+		return;
+	char t[900];
+	int mode = gxm_soft_debug_mode();
+	if (g_ov.have)
+		snprintf(t, sizeof t,
+			"GOW DEBUG   Back+LB esconde   Back+RB / Back+X modo\n"
+			"FPS %.1f   quadro %.1f ms (min %.1f  max %.1f)\n"
+			"jogo (CPU) ~%.1f ms   caminho de desenho %.1f ms\n"
+			"GPU envio %.1f ms   texturas %.1f ms\n"
+			"malhas %.0f (shaders do jogo %.0f)   2D %.0f   triangulos %.0f\n"
+			"modo %d/%d: %s",
+			g_ov.fps, g_ov.avg_ms, g_ov.lo_ms, g_ov.hi_ms, g_ov.avg_ms - g_ov.draw_ms > 0 ? g_ov.avg_ms - g_ov.draw_ms : 0.0,
+			g_ov.draw_ms, g_ov.gpu_ms, g_ov.upload_ms, g_ov.meshes, g_ov.native, g_ov.draws2d, g_ov.tris, mode + 1,
+			gxm_soft_debug_mode_count(), gxm_soft_debug_mode_name(mode));
+	else
+		snprintf(t, sizeof t, "GOW DEBUG   medindo...\nmodo %d/%d: %s", mode + 1, gxm_soft_debug_mode_count(),
+			gxm_soft_debug_mode_name(mode));
+	/* a shadow, then the text */
+	xsdk_text_draw(41, 31, 1, 0xC0000000u, t);
+	xsdk_text_draw(40, 30, 1, 0xFFFFE070u, t);
+}
+
 static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 {
 	Rt *rt = rt_of(base);
@@ -1331,6 +1447,8 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 	uint32_t w = width && width <= rt->w ? width : rt->w, h = height && height <= rt->h ? height : rt->h;
 	quad(0, 0, (float)g_display_w, (float)g_display_h, 0.f, 0.f, (float)w / (float)rt->aw, (float)h / (float)rt->ah,
 		0.f, 0xFFFFFFFFu);
+	overlay_update();
+	overlay_draw();
 	xsdk_gpu_set_resolve_clears(true, true);
 	xsdk_gpu_resolve(address, g_display_w, g_display_h, 0xFF000000u);
 	xsdk_present_end();
