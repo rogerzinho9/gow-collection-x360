@@ -11,6 +11,9 @@
 #include "xsdk/log.h"
 #ifdef GOW_GPU
 #include "../../graphics/xenos/gxm_gpu.h"
+#ifdef GOW_GPU
+#include "xsdk/shader.h"
+#endif
 #define GPU_ON() gxm_gpu_ready()
 #else
 #define GPU_ON() false
@@ -2070,7 +2073,7 @@ static void raster_all(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t ind
 
 unsigned gxm_gpu_debug; /* the diagnostic switches (gpu_debug.txt); 0 on the x86 build */
 /* gpu_debug.txt's whole values, not switches (every bit is one): FFFFFFFF nothing drawn, FFFFFFFE the lit models'
- * normals as colours; 0 none */
+ * normals as colours, FFFFFFFD the game's own shaders left out; 0 none */
 static unsigned g_debug_value;
 
 /* GoW's fog, drawn on the GPU (gxm_gpu.c): the factor pass (the depth sampled) and its layers (sfogsampler). On
@@ -2127,7 +2130,7 @@ static void gpu_debug_update(void)
 	if (k != last) {
 		last = k;
 		gxm_gpu_debug = modes[k];
-		g_debug_value = gxm_gpu_debug >= 0xFFFFFFFEu ? gxm_gpu_debug : 0u;
+		g_debug_value = gxm_gpu_debug >= 0xFFFFFFFDu ? gxm_gpu_debug : 0u;
 		if (g_debug_value)
 			gxm_gpu_debug = 0;
 		xsdk_log_write("vita: gpu debug mode %X (frame %u)", gxm_gpu_debug, (unsigned)gxm_gpu_frame());
@@ -2353,6 +2356,16 @@ static void gpu_state(DrawCtx *d, GxmGpuDraw *dr)
 	dr->depth_write = s->depth_write;
 	dr->bias_factor = s->bias_factor;
 	dr->bias_units = s->bias_units;
+	if (dr->depth_test && s->depth_func == 1u && !s->depth_write && !dr->bias_factor && !dr->bias_units &&
+		!(gxm_gpu_debug & 0x4000u)) {
+		/* a second pass over what a draw just wrote, depth LESS and not written (a model's translucent part, where the
+		 * first pass's alpha test cut it): on the Vita both passes work out the same depth and LESS fails wherever the
+		 * first one drew. Here the two programs, compiled apart, round apart, and the second pass came through on
+		 * whole triangles (patches changing from frame to frame on the menu Kratos's face). Pushed back a few depth
+		 * steps, a tie loses and what lies behind (the cut parts) still passes */
+		dr->bias_units = 64;
+		dr->bias_factor = 2;
+	}
 	dr->clip_x0 = s->clip_x0;
 	dr->clip_y0 = s->clip_y0;
 	dr->clip_x1 = s->clip_x1;
@@ -3083,6 +3096,292 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 }
 #endif
 
+#ifdef GOW_GPU
+/* ---- the game's own shaders (gxm_gpu.h's GxmGpuNative): its programs as the Android port translated them, compiled
+ * for Xenos (shaders_x360.pack beside the XEX). A draw both of whose programs the pack has is drawn by them, with the
+ * game's own vertex streams (copied, each 32-bit word's bytes swapped to the console's order: the fetches read every
+ * format as the GPU reads them, the components as GXM does), its default uniform buffers and its textures; any other
+ * keeps the emulated path below. gpu_debug FFFFFFFD leaves them all to the emulated path. ---- */
+static int g_native_state; /* 0 not tried, 1 the pack is there, -1 none */
+static uint32_t g_native_drawn, g_native_fail[100]; /* draws through the game's shaders; those left out, by reason */
+#define NATIVE_FAIL(k) do { g_native_fail[k]++; return false; } while (0)
+
+static uint64_t gxp_hash(uint32_t gxp)
+{
+	static struct {
+		uint32_t gxp;
+		uint64_t h;
+	} cache[512];
+	uint32_t i = (gxp >> 4) & 511u;
+	for (uint32_t k = 0; k < 512u; ++k, i = (i + 1u) & 511u) {
+		if (cache[i].gxp == gxp)
+			return cache[i].h;
+		if (!cache[i].gxp)
+			break;
+	}
+	if (!gxp || RD32(gxp) != 0x00505847u)
+		return 0;
+	uint64_t h = 0xCBF29CE484222325ull;
+	for (uint32_t k = 0, size = RD32(gxp + 8); k < size && k < (1u << 20); ++k)
+		h = (h ^ RD8(gxp + k)) * 0x100000001B3ull;
+	if (!cache[i].gxp) {
+		cache[i].gxp = gxp;
+		cache[i].h = h;
+	}
+	return h;
+}
+
+/* a GXM attribute format (attr_of's) and component count as an xsdk vertex format; ~0 none */
+static uint32_t native_format(uint32_t format, uint32_t comps)
+{
+	switch (format) {
+	case 9: return comps == 1u ? XSDK_VERTEX_FLOAT1 : comps == 2u ? XSDK_VERTEX_FLOAT2 : comps == 3u ? XSDK_VERTEX_FLOAT3 : XSDK_VERTEX_FLOAT4;
+	case 8: return comps <= 2u ? XSDK_VERTEX_HALF2 : XSDK_VERTEX_HALF4;
+	case 4: return XSDK_VERTEX_UBYTE4N;
+	case 5: return XSDK_VERTEX_BYTE4N;
+	case 0: return XSDK_VERTEX_UBYTE4;
+	case 1: return XSDK_VERTEX_BYTE4;
+	case 6: return comps <= 2u ? XSDK_VERTEX_USHORT2N : XSDK_VERTEX_USHORT4N;
+	case 7: return comps <= 2u ? XSDK_VERTEX_SHORT2N : XSDK_VERTEX_SHORT4N;
+	case 2: return comps <= 2u ? XSDK_VERTEX_USHORT2 : XSDK_VERTEX_USHORT4;
+	case 3: return comps <= 2u ? XSDK_VERTEX_SHORT2 : XSDK_VERTEX_SHORT4;
+	default: return ~0u;
+	}
+}
+
+/* a default uniform buffer's first regs * 4 words, as floats */
+static void native_uniforms(uint32_t U, uint32_t regs, float *out)
+{
+	uint32_t words = regs * 4u;
+	if (!U || !gow_guest_range_valid(U, 4u)) {
+		memset(out, 0, words * 4u);
+		return;
+	}
+	for (uint32_t i = 0; i < words; ++i)
+		out[i] = gow_guest_range_valid(U + i * 4u, 4u) ? f32_of(RD32(U + i * 4u)) : 0.f;
+}
+
+static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive, uint32_t index_type, uint32_t indices,
+	uint32_t count)
+{
+	GxmSoftState *s = d->s;
+	{
+		/* now and then: how many draws the game's shaders took, and why the others weren't */
+		static uint32_t logged;
+		uint32_t f = gxm_gpu_frame();
+		if (f / 300u != logged / 300u && g_native_state > 0) {
+			logged = f;
+			char b[400];
+			size_t o = (size_t)snprintf(b, sizeof b, "vita: GXM: the game's shaders drew %u model draws; left out:", (unsigned)g_native_drawn);
+			for (int k = 0; k < 100 && o < sizeof b - 16u; ++k)
+				if (g_native_fail[k])
+					o += (size_t)snprintf(b + o, sizeof b - o, " %d:%u", k, (unsigned)g_native_fail[k]);
+			xsdk_log_write("%s", b);
+			g_native_drawn = 0;
+			memset(g_native_fail, 0, sizeof g_native_fail);
+		}
+	}
+	if (g_native_state == 0) {
+		char path[320];
+		g_native_state = gow_hle_app0_path("shaders_x360.pack", path, sizeof path) && gxm_gpu_shader_pack_open(path) ? 1 : -1;
+	}
+	if (g_native_state < 0 || g_debug_value == 0xFFFFFFFDu)
+		NATIVE_FAIL(1);
+	uint32_t prim = primitive >> 26;
+	if (count < 3u || !(prim == 0u || prim == 3u || (prim == 4u && count <= 65535u)))
+		NATIVE_FAIL(2);
+	const GxmGpuShader *vs = gxm_gpu_shader(gxp_hash(RD32(vp))), *ps = vs ? gxm_gpu_shader(gxp_hash(RD32(fp))) : 0;
+	if (!vs || !ps)
+		NATIVE_FAIL(3);
+	GxmGpuNative n;
+	memset(&n, 0, sizeof n);
+	n.vs = vs;
+	n.ps = ps;
+	/* the attributes: GXM's register index / 4 is the translation's input location, and xost gives location 0
+	 * POSITION, 1 COLOR, then TEXCOORD 0, 1, ... (xenos-toolchain/docs/xsc.md, "Interface conventions"). The game packs
+	 * its vertices to the byte (a colour of four halves at byte 3 of a 19-byte vertex): each attribute is copied into
+	 * a slot of its own on a 4-byte boundary of one stream, its words then in the console's order */
+	uint32_t na = RD32(vp + 4), nstreams = RD32(vp + 8);
+	struct {
+		uint32_t stream, offset, src_bytes, slot, slot_bytes;
+	} at[16];
+	uint32_t out_stride = 0;
+	if (na > 16u)
+		NATIVE_FAIL(4);
+	for (uint32_t i = 0; i < na; ++i) {
+		uint32_t a = vp + 16u + i * 8u;
+		uint32_t stream = RD16(a), offset = RD16(a + 2), format = RD8(a + 4), comps = RD8(a + 5), reg = RD16(a + 6);
+		uint32_t xf = native_format(format, comps);
+		if (stream >= 4u || stream >= nstreams || xf == ~0u || !comps || comps > 4u)
+			NATIVE_FAIL(5);
+		uint32_t esize = format == 9u ? 4u : (format == 8u || (format >= 2u && format <= 3u) || format == 6u || format == 7u) ? 2u : 1u;
+		uint32_t slot_bytes = esize == 4u ? 4u * comps : esize == 2u ? (comps <= 2u ? 4u : 8u) : 4u;
+		at[i].stream = stream;
+		at[i].offset = offset;
+		at[i].src_bytes = esize * comps;
+		at[i].slot = out_stride;
+		at[i].slot_bytes = slot_bytes;
+		uint32_t loc = reg / 4u;
+		GxmGpuAttr *g = &n.attrs[n.nattrs++];
+		g->usage = loc == 0u ? XSDK_USAGE_POSITION : loc == 1u ? XSDK_USAGE_COLOR : XSDK_USAGE_TEXCOORD;
+		g->usage_index = loc >= 2u ? loc - 2u : 0u;
+		g->format = xf;
+		g->stream = 0;
+		g->offset = out_stride;
+		out_stride += slot_bytes;
+	}
+	if (out_stride > 128u)
+		NATIVE_FAIL(12);
+	n.nstreams = 1;
+	n.strides[0] = out_stride;
+	/* the indices, as gpu_mesh's */
+	TSTART(1);
+	uint32_t frame = gxm_gpu_frame();
+	bool u32 = index_type == 0x01000000u;
+	uint32_t ikey[4] = {indices, count, index_type, 0x49445821u};
+	GxmGpuBuf *ib = gxm_gpu_buffer_find(ikey);
+	if (!ib || ib->checked != frame || ib->stable < 16u) {
+		uint32_t h = guest_hash(indices, count * (u32 ? 4u : 2u), 2166136261u);
+		struct { uint32_t a, n; } ia = {indices, count * (u32 ? 4u : 2u)};
+		bool missed = ib && ib->hash == h && full_check_changed(ib, frame, idx_hash_all, &ia);
+		if (ib && ib->hash == h && !missed) {
+			ib->checked = frame;
+			ib->stable++;
+		} else {
+			ib = gxm_gpu_buffer_alloc(ikey, count * 4u, h);
+			if (!ib)
+				NATIVE_FAIL(7);
+			uint32_t mx = 0;
+			for (uint32_t i = 0; i < count; ++i) {
+				uint32_t v = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+				ib->data[i] = v;
+				mx = v > mx ? v : mx;
+			}
+			ib->user = mx;
+			gxm_gpu_buffer_written(ib);
+		}
+	}
+	uint32_t need = ib->user + 1u;
+	TEND(1);
+	if (need > (1u << 20))
+		NATIVE_FAIL(8);
+	/* the vertices: the streams' bytes, each attribute into its slot */
+	uint32_t vkey[4] = {s->streams[0], s->streams[1] * 3u ^ s->streams[2] * 7u ^ s->streams[3] * 11u, vp, 0x4E415456u};
+	uint32_t sbase[4], sstride[4];
+	for (uint32_t gs = 0; gs < 4u; ++gs) {
+		sbase[gs] = s->streams[gs];
+		sstride[gs] = gs < nstreams ? RD16(vp + 16u + 16u * 8u + gs * 4u) : 0u;
+	}
+	for (uint32_t i = 0; i < na; ++i) {
+		uint32_t gs = at[i].stream, last = sbase[gs] + (need - 1u) * sstride[gs] + at[i].offset + at[i].src_bytes;
+		if (!sbase[gs] || !gow_guest_range_valid(sbase[gs], last - sbase[gs]))
+			NATIVE_FAIL(6);
+	}
+	TSTART(3);
+	GxmGpuBuf *vb = gxm_gpu_buffer_find(vkey);
+	/* draws of the same streams reach different vertices: the buffer holds the most any of them reached, and its hash
+	 * is over those (over each draw's own, the draws undid each other's buffer every frame) */
+	uint32_t have = vb ? vb->user : 0u;
+	bool rebuild = !vb || have < need;
+	if (have > need) {
+		bool ok = true;
+		for (uint32_t i = 0; i < na && ok; ++i) {
+			uint32_t gs = at[i].stream;
+			ok = gow_guest_range_valid(sbase[gs], (have - 1u) * sstride[gs] + at[i].offset + at[i].src_bytes);
+		}
+		if (ok)
+			need = have;
+	}
+	uint32_t h = 0;
+	if (!rebuild && (vb->checked != frame || vb->stable < 16u)) {
+		h = 2166136261u;
+		for (uint32_t gs = 0; gs < nstreams && gs < 4u; ++gs)
+			if (sstride[gs])
+				h = guest_hash(sbase[gs], sstride[gs] * need, h);
+		if (h == vb->hash) {
+			vb->checked = frame;
+			vb->stable++;
+		} else {
+			rebuild = true;
+		}
+	}
+	TEND(3);
+	if (rebuild) {
+		TSTART(4);
+		if (!h) {
+			h = 2166136261u;
+			for (uint32_t gs = 0; gs < nstreams && gs < 4u; ++gs)
+				if (sstride[gs])
+					h = guest_hash(sbase[gs], sstride[gs] * need, h);
+		}
+		vb = gxm_gpu_buffer_alloc(vkey, out_stride * need, h);
+		if (!vb)
+			NATIVE_FAIL(7);
+		volatile uint32_t *o = vb->data;
+		uint8_t tmp[128];
+		for (uint32_t v = 0; v < need; ++v) {
+			memset(tmp, 0, out_stride);
+			for (uint32_t i = 0; i < na; ++i) {
+				uint32_t src = sbase[at[i].stream] + v * sstride[at[i].stream] + at[i].offset;
+				const uint8_t *p = G(src);
+				uint32_t nb = at[i].src_bytes < at[i].slot_bytes ? at[i].src_bytes : at[i].slot_bytes;
+				if ((src >> 24) == ((src + nb - 1u) >> 24))
+					memcpy(tmp + at[i].slot, p, nb);
+				else
+					for (uint32_t b = 0; b < nb; ++b)
+						tmp[at[i].slot + b] = RD8(src + b);
+			}
+			for (uint32_t w = 0; w < out_stride / 4u; ++w)
+				o[w] = (uint32_t)tmp[4u * w] | (uint32_t)tmp[4u * w + 1u] << 8 | (uint32_t)tmp[4u * w + 2u] << 16 |
+					(uint32_t)tmp[4u * w + 3u] << 24;
+			o += out_stride / 4u;
+		}
+		vb->user = need;
+		gxm_gpu_buffer_written(vb);
+		TEND(4);
+	}
+	n.streams[0] = vb;
+	n.indices = ib;
+	n.index_count = count;
+	n.prim = prim;
+	n.cull = s->cull;
+	TSTART(2);
+	static float vu[256 * 4], fu[256 * 4];
+	uint32_t vr = gxm_gpu_shader_uniform_regs(vs), fr = gxm_gpu_shader_uniform_regs(ps);
+	if (vr > 256u || fr > 256u)
+		NATIVE_FAIL(11);
+	native_uniforms(s->vertex_uniforms, vr, vu);
+	native_uniforms(s->fragment_uniforms, fr, fu);
+	n.vu = vu;
+	n.fu = fu;
+	TEND(2);
+	for (unsigned u = 0; u < 4u; ++u) {
+		memcpy(n.tex[u], s->textures[u], sizeof n.tex[u]);
+		n.palette[u] = s->texture_palette[u];
+		n.clamp[u] = u == 0u ? d->clamp : false;
+	}
+	gpu_state(d, &n.st);
+	/* the game's own blend: its shaders write what GXM blends (gpu_state's turns are for the emulated shaders) */
+	n.st.blend = d->blend;
+	n.st.blend_info = d->blend_info;
+	n.vp[0] = s->viewport_set ? s->vp_xs : (float)s->target_width * 0.5f;
+	n.vp[1] = s->viewport_set ? s->vp_xo : (float)s->target_width * 0.5f;
+	n.vp[2] = s->viewport_set ? s->vp_ys : -(float)s->target_height * 0.5f;
+	n.vp[3] = s->viewport_set ? s->vp_yo : (float)s->target_height * 0.5f;
+	bool vz = s->viewport_set && s->vp_zs != 0.f;
+	n.vp[4] = vz ? s->vp_zs : 1.f;
+	n.vp[5] = vz ? s->vp_zo : 0.f;
+	TSTART(7);
+	bool drawn = gxm_gpu_draw_native(&n);
+	TEND(7);
+	if (drawn) {
+		g_native_drawn++;
+		return true;
+	}
+	NATIVE_FAIL(99);
+}
+#endif
+
 void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count)
 {
 #ifdef GOW_GPU
@@ -3537,6 +3836,10 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 		/* not a Bink movie frame: its three planes are packed on the mesh path (the CPU-transform one sampled the
 		 * luma plane alone, and the movies came out magenta) */
 		bool movie = d.fp.yuv[0] && d.fp.yuv[1] && d.fp.yuv[2] && d.fp.yuv[3];
+		if (!movie && d.vp.model && native_draw(&d, vp, fp, primitive, index_type, indices, count)) {
+			TEND(0);
+			return;
+		}
 		bool small2d = !d.vp.model && count <= 64u && !movie && !(gxm_gpu_debug & 0x400u);
 		bool on_gpu = !(gxm_gpu_debug & 2u) && !small2d && gpu_mesh(&d, vp, primitive, index_type, indices, count, mp, ucol);
 		if (!on_gpu && d.vp.model && !small2d) {

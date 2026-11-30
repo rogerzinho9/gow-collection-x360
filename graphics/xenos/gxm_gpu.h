@@ -128,6 +128,39 @@ typedef struct {
 } GxmGpuMesh;
 void gxm_gpu_draw_mesh(const GxmGpuMesh *mesh);
 
+/* ---- the game's own shaders: the Android port's SPIR-V translations of its programs, compiled for Xenos into
+ * shaders_x360.pack beside the XEX (tools/build_shader_pack.py, from the user's own copy: game data) ---- */
+typedef struct GxmGpuShader GxmGpuShader;
+/* the pack at path (once; false: none, the game's draws keep the emulated shaders) */
+bool gxm_gpu_shader_pack_open(const char *path);
+/* the program whose .gxp's FNV-1a 64 is hash; NULL when the pack hasn't it (or its container didn't load) */
+const GxmGpuShader *gxm_gpu_shader(uint64_t hash);
+/* its uniform block's registers (the default uniform buffer's words, 4 a register), 0 none */
+uint32_t gxm_gpu_shader_uniform_regs(const GxmGpuShader *s);
+/* its sampler for texture unit unit, false none */
+bool gxm_gpu_shader_samples(const GxmGpuShader *s, unsigned unit);
+typedef struct {
+	uint32_t usage, usage_index, format, stream, offset; /* as XsdkVertexElement's */
+} GxmGpuAttr;
+typedef struct {
+	GxmGpuDraw st;                 /* blend, depth, scissor, bias (the textures below, not st's) */
+	const GxmGpuShader *vs, *ps;
+	uint32_t prim, cull;           /* as GxmGpuMesh's */
+	const GxmGpuBuf *streams[4];   /* the game's vertex streams, copied word for word (each word's bytes swapped) */
+	uint32_t strides[4], nstreams;
+	GxmGpuAttr attrs[16];
+	uint32_t nattrs;
+	const GxmGpuBuf *indices;
+	uint32_t index_count;
+	const float *vu, *fu;          /* the default uniform buffers' words as floats, uniform_regs * 4 of them */
+	uint32_t tex[4][4], palette[4];
+	bool clamp[4];
+	float vp[6];                   /* as GxmGpuMesh's */
+} GxmGpuNative;
+/* false: not drawn (a texture is a render target's, or the vertex shader didn't take the layout): the caller draws it
+ * its own way */
+bool gxm_gpu_draw_native(const GxmGpuNative *n);
+
 /* from gxm_soft.c: a texture decoded to 0xAABBGGRR (red low), w x h; and the hash that tells it changed */
 bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *rgba);
 /* a replacement for the texture from the game folder's texture packs (tools/make_texpack.py: xbox_font_gow1.bin and

@@ -132,6 +132,12 @@ static bool skip_all_videos(void)
 	return known == 1;
 }
 
+/* a file beside the game's files: its host path in out (false: too long) */
+bool gow_hle_app0_path(const char *name, char *out, unsigned n)
+{
+	return (unsigned)snprintf(out, n, "%s%c%s", g_app0, SEP, name) < n;
+}
+
 /* a small text file beside the game's files (diagnostics): its first n - 1 bytes in out, false when it is not there */
 bool gow_hle_app0_text(const char *name, char *out, unsigned n)
 {

@@ -47,6 +47,10 @@ typedef struct {
 	uint32_t owner_mutex; /* condition: the work area of its mutex */
 	bool recursive;
 	uint32_t mowner, mcount; /* mutexes: the owning thread (mutex_self) and its lock count; cond: released */
+	/* mutexes: the threads waiting, in the order they came, with the count each locks: an unlock hands the lock to the
+	 * first (the Vita's kernel does), so no thread that comes later takes it in between */
+	uint32_t q_id[32], q_n[32];
+	uint32_t q_head, q_len;
 	bool delete_on_exit;  /* thread: deleted (or ExitDeleteThread): its stack goes back when it ends */
 } Obj;
 
@@ -120,30 +124,148 @@ static void mx_init(Obj *o, uint32_t count)
 	pthread_cond_init(&o->cond, 0);
 	o->mcount = count;
 	o->mowner = count ? mutex_self() : 0u;
+	o->q_head = o->q_len = 0;
 }
 
+static __thread int t_held; /* locks (lightweight and kernel mutexes) this thread owns */
+static __thread bool t_fios; /* one of FIOS's threads (they take turns: see the Vita's scheduling, below) */
+/* diagnostics: each thread's last lock operations (op, work area, the import call they were at), dumped with the
+ * mutexes held when the game stops drawing */
+static struct {
+	char op;
+	uint32_t work;
+	uint64_t k;
+} g_lockhist[32][24];
+static uint32_t g_lockhist_n[32];
+static void lock_note(char op, uint32_t work)
+{
+	uint32_t me = mutex_self();
+	if (me >= 32u)
+		return;
+	uint32_t i = g_lockhist_n[me]++ % 24u;
+	g_lockhist[me][i].op = op;
+	g_lockhist[me][i].work = work;
+	g_lockhist[me][i].k = gow_vita_import_calls();
+}
+static void gow_hle_block_begin_for(uint32_t prefer);
+
 /* a lock held by another thread is waited for; the owner locks again (recursion) */
+/* the thread's place in o's queue taken out (it got the lock some other way) */
+static void mx_dequeue(Obj *o, uint32_t me)
+{
+	for (uint32_t k = 0; k < o->q_len; ++k) {
+		uint32_t at = (o->q_head + k) % 32u;
+		if (o->q_id[at] != me)
+			continue;
+		for (uint32_t j = k; j + 1u < o->q_len; ++j) {
+			uint32_t a = (o->q_head + j) % 32u, b = (o->q_head + j + 1u) % 32u;
+			o->q_id[a] = o->q_id[b];
+			o->q_n[a] = o->q_n[b];
+		}
+		o->q_len--;
+		return;
+	}
+}
+
+/* o let go by the current thread: handed to the first thread waiting when the current thread isn't one of FIOS's (on
+ * the Vita it runs on another core: its unlock gives the lock to the waiting thread), else free, for whoever has the
+ * turn (on the Vita's one core the running thread may take it again before the waiting one runs) */
+static void mx_release_locked(Obj *o)
+{
+	o->mowner = 0;
+	o->mcount = 0;
+	if (o->q_len && !t_fios) {
+		o->mowner = o->q_id[o->q_head];
+		o->mcount = o->q_n[o->q_head];
+		o->q_head = (o->q_head + 1u) % 32u;
+		o->q_len--;
+	}
+	pthread_cond_broadcast(&o->cond);
+}
+
+/* a lock held by another thread is waited for, in o's queue; the owner locks again (recursion). The two ways a lock
+ * comes free (mx_release_locked) are each what kept FIOS's threads from waiting for each other: SceFiosIO held
+ * SceFiosScheduler and waited for the SceFiosChunk the main thread held; let go free, SceFiosCallback, which had the
+ * turn, took SceFiosChunk and then waited for SceFiosScheduler. Handed over always, SceFiosIO let SceFiosChunk go to
+ * SceFiosCallback, took SceFiosScheduler and wanted SceFiosChunk back. */
 static void mx_lock(Obj *o, uint32_t n)
 {
 	uint32_t me = mutex_self();
 	pthread_mutex_lock(&g_mx);
-	while (o->mcount && o->mowner != me) {
-		/* held by another: this thread blocks (a FIOS thread gives its turn back) until it is free, takes its turn
-		 * back, and only then takes the lock. Taking the lock first and waiting for the turn while owning it let the
-		 * FIOS thread that had the turn run into it while holding another (SceFiosIO held SceFiosScheduler and waited
-		 * for the SceFiosChunk that SceFiosCallback had just been given, SceFiosCallback then waited for
-		 * SceFiosScheduler: the game stopped before its first frame) */
+	/* a thread not of FIOS's (another core on the Vita) takes a free lock only if no one waits for it: it waited behind
+	 * them (it took SceFiosChunk ahead of the FIOS thread waiting for it and, letting it go, handed it to that thread,
+	 * which then waited for the SceFiosScheduler the next one held) */
+	bool busy = (o->mcount && o->mowner != me) || (!o->mcount && !t_fios && o->q_len);
+	if (busy) {
+		lock_note('w', o->work);
+		bool queued = o->q_len < 32u;
+		if (queued) {
+			uint32_t at = (o->q_head + o->q_len++) % 32u;
+			o->q_id[at] = me;
+			o->q_n[at] = n;
+		}
+		uint32_t owner = o->mowner;
 		pthread_mutex_unlock(&g_mx);
-		gow_hle_block_begin();
+		gow_hle_block_begin_for(owner); /* the owner runs next and lets it go */
 		pthread_mutex_lock(&g_mx);
-		while (o->mcount && o->mowner != me)
+		bool have_turn = false;
+		for (;;) {
+			if (o->mowner == me) {
+				t_held++; /* handed over, with its count */
+				break;
+			}
+			if (!o->mcount && !t_fios) {
+				/* free, and no FIOS turn: taken at the queue's head (or with no queue) */
+				if (!queued || (o->q_len && o->q_id[o->q_head] == me)) {
+					if (queued)
+						mx_dequeue(o, me);
+					o->mowner = me;
+					o->mcount = n;
+					t_held++;
+					break;
+				}
+				pthread_cond_wait(&o->cond, &g_mx);
+				continue;
+			}
+			if (!o->mcount) {
+				/* free: taken with the turn in hand */
+				if (!have_turn) {
+					pthread_mutex_unlock(&g_mx);
+					gow_hle_block_end();
+					have_turn = true;
+					pthread_mutex_lock(&g_mx);
+					continue;
+				}
+				if (queued)
+					mx_dequeue(o, me);
+				o->mowner = me;
+				o->mcount = n;
+				t_held++;
+				break;
+			}
+			if (have_turn) {
+				/* taken by another meanwhile: the turn back to it */
+				owner = o->mowner;
+				pthread_mutex_unlock(&g_mx);
+				gow_hle_block_begin_for(owner);
+				have_turn = false;
+				pthread_mutex_lock(&g_mx);
+				continue;
+			}
 			pthread_cond_wait(&o->cond, &g_mx);
-		pthread_mutex_unlock(&g_mx);
-		gow_hle_block_end();
-		pthread_mutex_lock(&g_mx);
+		}
+		if (!have_turn) {
+			pthread_mutex_unlock(&g_mx);
+			gow_hle_block_end();
+			pthread_mutex_lock(&g_mx);
+		}
+	} else {
+		if (!o->mcount)
+			t_held++;
+		o->mowner = me;
+		o->mcount += n;
 	}
-	o->mowner = me;
-	o->mcount += n;
+	lock_note('L', o->work);
 	pthread_mutex_unlock(&g_mx);
 }
 
@@ -151,11 +273,14 @@ static bool mx_trylock(Obj *o, uint32_t n)
 {
 	uint32_t me = mutex_self();
 	pthread_mutex_lock(&g_mx);
-	bool ok = !o->mcount || o->mowner == me;
+	bool ok = (!o->mcount && (t_fios || !o->q_len)) || (o->mcount && o->mowner == me);
 	if (ok) {
+		if (!o->mcount)
+			t_held++;
 		o->mowner = me;
 		o->mcount += n;
 	}
+	lock_note(ok ? 'T' : 't', o->work);
 	pthread_mutex_unlock(&g_mx);
 	return ok;
 }
@@ -169,9 +294,10 @@ static bool mx_unlock(Obj *o, uint32_t n)
 	if (ok) {
 		o->mcount -= n;
 		if (!o->mcount) {
-			o->mowner = 0;
-			pthread_cond_broadcast(&o->cond);
+			t_held--;
+			mx_release_locked(o);
 		}
+		lock_note('U', o->work);
 	}
 	pthread_mutex_unlock(&g_mx);
 	return ok;
@@ -189,6 +315,19 @@ void gow_hle_dump_mutexes(void)
 				o->name, (unsigned)o->work, (unsigned)o->mcount, (unsigned)o->mowner);
 	}
 	pthread_mutex_unlock(&g_mx);
+	/* each thread's last lock operations: L locked, w waits for it, T tried and took, t tried and failed, U unlocked,
+	 * C let go to wait on a condition, - turn given (to the thread after it), + turn taken */
+	for (uint32_t id = 1; id < 32u; ++id) {
+		uint32_t n = g_lockhist_n[id];
+		if (!n)
+			continue;
+		char line[600];
+		size_t o = (size_t)snprintf(line, sizeof line, "vita:   locks of thread id %u:", (unsigned)id);
+		for (uint32_t j = n > 24u ? n - 24u : 0u; j < n && o < sizeof line - 24u; ++j)
+			o += (size_t)snprintf(line + o, sizeof line - o, " %c%X@%u", g_lockhist[id][j % 24u].op,
+				(unsigned)(g_lockhist[id][j % 24u].work & 0xFFFFu), (unsigned)(g_lockhist[id][j % 24u].k % 100000u));
+		xsdk_log_write("%s", line);
+	}
 }
 
 /* sceKernelCreateLwMutex(work, name, attr, init_count, opt) */
@@ -235,10 +374,19 @@ static void h_trylock_lwmutex(Cpu *c)
 		return;
 	}
 	bool ok = mx_trylock(o, A1 ? A1 : 1u);
-	if (!ok) {
+	static __thread uint32_t fails;
+	if (ok) {
+		fails = 0;
+	} else if (t_held == 0 || ++fails >= 64u) {
 		/* a FIOS thread trying again and again would keep the turn from the one holding the lock: it gives it up for
-		 * a moment (GoW I's first level stopped loading, its calls spinning) */
-		gow_hle_block_begin();
+		 * a moment (GoW I's first level stopped loading, its calls spinning), to the owner first. Not while it holds
+		 * locks of its own (on the Vita a try never gives the turn away: a thread that came in between took another
+		 * lock, and the two waited for each other), unless it has tried long enough that the owner must run */
+		fails = 0;
+		pthread_mutex_lock(&g_mx);
+		uint32_t owner = o->mowner;
+		pthread_mutex_unlock(&g_mx);
+		gow_hle_block_begin_for(owner);
 #if defined(__PPC__) || defined(__powerpc__)
 		xsdk_thread_sleep(0);
 #else
@@ -368,9 +516,10 @@ static void h_wait_lwcond(Cpu *c)
 	pthread_mutex_lock(&g_mx);
 	/* the mutex let go (however often it was locked), the condition waited for, the mutex taken back as it was */
 	uint32_t held = m->mowner == me ? m->mcount : 1u;
-	m->mcount = 0;
-	m->mowner = 0;
-	pthread_cond_broadcast(&m->cond);
+	if (m->mowner == me && m->mcount)
+		t_held--;
+	lock_note('C', m->work);
+	mx_release_locked(m);
 	int r = 0;
 	if (A1) {
 		uint32_t us = RD32(A1);
@@ -545,20 +694,57 @@ static __thread Obj *t_self;
  * SceFiosChunk: the game stopped before its first frame). They run one at a time here: each holds g_fios_turn while it
  * runs and lets it go only where it blocks on another thread (a lock taken by another, a condition, a sleep, a wait).
  * A file read keeps it: it ends by itself, and giving the turn back there let the deadlock above happen again. */
-static pthread_mutex_t g_fios_turn = PTHREAD_MUTEX_INITIALIZER;
-static __thread bool t_fios;
+/* The turn goes first to a thread named when it's given back (gow_hle_block_begin_for), while that thread waits for
+ * it: the owner of the lock the giving thread waits for, so that owner runs next and lets it go, and no third thread
+ * comes in between to take another lock (it did: SceFiosIO took SceFiosScheduler while SceFiosCallback, holding
+ * SceFiosChunk, had stepped aside for a moment, and the two then waited for each other). */
+static pthread_mutex_t g_turn_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_turn_cv = PTHREAD_COND_INITIALIZER;
+static uint32_t g_turn_holder, g_turn_prefer; /* mutex ids (mutex_self), 0 none */
+static uint8_t g_turn_waiting[256];
 static __thread int t_fios_out; /* nested blocks: the turn is given back once */
 
-void gow_hle_block_begin(void)
+static void turn_take(void)
+{
+	uint32_t me = mutex_self();
+	lock_note('+', 0);
+	pthread_mutex_lock(&g_turn_mx);
+	if (me < 256u)
+		g_turn_waiting[me] = 1;
+	while (g_turn_holder || (g_turn_prefer && g_turn_prefer != me && g_turn_prefer < 256u && g_turn_waiting[g_turn_prefer]))
+		pthread_cond_wait(&g_turn_cv, &g_turn_mx);
+	if (me < 256u)
+		g_turn_waiting[me] = 0;
+	g_turn_holder = me;
+	if (g_turn_prefer == me)
+		g_turn_prefer = 0;
+	pthread_mutex_unlock(&g_turn_mx);
+}
+
+static void turn_give(uint32_t prefer)
+{
+	lock_note('-', prefer);
+	pthread_mutex_lock(&g_turn_mx);
+	g_turn_holder = 0;
+	if (prefer && prefer != mutex_self())
+		g_turn_prefer = prefer;
+	pthread_cond_broadcast(&g_turn_cv);
+	pthread_mutex_unlock(&g_turn_mx);
+}
+
+/* the turn given back, to go to the thread prefer (0: any) first */
+static void gow_hle_block_begin_for(uint32_t prefer)
 {
 	if (t_fios && t_fios_out++ == 0)
-		pthread_mutex_unlock(&g_fios_turn);
+		turn_give(prefer);
 }
+
+void gow_hle_block_begin(void) { gow_hle_block_begin_for(0); }
 
 void gow_hle_block_end(void)
 {
 	if (t_fios && --t_fios_out == 0)
-		pthread_mutex_lock(&g_fios_turn);
+		turn_take();
 }
 
 /* the calling thread's name (the game's), for traces */
@@ -580,7 +766,7 @@ static void *thread_main(void *arg)
 #endif
 	if (!strncmp(o->name, "SceFios", 7)) {
 		t_fios = true;
-		pthread_mutex_lock(&g_fios_turn);
+		turn_take();
 	}
 	recomp_tpidruro = gow_vita_tls_block();
 	Cpu c;
@@ -606,7 +792,7 @@ static void *thread_main(void *arg)
 	if (t_fios) {
 		t_fios = false;
 		if (!t_fios_out)
-			pthread_mutex_unlock(&g_fios_turn);
+			turn_give(0);
 	}
 	/* the thread's own guest memory goes back to the heap */
 	gow_vita_tls_free(recomp_tpidruro);
