@@ -167,6 +167,10 @@ bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *
  * the like), keyed as the Android port's packs; its texels 0xAABBGGRR, w x h; false: none */
 bool gxm_soft_texture_pack(const uint32_t tex[4], const uint32_t **rgba, uint32_t *w, uint32_t *h);
 uint32_t gxm_soft_texture_hash(const uint32_t tex[4], uint32_t palette);
+/* from gxm_soft.c: the Android port's HD texture for tex (hd_<game>.pack), DXT5 levels from the first at most cap a
+ * side, w x h, levels; malloc'd (the caller frees it), NULL none. orig: tex decoded (0xAABBGGRR), for the alpha */
+uint8_t *gxm_soft_hd_texture(const uint32_t tex[4], uint32_t palette, const uint32_t *orig, uint32_t cap, uint32_t *w,
+	uint32_t *h, uint32_t *levels);
 /* k: the movie's constants (yscale, crc, cbc, adj, consta): rgba is its colour; 0: the planes packed (r y, g cr, b cb) */
 bool gxm_soft_decode_yuv(const uint32_t y[4], const uint32_t cr[4], const uint32_t cb[4], const float k[20],
 	uint32_t *rgba);

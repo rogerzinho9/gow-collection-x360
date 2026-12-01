@@ -73,6 +73,7 @@ God Of War Collection/
   exec/            dados dos jogos (do Vita)
   movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
   debug_overlay.txt  (opcional) o painel de depuração desde o início
+  hd_gow1.pack hd_gow2.pack  (opcional) as texturas HD do port Android (tools/build_hd_pack.py)
   shaders_x360.pack  os shaders do próprio jogo para o Xenos (tools/build_shader_pack.py): sem ele, os modelos usam
                    os shaders aproximados do port
 ```
@@ -138,6 +139,21 @@ vai para o pendrive, nunca para o repositório.
 ```sh
 adb pull "/sdcard/God of War Collection/shaders" spv
 tools/build_shader_pack.py spv shaders_x360.pack --jobs 4
+```
+
+### Texturas HD
+
+As texturas HD opcionais do port Android (o app as instala em `/sdcard/God of War Collection/data/texpack`,
+decifradas com a chave da sua cópia do jogo) viram `hd_gow1.pack` e `hd_gow2.pack`: cada PNG reduzido a potência de 2
+de no máximo 512 px, comprimido em DXT5 com mipmaps. O console escolhe a mesma textura que o port (chave FNV-1a 64 de
+largura, altura, primeiros bytes e paleta), acerta o alfa pela textura original como o port faz e a usa no máximo com o
+dobro do lado da original (ocupa na GPU o mesmo que a original em RGBA). O modo "texturas HD desligadas" do painel
+compara.
+
+```sh
+adb pull "/sdcard/God of War Collection/data/texpack" texpack
+tools/build_hd_pack.py texpack/gow1 hd_gow1.pack --jobs 4
+tools/build_hd_pack.py texpack/gow2 hd_gow2.pack --jobs 4
 ```
 
 Os dois jogos ficam em XEXs separados porque o console dá 480 MB ao título: um XEX com os dois tinha 80 MB de

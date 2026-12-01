@@ -383,6 +383,45 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 		pool_release(off, (nt.size_bytes + PAGE - 1u) & ~(PAGE - 1u));
 		return &g_white;
 	}
+	if (!pack && !g_yuv_cr) {
+		/* the Android port's HD texture for it (gxm_soft.c), DXT5 with its levels, at most twice the original's size
+		 * a side and 512 (the GPU pool: as large as the original in RGBA) */
+		uint32_t hw = 0, hh = 0, hl = 0, cap = 2u * (w > h ? w : h);
+		cap = cap < 64u ? 64u : cap > 512u ? 512u : cap;
+		uint8_t *hd = gxm_soft_hd_texture(tex, palette, g_upload, cap, &hw, &hh, &hl);
+		XsdkTexture ht;
+		uint32_t hoff = 0;
+		if (hd && NT_SUCCESS(xsdk_texture_init(&ht, XSDK_FORMAT_DXT5, hw, hh, hl, true))) {
+			pool_release(off, (nt.size_bytes + PAGE - 1u) & ~(PAGE - 1u));
+			if (pool_get(ht.size_bytes, &hoff)) {
+				xsdk_texture_attach(&ht, g_pool + hoff / 4u);
+				const uint8_t *p = hd;
+				for (uint32_t l = 0, lw = hw, lh = hh; l < hl; ++l) {
+					uint32_t bw = lw / 4u ? lw / 4u : 1u, bh = lh / 4u ? lh / 4u : 1u;
+					xsdk_texture_upload(&ht, l, p, bw * 16u);
+					p += (size_t)bw * bh * 16u;
+					lw = lw > 1u ? lw / 2u : 1u;
+					lh = lh > 1u ? lh / 2u : 1u;
+				}
+				free(hd);
+				xsdk_gpu_invalidate(ht.address, ht.size_bytes);
+				memcpy(victim->key, key, sizeof key);
+				victim->tex = ht;
+				victim->off = hoff;
+				victim->size = (ht.size_bytes + PAGE - 1u) & ~(PAGE - 1u);
+				victim->hash = tex_hash_of(tex, palette);
+				victim->checked = victim->used = g_frame;
+				victim->rewrites = rewrites;
+				victim->live = true;
+				g_ns_upload += now_ns() - up0;
+				++g_uploads;
+				return &victim->tex;
+			}
+			free(hd);
+			return &g_white;
+		}
+		free(hd);
+	}
 	/* 0xAABBGGRR to the format's 0xAARRGGBB */
 	for (uint32_t i = 0, n = w * h; i < n; ++i) {
 		uint32_t c = g_upload[i];
