@@ -889,6 +889,269 @@ bool gxm_soft_texture_pack(const uint32_t tex[4], const uint32_t **rgba, uint32_
 	return true;
 }
 
+/* ---- the Android port's HD textures (its optional pack, from your own copy: tools/build_hd_pack.py makes
+ * hd_gow1.pack / hd_gow2.pack beside the XEX) ----
+ * Keyed as the port keys them (texpack_key in its hle_gxm.cpp): FNV-1a 64 of the width and height and the first
+ * min(4096, base level) bytes, the palette's 1024 bytes after for P8. The pack comes from the PS2's fan-made one: its
+ * alpha is set against the Vita's own texture as the port does (texpack_ajustar): the Vita's alpha uniform, that
+ * value; drawn otherwise (correlation of the 16x16 cells' means under 0.55, or no cut-out in the PNG where the Vita
+ * has one), the Vita's alpha enlarged; the same drawing, the PNG's scaled to the Vita's mean. An empty PNG over a
+ * visible texture is left out. Each is DXT5 (its alpha blocks apart from the colour's, so this costs little). */
+static unsigned g_debug_value; /* (gpu_debug_update's, below: FFFFFFFC leaves the HD textures out) */
+static struct {
+	char program[8];
+	bool tried;
+	FILE *f;
+	uint32_t n;
+	uint8_t *index; /* n entries of 24 bytes (the pack's) */
+} g_hd;
+
+static uint32_t le32p(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+static void hd_open(void)
+{
+	const char *program = gow_vita_program();
+	if (g_hd.tried && !strcmp(g_hd.program, program))
+		return;
+	if (g_hd.f)
+		fclose(g_hd.f);
+	free(g_hd.index);
+	memset(&g_hd, 0, sizeof g_hd);
+	snprintf(g_hd.program, sizeof g_hd.program, "%s", program);
+	g_hd.tried = true;
+	char name[48];
+	snprintf(name, sizeof name, "hd_%s.pack", program);
+	FILE *f = fopen(name, "rb");
+	if (!f)
+		return;
+	uint8_t h[12];
+	if (fread(h, 1, 12, f) != 12 || memcmp(h, "HDPK", 4) || le32p(h + 4) != 1u) {
+		fclose(f);
+		return;
+	}
+	uint32_t n = le32p(h + 8);
+	uint8_t *ix = n ? malloc((size_t)n * 24u) : 0;
+	if (!ix || fread(ix, 24, n, f) != n) {
+		free(ix);
+		fclose(f);
+		return;
+	}
+	g_hd.f = f;
+	g_hd.n = n;
+	g_hd.index = ix;
+	xsdk_log_write("vita: HD textures: %u in %s", (unsigned)n, name);
+}
+
+/* the base level's bytes, as the port works them out for its key (only those under 4096 matter) */
+static uint32_t base_bytes_of(const uint32_t tex[4])
+{
+	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16, base = tex[1] & 0xFF000000u;
+	switch (base) {
+	case 0x0C000000u: return w * h * 4u;
+	case 0x05000000u: case 0x01000000u: return w * h * 2u;
+	case 0x95000000u: case 0x00000000u: return w * h;
+	case 0x94000000u: return (w * h + 1u) / 2u;
+	case 0x85000000u: return ((w + 3u) / 4u) * ((h + 3u) / 4u) * 8u;
+	case 0x86000000u: case 0x87000000u: return ((w + 3u) / 4u) * ((h + 3u) / 4u) * 16u;
+	default: return 4096u;
+	}
+}
+
+/* a DXT5 alpha block (its 8 bytes in memory order) for 16 alphas */
+static void dxt5_alpha(const uint8_t a[16], uint8_t out[8])
+{
+	uint8_t lo = 255, hi = 0;
+	for (int i = 0; i < 16; ++i) {
+		lo = a[i] < lo ? a[i] : lo;
+		hi = a[i] > hi ? a[i] : hi;
+	}
+	out[0] = hi;
+	out[1] = lo;
+	uint64_t bits = 0;
+	if (hi != lo) {
+		int pal[8] = {hi, lo};
+		for (int k = 1; k <= 6; ++k)
+			pal[k + 1] = ((7 - k) * hi + k * lo) / 7;
+		for (int i = 0; i < 16; ++i) {
+			int best = 0, bd = 1 << 20;
+			for (int k = 0; k < 8; ++k) {
+				int d = a[i] - pal[k];
+				d = d < 0 ? -d : d;
+				if (d < bd) {
+					bd = d;
+					best = k;
+				}
+			}
+			bits |= (uint64_t)best << (3 * i);
+		}
+	}
+	for (int k = 0; k < 6; ++k)
+		out[2 + k] = (uint8_t)(bits >> (8 * k));
+}
+
+/* the HD replacement of tex: its DXT5 levels from the one at most `cap` texels a side (16-bit words swapped as Xenos
+ * reads them), w x h that level, levels of them; NULL when there is none. orig: the Vita's texture decoded
+ * (0xAABBGGRR), for the alpha */
+uint8_t *gxm_soft_hd_texture(const uint32_t tex[4], uint32_t palette, const uint32_t *orig, uint32_t cap, uint32_t *w,
+	uint32_t *h, uint32_t *levels)
+{
+	hd_open();
+	uint32_t tw = tex[2] & 0xFFFFu, th = tex[2] >> 16;
+	if (!g_hd.f || !tex[0] || !tw || !th || g_debug_value == 0xFFFFFFFCu)
+		return 0;
+	uint32_t nb = base_bytes_of(tex);
+	nb = nb < 4096u ? nb : 4096u;
+	if (!nb || !gow_guest_range_valid(tex[0], nb))
+		return 0;
+	uint64_t k = 0xCBF29CE484222325ull;
+	for (int b = 0; b < 4; ++b)
+		k = (k ^ (uint8_t)(tw >> (8 * b))) * 0x100000001B3ull;
+	for (int b = 0; b < 4; ++b)
+		k = (k ^ (uint8_t)(th >> (8 * b))) * 0x100000001B3ull;
+	for (uint32_t i = 0; i < nb; ++i)
+		k = (k ^ RD8(tex[0] + i)) * 0x100000001B3ull;
+	uint64_t keys[2] = {k, 0};
+	int nkeys = 1;
+	uint32_t pal = palette;
+	if ((tex[1] & 0xFF000000u) == 0x95000000u && pal && gow_guest_range_valid(pal, 1024u)) {
+		uint64_t kp = k;
+		for (uint32_t i = 0; i < 1024u; ++i)
+			kp = (kp ^ RD8(pal + i)) * 0x100000001B3ull;
+		keys[0] = kp; /* the palette's key first, as the port tries it */
+		keys[1] = k;
+		nkeys = 2;
+	}
+	const uint8_t *e = 0;
+	for (int q = 0; q < nkeys && !e; ++q) {
+		uint32_t lo = 0, hi = g_hd.n;
+		while (lo < hi) {
+			uint32_t mid = (lo + hi) / 2u;
+			const uint8_t *m = g_hd.index + (size_t)mid * 24u;
+			uint64_t mk = (uint64_t)le32p(m) | (uint64_t)le32p(m + 4) << 32;
+			if (mk < keys[q])
+				lo = mid + 1u;
+			else
+				hi = mid;
+		}
+		if (lo < g_hd.n) {
+			const uint8_t *m = g_hd.index + (size_t)lo * 24u;
+			if (((uint64_t)le32p(m) | (uint64_t)le32p(m + 4) << 32) == keys[q])
+				e = m;
+		}
+	}
+	if (!e)
+		return 0;
+	uint32_t off = le32p(e + 8), size = le32p(e + 12), hw = e[16] | e[17] << 8, hh = e[18] | e[19] << 8;
+	uint32_t fmt = e[20], nlev = e[21];
+	if (fmt != 5u || !nlev || size < 256u)
+		return 0;
+	uint8_t *buf = malloc(size);
+	if (!buf)
+		return 0;
+	if (fseek(g_hd.f, (long)off, SEEK_SET) != 0 || fread(buf, 1, size, g_hd.f) != size) {
+		free(buf);
+		return 0;
+	}
+	/* the alpha, as the port sets it: the 16x16 cells' means of the Vita's texture and of the PNG (its signature) */
+	double so[256], mo = 0, mp = 0, ao = 0, ap = 0;
+	for (int cy = 0; cy < 16; ++cy)
+		for (int cx = 0; cx < 16; ++cx) {
+			uint32_t x0 = (uint32_t)cx * tw / 16u, x1 = ((uint32_t)cx + 1u) * tw / 16u, y0 = (uint32_t)cy * th / 16u,
+				y1 = ((uint32_t)cy + 1u) * th / 16u;
+			x1 = x1 > x0 ? x1 : x0 + 1u;
+			y1 = y1 > y0 ? y1 : y0 + 1u;
+			double s = 0;
+			uint32_t c = 0;
+			for (uint32_t y = y0; y < y1 && y < th; ++y)
+				for (uint32_t x = x0; x < x1 && x < tw; ++x, ++c)
+					s += orig[y * tw + x] >> 24;
+			so[cy * 16 + cx] = c ? s / c : 0;
+		}
+	for (int c = 0; c < 256; ++c) {
+		ao += so[c];
+		ap += buf[c];
+	}
+	if (ap < 0.01 * ao) {
+		free(buf); /* an empty PNG over a visible texture */
+		return 0;
+	}
+	mo = ao / 256.0;
+	mp = ap / 256.0;
+	double vo = 0, vp = 0, cov = 0;
+	for (int c = 0; c < 256; ++c) {
+		double a = so[c] - mo, b = buf[c] - mp;
+		vo += a * a;
+		vp += b * b;
+		cov += a * b;
+	}
+	double sdo = sqrt(vo / 256), sdp = sqrt(vp / 256), corr = sdo > 1e-6 && sdp > 1e-6 ? cov / sqrt(vo * vp) : 0.0;
+	int mode = sdo < 6.0 ? 1 : (sdp < 6.0 || corr < 0.55) ? 2 : 3;
+	uint8_t *data = buf + 256;
+	uint32_t lw = hw, lh = hh;
+	for (uint32_t l = 0; l < nlev; ++l) {
+		uint32_t bw = lw / 4u ? lw / 4u : 1u, bh = lh / 4u ? lh / 4u : 1u;
+		for (uint32_t by = 0; by < bh; ++by)
+			for (uint32_t bx = 0; bx < bw; ++bx) {
+				uint8_t *blk = data + ((size_t)by * bw + bx) * 16u, ab[8];
+				/* (the 16-bit words swapped: back to memory order to edit, swapped again after) */
+				for (int i = 0; i < 8; i += 2) {
+					ab[i] = blk[i + 1];
+					ab[i + 1] = blk[i];
+				}
+				if (mode == 1) {
+					uint8_t a = (uint8_t)(mo > 255.0 ? 255.0 : mo + 0.5);
+					memset(ab, 0, 8);
+					ab[0] = ab[1] = a;
+				} else if (mode == 2) {
+					/* the Vita's alpha, enlarged (nearest texel of the original for each of the block's) */
+					uint8_t a16[16];
+					for (int i = 0; i < 16; ++i) {
+						uint32_t px = bx * 4u + (uint32_t)(i & 3), py = by * 4u + (uint32_t)(i >> 2);
+						uint32_t ox = (uint32_t)((uint64_t)px * tw / (lw ? lw : 1u)), oy = (uint32_t)((uint64_t)py * th / (lh ? lh : 1u));
+						ox = ox < tw ? ox : tw - 1u;
+						oy = oy < th ? oy : th - 1u;
+						a16[i] = (uint8_t)(orig[oy * tw + ox] >> 24);
+					}
+					dxt5_alpha(a16, ab);
+				} else if (mp > 0.5) {
+					/* the PNG's alpha scaled to the Vita's mean */
+					double f = mo / mp;
+					for (int i = 0; i < 2; ++i) {
+						double v = ab[i] * f;
+						ab[i] = (uint8_t)(v > 255.0 ? 255.0 : v + 0.5);
+					}
+				}
+				for (int i = 0; i < 8; i += 2) {
+					blk[i] = ab[i + 1];
+					blk[i + 1] = ab[i];
+				}
+			}
+		data += (size_t)bw * bh * 16u;
+		lw = lw > 1u ? lw / 2u : 1u;
+		lh = lh > 1u ? lh / 2u : 1u;
+	}
+	/* from the first level no larger than cap (the console's GPU pool): the levels above it skipped */
+	data = buf + 256;
+	lw = hw;
+	lh = hh;
+	uint32_t skip = 0;
+	while (skip + 1u < nlev && (lw > cap || lh > cap)) {
+		data += (size_t)(lw / 4u ? lw / 4u : 1u) * (lh / 4u ? lh / 4u : 1u) * 16u;
+		lw /= 2u;
+		lh /= 2u;
+		++skip;
+	}
+	memmove(buf, data, size - (size_t)(data - buf));
+	*w = lw;
+	*h = lh;
+	*levels = nlev - skip;
+	static unsigned said;
+	if (said++ < 12u)
+		xsdk_log_write("vita: HD texture %016llx: %ux%u, %u levels, alpha %s", (unsigned long long)k, (unsigned)lw,
+			(unsigned)lh, (unsigned)(nlev - skip), mode == 1 ? "uniform as the Vita's" : mode == 2 ? "from the Vita's" : "scaled");
+	return buf;
+}
+
 uint32_t gxm_soft_texture_hash(const uint32_t tex[4], uint32_t palette) { return tex_hash(tex, palette); }
 
 /* a Bink frame's three linear U8 planes in one texture of the luma's size: red luma, green Cr, blue Cb (the chroma
@@ -2112,6 +2375,7 @@ static const struct {
 	{0x200u, "magenta onde a superficie foi restaurada"},
 	{0x8000000u, "modelos com textura branca"},
 	{0x80000u, "luz plana (so ambiente)"},
+	{0xFFFFFFFCu, "texturas HD desligadas"},
 };
 static int g_pad_mode = -1; /* -1: gpu_debug.txt decides */
 static uint64_t g_native_total; /* draws by the game's own shaders so far */
@@ -2137,7 +2401,7 @@ static void gpu_debug_update(void)
 {
 	if (g_pad_mode >= 0) {
 		unsigned v = k_debug_modes[g_pad_mode].value;
-		g_debug_value = v >= 0xFFFFFFFDu ? v : 0u;
+		g_debug_value = v >= 0xFFFFFFFCu ? v : 0u;
 		gxm_gpu_debug = g_debug_value ? 0u : v;
 		return;
 	}
@@ -2175,7 +2439,7 @@ static void gpu_debug_update(void)
 	if (k != last) {
 		last = k;
 		gxm_gpu_debug = modes[k];
-		g_debug_value = gxm_gpu_debug >= 0xFFFFFFFDu ? gxm_gpu_debug : 0u;
+		g_debug_value = gxm_gpu_debug >= 0xFFFFFFFCu ? gxm_gpu_debug : 0u;
 		if (g_debug_value)
 			gxm_gpu_debug = 0;
 		xsdk_log_write("vita: gpu debug mode %X (frame %u)", gxm_gpu_debug, (unsigned)gxm_gpu_frame());
