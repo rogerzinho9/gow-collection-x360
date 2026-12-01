@@ -1897,6 +1897,7 @@ static int button_of_symbol(uint32_t count)
 	case 30: return 0; /* cross -> A */
 	case 27: return 3; /* triangle -> Y */
 	case 24: return 2; /* square (an outline of four quads) -> X */
+	case 36: return 2; /* square, as the tutorials draw it ("[] LIGHT ATTACK") -> X */
 	case 288: return 1; /* circle (a ring, on its own in the Moves list) -> B */
 	default: return -1;
 	}
