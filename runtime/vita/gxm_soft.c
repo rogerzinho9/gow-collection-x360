@@ -2668,6 +2668,7 @@ static void gpu_state(DrawCtx *d, GxmGpuDraw *dr)
 		dr->premultiply = false;
 	}
 	dr->depth_test = s->has_depth && (s->depth_func != 7 || s->depth_write);
+
 	dr->depth_func = s->depth_func;
 	dr->depth_write = s->depth_write;
 	dr->bias_factor = s->bias_factor;
@@ -4123,12 +4124,12 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 						lx = fminf(lx, tv.x); hx = fmaxf(hx, tv.x); ly = fminf(ly, tv.y); hy = fmaxf(hy, tv.y);
 					}
 				}
-				xsdk_log_write("vita: draw: f %u #%u vgxp %08X tex %d %08X h %08X %ux%u n %u prim %u blend %08X/%d ucol %.2f %.2f %.2f %.2f box %.0f,%.0f-%.0f,%.0f tgt %08X",
+				xsdk_log_write("vita: draw: f %u #%u vgxp %08X tex %d %08X h %08X %ux%u n %u prim %u blend %08X/%d ucol %.2f %.2f %.2f %.2f box %.0f,%.0f-%.0f,%.0f tgt %08X depth %u/%d/%d vz %.4f %.4f",
 					(unsigned)gxm_gpu_frame(), (unsigned)nl, (unsigned)RD32(vp), d.fp.textured, (unsigned)s->textures[0][0],
 					d.fp.textured ? (unsigned)gxm_soft_texture_hash(s->textures[0], s->texture_palette[0]) : 0u,
 					(unsigned)(s->textures[0][2] & 0xFFFFu), (unsigned)(s->textures[0][2] >> 16), (unsigned)count,
 					(unsigned)(primitive >> 26), (unsigned)d.blend_info, d.blend, ucol[0], ucol[1], ucol[2], ucol[3], lx, ly, hx,
-					hy, (unsigned)s->target);
+					hy, (unsigned)s->target, (unsigned)s->depth_func, s->depth_write, s->has_depth, s->vp_zs, s->vp_zo);
 			}
 		}
 		if ((gxm_gpu_debug & 0x800u) && d.fp.textured && gxm_gpu_frame() % 150u == 0u) {
