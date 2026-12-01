@@ -3496,6 +3496,23 @@ static void native_uniforms(uint32_t U, uint32_t regs, float *out)
 		out[i] = gow_guest_range_valid(U + i * 4u, 4u) ? f32_of(RD32(U + i * 4u)) : 0.f;
 }
 
+/* a native draw's vertex streams hashed: sampled for a large buffer, or every word (full) */
+struct NativeVtxArg {
+	const uint32_t *base, *stride;
+	uint32_t nstreams, n;
+};
+static uint32_t native_vhash(const struct NativeVtxArg *a, bool full)
+{
+	uint32_t h = 2166136261u;
+	g_hash_all = full;
+	for (uint32_t gs = 0; gs < a->nstreams && gs < 4u; ++gs)
+		if (a->stride[gs])
+			h = guest_hash(a->base[gs], a->stride[gs] * a->n, h);
+	g_hash_all = false;
+	return h;
+}
+static uint32_t native_vhash_all(const void *arg) { return native_vhash(arg, true); }
+
 static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive, uint32_t index_type, uint32_t indices,
 	uint32_t count)
 {
@@ -3658,31 +3675,32 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 		if (ok)
 			need = have;
 	}
+	/* a buffer the game has been seen rewriting is hashed whole: a sample of a large one (a word in 64 bytes, the same
+	 * attribute of every other vertex at a 32-byte stride) missed its changes, and the light shafts and glows, their
+	 * colours faded a little each frame, were redrawn from old vertices until the 8-frame full check caught up: the
+	 * scene's brightness jumped back and forth (the ship's rain, the power-up menu) */
+	struct NativeVtxArg vha = {sbase, sstride, nstreams, need};
 	uint32_t h = 0;
+	bool changed = false;
 	if (!rebuild && (vb->checked != frame || vb->stable < 16u)) {
-		h = 2166136261u;
-		for (uint32_t gs = 0; gs < nstreams && gs < 4u; ++gs)
-			if (sstride[gs])
-				h = guest_hash(sbase[gs], sstride[gs] * need, h);
-		if (h == vb->hash) {
+		h = native_vhash(&vha, vb->dynamic);
+		if (h == vb->hash && (vb->dynamic || !full_check_changed(vb, frame, native_vhash_all, &vha))) {
 			vb->checked = frame;
 			vb->stable++;
 		} else {
-			rebuild = true;
+			rebuild = changed = true;
 		}
 	}
 	TEND(3);
 	if (rebuild) {
 		TSTART(4);
-		if (!h) {
-			h = 2166136261u;
-			for (uint32_t gs = 0; gs < nstreams && gs < 4u; ++gs)
-				if (sstride[gs])
-					h = guest_hash(sbase[gs], sstride[gs] * need, h);
-		}
+		bool dyn = changed || (vb && vb->dynamic);
+		if (!h || dyn != (vb && vb->dynamic))
+			h = native_vhash(&vha, dyn);
 		vb = gxm_gpu_buffer_alloc(vkey, out_stride * need, h);
 		if (!vb)
 			NATIVE_FAIL(7);
+		vb->dynamic = dyn;
 		volatile uint32_t *o = vb->data;
 		uint8_t tmp[128];
 		if (direct) {
@@ -3772,7 +3790,7 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 		NATIVE_FAIL(11);
 	native_uniforms(s->vertex_uniforms, vr, vu);
 	native_uniforms(s->fragment_uniforms, fr, fu);
-	if ((gxm_gpu_debug & 0x1000u) && gxm_gpu_frame() % 150u < 2u && d->vp.light_dir >= 0 && d->vp.light_color >= 0 &&
+	if ((gxm_gpu_debug & 0x1000u) && gxm_gpu_frame() % 150u < 24u && d->vp.light_dir >= 0 && d->vp.light_color >= 0 &&
 		d->vp.ambient >= 0 && (uint32_t)d->vp.ambient + 4u <= vr * 4u && (uint32_t)d->vp.light_color + 8u <= vr * 4u) {
 		/* diagnostics: each lit model draw's lights (2 frames every 150) */
 		const float *L = vu + d->vp.light_dir, *C = vu + d->vp.light_color, *A = vu + d->vp.ambient;
@@ -4162,7 +4180,7 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 				lf = gxm_gpu_frame();
 				nl = 0;
 			}
-			if (nl++ < 400u) {
+			if (nl++ < 800u) {
 				float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f;
 				bool u32i = index_type == 0x01000000u;
 				for (uint32_t i = 0; i < count && i < 64u; ++i) {
