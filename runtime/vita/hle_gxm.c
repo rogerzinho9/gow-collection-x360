@@ -597,9 +597,21 @@ static void h_set_uniform_f(Cpu *c)
 		RET(GXM_ERROR_INVALID_POINTER);
 		return;
 	}
-	uint32_t base = buf + (gxp_param_resource(param) + offset) * 4u;
-	for (uint32_t i = 0; i < count; ++i)
-		WR32(base + i * 4u, RD32(data + i * 4u));
+	/* the offset and count are in components; an array of 2- or 3-component vectors keeps each element 4 words
+	 * apart in the buffer (GoW's g_lightdir, vec3[2]: 24 and 28, g_lightcolor at 32). Written packed, the second
+	 * light's direction landed a word early and its z was whatever the buffer held before: the light changed from
+	 * one of a model's draws to the next (the patches over the menu Kratos's face) */
+	uint32_t res = gxp_param_resource(param), comps = (RD16(param + 4) >> 8) & 15u, arr = gxp_param_array(param);
+	if (arr > 1u && comps > 1u && comps < 4u) {
+		for (uint32_t i = 0; i < count; ++i) {
+			uint32_t k = offset + i;
+			WR32(buf + (res + (k / comps) * 4u + k % comps) * 4u, RD32(data + i * 4u));
+		}
+	} else {
+		uint32_t base = buf + (res + offset) * 4u;
+		for (uint32_t i = 0; i < count; ++i)
+			WR32(base + i * 4u, RD32(data + i * 4u));
+	}
 	RET(GXM_OK);
 }
 

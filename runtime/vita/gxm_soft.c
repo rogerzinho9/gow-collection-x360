@@ -240,6 +240,11 @@ static void inspect(uint32_t gxp, ProgramInfo *pi, bool fragment)
 		uint32_t p = base + 16u * i;
 		uint32_t category = RD16(p + 4) & 15u, array = RD32(p + 8), res = RD32(p + 12);
 		param_name(p, name, sizeof name);
+#ifdef GOW_GXM_TRACE
+		if (getenv("GOW_TRACE_PARAMS"))
+			fprintf(stderr, "param %08X %s %s cat %u flags %04X array %08X res %u\n", (unsigned)base, fragment ? "fp" : "vp", name,
+				(unsigned)category, (unsigned)RD16(p + 4), (unsigned)array, (unsigned)res);
+#endif
 		if (fragment && category == 1) {
 			static const char *const yuv[5] = {"yscale", "crc", "cbc", "adj", "consta"};
 			bool hit = false;
@@ -3515,7 +3520,7 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 		char path[320];
 		g_native_state = gow_hle_app0_path("shaders_x360.pack", path, sizeof path) && gxm_gpu_shader_pack_open(path) ? 1 : -1;
 	}
-	if (g_native_state < 0 || g_debug_value == 0xFFFFFFFDu)
+	if (g_native_state < 0 || g_debug_value == 0xFFFFFFFDu || g_debug_value == 0xFFFFFFFEu)
 		NATIVE_FAIL(1);
 	uint32_t prim = primitive >> 26;
 	if (count < 3u || !(prim == 0u || prim == 3u || (prim == 4u && count <= 65535u)))
@@ -3734,6 +3739,15 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 		NATIVE_FAIL(11);
 	native_uniforms(s->vertex_uniforms, vr, vu);
 	native_uniforms(s->fragment_uniforms, fr, fu);
+	if ((gxm_gpu_debug & 0x1000u) && gxm_gpu_frame() % 150u < 2u && d->vp.light_dir >= 0 && d->vp.light_color >= 0 &&
+		d->vp.ambient >= 0 && (uint32_t)d->vp.ambient + 4u <= vr * 4u && (uint32_t)d->vp.light_color + 8u <= vr * 4u) {
+		/* diagnostics: each lit model draw's lights (2 frames every 150) */
+		const float *L = vu + d->vp.light_dir, *C = vu + d->vp.light_color, *A = vu + d->vp.ambient;
+		xsdk_log_write("vita: lights: f %u vp %08X tex %08X n %u U %08X L0 %.3f %.3f %.3f L1 %.3f %.3f %.3f C0 %.3f %.3f %.3f "
+			"C1 %.3f %.3f %.3f A %.3f %.3f %.3f", (unsigned)gxm_gpu_frame(), (unsigned)RD32(vp), (unsigned)s->textures[0][0],
+			(unsigned)count, (unsigned)s->vertex_uniforms, L[0], L[1], L[2], L[4], L[5], L[6], C[0], C[1], C[2], C[4], C[5], C[6],
+			A[0], A[1], A[2]);
+	}
 	n.vu = vu;
 	n.fu = fu;
 	TEND(2);
