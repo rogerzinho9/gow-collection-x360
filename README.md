@@ -73,8 +73,6 @@ God Of War Collection/
   exec/            dados dos jogos (do Vita)
   movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
   debug_overlay.txt  (opcional) o painel de depuração desde o início
-  shaders_x360.pack  os shaders do próprio jogo para o Xenos (tools/build_shader_pack.py): sem ele, os modelos usam
-                   os shaders aproximados do port
 ```
 
 O jogo grava `default.log` (ou `gow2.log`) na mesma pasta, com a memória livre e o que deu errado, se algo der.
@@ -82,7 +80,7 @@ O jogo grava `default.log` (ou `gow2.log`) na mesma pasta, com a memória livre 
 ### Ferramenta de depuração (gráficos e fps)
 
 Um painel por cima do jogo com FPS, tempo do quadro (médio, mínimo e máximo), quanto dele é do jogo na CPU e quanto do
-caminho de desenho, o envio à GPU, as malhas (e quantas usam os shaders do jogo), os desenhos 2D, os triângulos e o
+caminho de desenho, o envio à GPU, as malhas, os desenhos 2D, os triângulos e o
 modo de depuração.
 
 | Controle | O quê |
@@ -91,7 +89,7 @@ modo de depuração.
 | Back + RB | próximo modo |
 | Back + X | modo anterior |
 
-Modos: normal; shaders do jogo desligados; neblina desligada; nada desenhado (o limite da CPU do jogo); normais como
+Modos: normal; neblina desligada; nada desenhado (o limite da CPU do jogo); normais como
 cor; sem mipmaps; sem desenhos aditivos; sem segundas passadas; tudo pelo caminho de CPU; magenta onde a superfície foi
 restaurada; modelos com textura branca; luz plana. Com o painel visível, cada segundo vai uma linha com os números para
 o `default.log` / `gow2.log`, e cada troca de modo também: dá para comparar os modos no console e trazer o log.
@@ -122,22 +120,6 @@ cerca de 4 horas com 3 em paralelo. A saída é dado do jogo: vai para o pendriv
 
 ```sh
 tools/convert_movies.sh host_test/menu gow_recomp/img gow_decrypted movies_x360 3
-```
-
-### Shaders do jogo
-
-O port Android traduz cada programa de shader do Vita (GXP) para SPIR-V e guarda o cache no celular
-(`/sdcard/God of War Collection/shaders/<hash>.spv`). `tools/spv2glsl.py` converte essas traduções em GLSL que o
-compilador de shaders do xsdk (xost) aceita: desfaz o empacotamento de meia precisão dos registradores do USSE,
-transforma a matemática de bits do índice dos ossos em aritmética e coloca os uniforms num bloco de vec4 (a palavra n do
-buffer de uniforms do jogo é `u[n / 4]`). `tools/build_shader_pack.py` compila tudo para microcódigo do Xenos num pacote
-só; 9768 dos 9853 shaders dos dois jogos compilam (as variantes `.pbr` são do port Android, não do jogo). O runtime
-desenha os modelos com eles quando o pacote está ao lado do XEX, com os vértices do próprio jogo. É dado do jogo:
-vai para o pendrive, nunca para o repositório.
-
-```sh
-adb pull "/sdcard/God of War Collection/shaders" spv
-tools/build_shader_pack.py spv shaders_x360.pack --jobs 4
 ```
 
 Os dois jogos ficam em XEXs separados porque o console dá 480 MB ao título: um XEX com os dois tinha 80 MB de
