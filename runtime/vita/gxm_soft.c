@@ -2456,7 +2456,7 @@ static void gpu_debug_update(void)
 static struct {
 	uint32_t vp, verts, rebuilds;
 } g_rb[16]; /* vertex buffer rebuilds by vertex program (gxp), for the stats */
-static uint64_t g_rb_verts;
+static uint64_t g_rb_verts, g_rb_bytes;
 static uint64_t g_t_ns[8], g_t_n[8]; /* 0 whole draw, 1 index check, 2 index convert, 3 vertex check, 4 vertex
                                           convert, 5 fallback (CPU transform), 6 the draw's setup (before the GPU
                                           path), 7 the mesh's state and submission */
@@ -2483,12 +2483,12 @@ void gxm_soft_stats(char *out, unsigned size, double frames)
 	memset(g_t_ns, 0, sizeof g_t_ns);
 	memset(g_t_n, 0, sizeof g_t_n);
 	size_t len = strlen(out);
-	len += (size_t)snprintf(out + len, size - len, "; %.0f vertices converted:", g_rb_verts / frames);
+	len += (size_t)snprintf(out + len, size - len, "; %.0f vertices converted (%.0f KB):", g_rb_verts / frames, g_rb_bytes / frames / 1024.0);
 	for (int i = 0; i < 16 && g_rb[i].vp && len < size - 40u; ++i)
 		len += (size_t)snprintf(out + len, size - len, " %08X %.0fv/%.1f", (unsigned)g_rb[i].vp, g_rb[i].verts / frames,
 			g_rb[i].rebuilds / frames);
 	memset(g_rb, 0, sizeof g_rb);
-	g_rb_verts = 0;
+	g_rb_verts = g_rb_bytes = 0;
 }
 #define TSTART(k) uint64_t t_##k = tns()
 #define TEND(k) (g_t_ns[k] += tns() - t_##k, g_t_n[k]++)
@@ -3623,7 +3623,16 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	if (need > (1u << 20))
 		NATIVE_FAIL(8);
 	/* the vertices: the streams' bytes, each attribute into its slot */
-	uint32_t vkey[4] = {s->streams[0], s->streams[1] * 3u ^ s->streams[2] * 7u ^ s->streams[3] * 11u, vp, 0x4E415456u};
+	/* keyed by the layout the program wants, not by the program: a model's passes (each its own program, the same
+	 * attributes) share one converted buffer, so vertices the game writes anew each frame are converted once */
+	uint32_t lay = 2166136261u ^ out_stride ^ (direct ? 0x80000000u : 0u);
+	for (uint32_t i = 0; i < na; ++i) {
+		const uint32_t f[7] = {at[i].stream, at[i].offset, at[i].format, at[i].comps, at[i].slot, at[i].src_bytes,
+			at[i].slot_bytes};
+		for (int k = 0; k < 7; ++k)
+			lay = (lay ^ f[k]) * 16777619u;
+	}
+	uint32_t vkey[4] = {s->streams[0], s->streams[1] * 3u ^ s->streams[2] * 7u ^ s->streams[3] * 11u, lay, 0x4E415456u};
 	uint32_t sbase[4], sstride[4];
 	for (uint32_t gs = 0; gs < 4u; ++gs) {
 		sbase[gs] = s->streams[gs];
@@ -3691,40 +3700,64 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 					o[w] = RD32(base + 4u * w);
 			}
 		}
+		/* the row every vertex starts from: zeros, and the components GXM fills, as it fills them (the last one 1:
+		 * u8n/s8n/u16n/s16n at their 1.0, f16 1.0, the plain integers 1) */
+		uint8_t row0[128];
+		memset(row0, 0, out_stride);
+		for (uint32_t i = 0; i < na && !direct; ++i) {
+			uint32_t es = at[i].format == 9u ? 4u : at[i].format == 8u || (at[i].format >= 2u && at[i].format <= 3u) ||
+				at[i].format == 6u || at[i].format == 7u ? 2u : 1u;
+			uint32_t have = at[i].comps, slots = at[i].slot_bytes / es;
+			if (es != 4u && have < slots) {
+				uint8_t *w = row0 + at[i].slot + (slots - 1u) * es;
+				uint32_t one = at[i].format == 4u ? 0xFFu : at[i].format == 5u ? 0x7Fu : at[i].format == 8u ? 0x3C00u :
+					at[i].format == 6u ? 0xFFFFu : at[i].format == 7u ? 0x7FFFu : 1u;
+				w[0] = (uint8_t)one;
+				if (es == 2u)
+					w[1] = (uint8_t)(one >> 8);
+			}
+		}
+		/* each attribute straight from host memory when all its stream's vertices lie in one slice (a check per
+		 * vertex and attribute, and the row put together a byte at a time, took the console ~15 ms a frame in
+		 * gameplay: the rain, particles and water are written anew each frame) */
+		const uint8_t *hp[16];
+		uint32_t nbs[16];
+		bool host_ok = na <= 16u;
+		for (uint32_t i = 0; i < na && host_ok && !direct; ++i) {
+			uint32_t first = sbase[at[i].stream] + at[i].offset;
+			uint32_t last = first + (need - 1u) * sstride[at[i].stream] + at[i].src_bytes - 1u;
+			nbs[i] = at[i].src_bytes < at[i].slot_bytes ? at[i].src_bytes : at[i].slot_bytes;
+			host_ok = (first >> 24) == (last >> 24) && last >= first && gow_guest_range_valid(first, last - first + 1u);
+			hp[i] = host_ok ? G(first) : 0;
+		}
+		const uint32_t ow = out_stride / 4u;
 		for (uint32_t v = 0; v < need && !direct; ++v) {
-			memset(tmp, 0, out_stride);
-			for (uint32_t i = 0; i < na; ++i) {
-				/* the components GXM fills, as it fills them: the last one 1 (u8n/s8n/u16n/s16n at their 1.0, f16 1.0,
-				 * the plain integers 1); the rest stay 0 */
-				uint32_t es = at[i].format == 9u ? 4u : at[i].format == 8u || (at[i].format >= 2u && at[i].format <= 3u) ||
-					at[i].format == 6u || at[i].format == 7u ? 2u : 1u;
-				uint32_t have = at[i].comps, slots = at[i].slot_bytes / es;
-				if (es != 4u && have < slots) {
-					uint8_t *w = tmp + at[i].slot + (slots - 1u) * es;
-					uint32_t one = at[i].format == 4u ? 0xFFu : at[i].format == 5u ? 0x7Fu : at[i].format == 8u ? 0x3C00u :
-						at[i].format == 6u ? 0xFFFFu : at[i].format == 7u ? 0x7FFFu : 1u;
-					w[0] = (uint8_t)one;
-					if (es == 2u)
-						w[1] = (uint8_t)(one >> 8);
+			memcpy(tmp, row0, out_stride);
+			if (host_ok) {
+				for (uint32_t i = 0; i < na; ++i)
+					memcpy(tmp + at[i].slot, hp[i] + (size_t)v * sstride[at[i].stream], nbs[i]);
+			} else {
+				for (uint32_t i = 0; i < na; ++i) {
+					uint32_t src = sbase[at[i].stream] + v * sstride[at[i].stream] + at[i].offset;
+					uint32_t nb = at[i].src_bytes < at[i].slot_bytes ? at[i].src_bytes : at[i].slot_bytes;
+					if ((src >> 24) == ((src + nb - 1u) >> 24))
+						memcpy(tmp + at[i].slot, G(src), nb);
+					else
+						for (uint32_t bb = 0; bb < nb; ++bb)
+							tmp[at[i].slot + bb] = RD8(src + bb);
 				}
 			}
-			for (uint32_t i = 0; i < na; ++i) {
-				uint32_t src = sbase[at[i].stream] + v * sstride[at[i].stream] + at[i].offset;
-				const uint8_t *p = G(src);
-				uint32_t nb = at[i].src_bytes < at[i].slot_bytes ? at[i].src_bytes : at[i].slot_bytes;
-				if ((src >> 24) == ((src + nb - 1u) >> 24))
-					memcpy(tmp + at[i].slot, p, nb);
-				else
-					for (uint32_t b = 0; b < nb; ++b)
-						tmp[at[i].slot + b] = RD8(src + b);
+			for (uint32_t w = 0; w < ow; ++w) {
+				uint32_t x;
+				memcpy(&x, tmp + 4u * w, 4);
+				o[w] = GOW_LE32(x);
 			}
-			for (uint32_t w = 0; w < out_stride / 4u; ++w)
-				o[w] = (uint32_t)tmp[4u * w] | (uint32_t)tmp[4u * w + 1u] << 8 | (uint32_t)tmp[4u * w + 2u] << 16 |
-					(uint32_t)tmp[4u * w + 3u] << 24;
-			o += out_stride / 4u;
+			o += ow;
 		}
 		vb->user = need;
 		gxm_gpu_buffer_written(vb);
+		g_rb_verts += need;
+		g_rb_bytes += out_stride * need;
 		TEND(4);
 	}
 	n.streams[0] = vb;
