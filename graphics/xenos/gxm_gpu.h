@@ -94,6 +94,7 @@ typedef struct {
 	uint32_t bones;  /* a vertex buffer's: the bones its vertices use (the highest index + 1) */
 	float alpha_min; /* a vertex buffer's: its vertices' lowest colour alpha (1 without colours) */
 	uint32_t full;   /* the caller's: a hash of every word (checked now and then; 0 not yet taken) */
+	bool dynamic;    /* the caller's: seen rewritten by the game; kept when the buffer is made again on the same key */
 	bool live;
 } GxmGpuBuf;
 /* presented frames so far (buffers are checked once a frame) */

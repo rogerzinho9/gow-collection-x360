@@ -995,6 +995,13 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 			load, background, (unsigned)ctile, cfresh ? " fresh" : "", (unsigned)dtile, dfresh ? " fresh" : "",
 			(unsigned)g_edram_next, (unsigned)g_depth_low);
 	bool restore = cfresh && rt->content; /* what the surface held, drawn back into eDRAM */
+	{
+		extern unsigned gxm_gpu_debug;
+		if ((gxm_gpu_debug & 0x1000u) && (load || cfresh) && g_frame % 150u < 24u)
+			xsdk_log_write("gow: GPU: seq: f %u begin %08X depth %08X load %d: colour %s tile %u, depth %s tile %u",
+				(unsigned)g_frame, (unsigned)target, (unsigned)depth_key, (int)load, cfresh ? "fresh" : "kept", (unsigned)ctile,
+				dfresh ? "LOST" : "kept", (unsigned)dtile);
+	}
 	if (dfresh)
 		load = false; /* nothing kept to load */
 	bool depth = depth_key != 0;
@@ -1608,6 +1615,7 @@ GxmGpuBuf *gxm_gpu_buffer_alloc(const uint32_t key[4], uint32_t bytes, uint32_t 
 			victim = b;
 		}
 	}
+	bool dynamic = same && same->dynamic;
 	if (same)
 		victim = same;
 	if (!victim) {
@@ -1637,6 +1645,7 @@ GxmGpuBuf *gxm_gpu_buffer_alloc(const uint32_t key[4], uint32_t bytes, uint32_t 
 	victim->bones = 0;
 	victim->alpha_min = 1.f;
 	victim->full = 0;
+	victim->dynamic = dynamic;
 	victim->live = true;
 	gxm_gpu_unlock();
 	return victim;

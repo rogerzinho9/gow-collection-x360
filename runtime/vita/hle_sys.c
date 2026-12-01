@@ -420,6 +420,9 @@ static void h_display_set_framebuf(Cpu *c)
 #ifdef GOW_GPU
 		/* drawn by Xenos: shown from its render target's texture (graphics/xenos/gxm_gpu.c) */
 		if (gxm_gpu_active()) {
+			extern unsigned gxm_gpu_debug;
+			if ((gxm_gpu_debug & 0x1000u) && gxm_gpu_frame() % 150u < 24u)
+				xsdk_log_write("vita: seq: f %u present %08X", (unsigned)gxm_gpu_frame(), (unsigned)base);
 			gxm_gpu_present(base, g_fb_width, g_fb_height);
 			__atomic_store_n(&g_fb_base, base, __ATOMIC_RELEASE);
 			__atomic_add_fetch(&g_fb_id, 1, __ATOMIC_RELEASE);

@@ -433,6 +433,13 @@ static void h_begin_scene(Cpu *c)
 		mark_skipped(g_state.target, g_skip_scene);
 	}
 #ifdef GOW_GPU
+	{
+		extern unsigned gxm_gpu_debug;
+		if ((gxm_gpu_debug & 0x1000u) && gxm_gpu_frame() % 150u < 24u)
+			xsdk_log_write("vita: seq: f %u draws %u scene tgt %08X %ux%u depth %08X load %d", (unsigned)gxm_gpu_frame(), (unsigned)g_draws,
+				(unsigned)g_state.target, (unsigned)g_state.target_width, (unsigned)g_state.target_height,
+				ds ? (unsigned)(RD32(ds) ? RD32(ds) : ds) : 0u, (int)ds_load);
+	}
 	if (gxm_gpu_ready() && g_state.target && !g_skip_scene)
 		gxm_gpu_begin_scene(g_state.target, g_state.target_width, g_state.target_height,
 			ds ? (RD32(ds) ? RD32(ds) : ds) : 0u, ds_load, bgf);
