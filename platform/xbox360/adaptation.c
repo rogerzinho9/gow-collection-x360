@@ -78,26 +78,6 @@ bool gow_xbox360_frame(GowXbox360 *platform, const char *game_title)
 #if defined(GOW_MENU)
 	/* Back is the Vita's Select; Back + Start leaves */
 	uint32_t b = have ? input.gamepad.buttons : 0;
-#ifdef GOW_GPU
-	{
-		/* the debug tool (graphics/xenos/gxm_gpu.c): Back + LB shows or hides its overlay, Back + RB the next mode,
-		 * Back + X the one before; held so, the game sees neither Back nor the other button */
-		static uint32_t was;
-		bool back = (b & INPUT_GAMEPAD_BACK) != 0;
-		uint32_t keys = b & (INPUT_GAMEPAD_LEFT_SHOULDER | INPUT_GAMEPAD_RIGHT_SHOULDER | INPUT_GAMEPAD_X);
-		if (back && keys) {
-			uint32_t pressed = keys & ~was;
-			if (pressed & INPUT_GAMEPAD_LEFT_SHOULDER)
-				gxm_gpu_overlay_toggle();
-			if (pressed & INPUT_GAMEPAD_RIGHT_SHOULDER)
-				gxm_gpu_overlay_mode_step(1);
-			if (pressed & INPUT_GAMEPAD_X)
-				gxm_gpu_overlay_mode_step(-1);
-			b &= ~(INPUT_GAMEPAD_BACK | keys);
-		}
-		was = back ? keys : 0;
-	}
-#endif
 	uint32_t vb = vita_buttons(b);
 	{
 		/* Back (Select) during a movie also skips it */

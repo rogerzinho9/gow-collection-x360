@@ -63,7 +63,7 @@ static bool is_program(const char *name)
 
 static bool module_active(int i)
 {
-	return !is_program(g_modules[i].name) || !strcmp(g_modules[i].name, g_program);
+	return g_modules[i].name == g_program || !is_program(g_modules[i].name) || !strcmp(g_modules[i].name, g_program);
 }
 
 bool gow_vita_select_program(const char *name)
@@ -79,14 +79,33 @@ bool gow_vita_select_program(const char *name)
 }
 
 /* rt.h's lookups, across every linked module (each table holds only its own addresses) */
+/* the functions found, by address: the games call through pointers all the time, and each call walked the modules
+ * (a name compared for each). An entry is written once and never changed, so a reader sees all of it or none */
+typedef struct { uint32_t address; GuestFn f; const char *program; } Found;
+enum { FOUND_SLOTS = 8192 };
+static const Found *g_found[FOUND_SLOTS];
 GuestFn recomp_lookup(uint32_t address)
 {
+	const Found **slot = &g_found[(address >> 1) & (FOUND_SLOTS - 1u)];
+	const Found *hit = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+	if (hit && hit->address == address && hit->program == g_program)
+		return hit->f;
 	for (int i = 0; i < g_module_count; ++i) {
 		if (!module_active(i))
 			continue;
 		GuestFn f = g_modules[i].lookup(address);
-		if (f)
+		if (f) {
+			if (!hit) { /* (a slot taken by another address stays its: nothing is freed under a reader) */
+				Found *n = malloc(sizeof *n);
+				if (n) {
+					*n = (Found){address, f, g_program};
+					const Found *none = 0;
+					if (!__atomic_compare_exchange_n(slot, &none, n, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+						free(n);
+				}
+			}
 			return f;
+		}
 	}
 	return 0;
 }
@@ -109,6 +128,53 @@ int recomp_is_arm(uint32_t address)
 		if (module_active(i) && g_modules[i].lookup(address))
 			return g_modules[i].is_arm(address);
 	return 0;
+}
+
+/* ---- the games' 4x4 matrix product, native ----
+ * gow1_8110e65c and gow2_8113d2b4 (the same instructions): out (r0) row i = sum over j of a[i][j] (r1) * b row j (r2);
+ * the bones' and objects' transforms go through it (tools/recomp_hooks.py calls this in its place). The recompiled
+ * NEON went through memory for every lane, which on Xenon waits for each store to be read back. */
+#if defined(__ALTIVEC__)
+#include <altivec.h>
+#endif
+void gow_matmul4(Cpu *c)
+{
+	uint32_t out = c->r[0], a = c->r[1], b = c->r[2];
+#if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
+	if (!((out | a | b) & 15u)) { /* (16-byte aligned: no row crosses a 16 MiB slice) */
+		const __vector unsigned char swap = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+		const __vector float zero = (__vector float)vec_splat_u32(0);
+		__vector float A[4], B[4], R[4];
+		for (int i = 0; i < 4; ++i) {
+			__vector unsigned char x = vec_ld(0, (const unsigned char *)G(a + 16u * (uint32_t)i));
+			__vector unsigned char y = vec_ld(0, (const unsigned char *)G(b + 16u * (uint32_t)i));
+			A[i] = (__vector float)vec_perm(x, x, swap);
+			B[i] = (__vector float)vec_perm(y, y, swap);
+		}
+		for (int i = 0; i < 4; ++i) {
+			__vector float r = vec_madd(B[0], vec_splat(A[i], 0), zero);
+			r = vec_madd(B[1], vec_splat(A[i], 1), r);
+			r = vec_madd(B[2], vec_splat(A[i], 2), r);
+			R[i] = vec_madd(B[3], vec_splat(A[i], 3), r);
+		}
+		for (int i = 0; i < 4; ++i) {
+			__vector unsigned char x = (__vector unsigned char)R[i];
+			vec_st(vec_perm(x, x, swap), 0, (unsigned char *)G(out + 16u * (uint32_t)i));
+		}
+		return;
+	}
+#endif
+	union { uint32_t u[16]; float f[16]; } A, B, R;
+	for (uint32_t i = 0; i < 16u; ++i) {
+		A.u[i] = RD32(a + 4u * i);
+		B.u[i] = RD32(b + 4u * i);
+	}
+	for (int i = 0; i < 4; ++i)
+		for (int k = 0; k < 4; ++k)
+			R.f[4 * i + k] = ((B.f[k] * A.f[4 * i] + B.f[4 + k] * A.f[4 * i + 1]) + B.f[8 + k] * A.f[4 * i + 2]) +
+				B.f[12 + k] * A.f[4 * i + 3];
+	for (uint32_t i = 0; i < 16u; ++i)
+		WR32(out + 4u * i, R.u[i]);
 }
 
 /* ---- images ---- */
