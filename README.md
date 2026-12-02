@@ -72,12 +72,13 @@ God Of War Collection/
   System.psarc
   exec/            dados dos jogos (do Vita)
   movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
+  old_cores.txt    (opcional, vazio) threads nos núcleos como antes, para comparar o desempenho
   frameskip.txt    (opcional, vazio) volta ao passo de tempo original do jogo, que pula quadros quando está lento
 ```
 
 O jogo grava `default.log` (ou `gow2.log`) na mesma pasta, com a memória livre e o que deu errado, se algo der.
 
-A cada 5 segundos uma linha `gow: times:` traz fps, tempo do quadro, CPU do jogo, caminho de desenho, envio à GPU e espera.
+A cada 5 segundos uma linha `gow: times:` traz fps, tempo do quadro, e o tempo ocupado e de espera das duas threads do jogo que correm lado a lado: a principal (lógica) e a Render (desenho).
 
 ## Build
 

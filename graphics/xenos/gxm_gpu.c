@@ -1364,8 +1364,8 @@ static struct {
 	uint32_t frames;
 	double min_ms, max_ms, sum_ms;
 	/* the last second's figures, shown */
-	double fps, avg_ms, lo_ms, hi_ms, draw_ms, gpu_ms, upload_ms, tris, meshes, draws2d, native, wait_ms;
-	uint64_t prev_wait_ns, prev_draw_ns, prev_draws, prev_native, prev_gns, prev_upns, prev_tris, prev_meshes, prev_2d;
+	double fps, avg_ms, lo_ms, hi_ms, draw_ms, gpu_ms, upload_ms, tris, meshes, draws2d, native, wait_ms, rwait_ms;
+	uint64_t prev_wait_ns, prev_rwait_ns, prev_draw_ns, prev_draws, prev_native, prev_gns, prev_upns, prev_tris, prev_meshes, prev_2d;
 	bool have;
 } g_ov;
 
@@ -1407,6 +1407,8 @@ static void times_update(void)
 	{
 		extern uint64_t gow_hle_main_wait_ns(void);
 		g_ov.wait_ms = (double)ov_delta(gow_hle_main_wait_ns(), &g_ov.prev_wait_ns) / 1e6 / f;
+		extern uint64_t gow_hle_render_wait_ns(void);
+		g_ov.rwait_ms = (double)ov_delta(gow_hle_render_wait_ns(), &g_ov.prev_rwait_ns) / 1e6 / f;
 	}
 	(void)ov_delta(dn, &g_ov.prev_draws);
 	g_ov.native = (double)ov_delta(nat, &g_ov.prev_native) / f;
@@ -1425,10 +1427,13 @@ static void times_update(void)
 	if (reset || now - said < 5000000000ull)
 		return;
 	said = now;
-	xsdk_log_write("gow: times: %.1f fps, frame %.1f ms (%.1f-%.1f), game CPU %.1f ms, draw path %.1f ms, GPU submit %.1f ms, uploads %.1f ms, "
-			"%.0f meshes (%.0f the game's shaders), %.0f 2d, %.0f triangles, main thread waiting %.1f ms; mode %d %s", g_ov.fps,
-		g_ov.avg_ms, g_ov.lo_ms, g_ov.hi_ms, g_ov.avg_ms - g_ov.draw_ms - g_ov.wait_ms, g_ov.draw_ms, g_ov.gpu_ms, g_ov.upload_ms, g_ov.meshes, g_ov.native, g_ov.draws2d, g_ov.tris,
-			g_ov.wait_ms, gxm_soft_debug_mode() + 1, gxm_soft_debug_mode_name(gxm_soft_debug_mode()));
+	/* two threads side by side: the game's main thread (its logic) and its Render thread, whose busy time the draw
+	 * path is part of. The frame takes the longer of the two, not their sum */
+	double n = g_ov.avg_ms;
+	xsdk_log_write("gow: times: %.1f fps, frame %.1f ms (%.1f-%.1f); main thread busy %.1f ms, waiting %.1f; Render busy %.1f ms, "
+		"waiting %.1f, of it draw path %.1f ms (GPU submit %.1f, uploads %.1f); %.0f meshes (%.0f native), %.0f 2d, %.0f triangles",
+		g_ov.fps, n, g_ov.lo_ms, g_ov.hi_ms, n - g_ov.wait_ms, g_ov.wait_ms, n - g_ov.rwait_ms, g_ov.rwait_ms, g_ov.draw_ms,
+		g_ov.gpu_ms, g_ov.upload_ms, g_ov.meshes, g_ov.native, g_ov.draws2d, g_ov.tris);
 }
 
 static bool present_locked(uint32_t base, uint32_t width, uint32_t height)

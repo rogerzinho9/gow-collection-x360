@@ -564,10 +564,13 @@ static void h_set_fragment_texture(Cpu *c)
 #ifdef GOW_GPU
 static void deferred_run(void);
 #endif
+/* a reservation's bytes: GoW's skinned programs use up to 316 words (16 bones of 16, from word 60). At 0x400 bytes their
+ * last bones lay over the next reservation, the fragment program's or the next draw's */
+#define UNIFORM_SLICE 0x800u
 static uint32_t reserve_uniforms(void)
 {
 	pthread_mutex_lock(&g_lock);
-	if (g_uniform_next + 0x400u > g_uniform_ring_size) {
+	if (g_uniform_next + UNIFORM_SLICE > g_uniform_ring_size) {
 #ifdef GOW_GPU
 		/* the ring starts over: draws still waiting for their scene's end read what it held */
 		deferred_run();
@@ -575,7 +578,7 @@ static uint32_t reserve_uniforms(void)
 		g_uniform_next = 0;
 	}
 	uint32_t a = g_uniform_ring + g_uniform_next;
-	g_uniform_next += 0x400u;
+	g_uniform_next += UNIFORM_SLICE;
 	pthread_mutex_unlock(&g_lock);
 	return a;
 }

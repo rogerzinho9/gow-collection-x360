@@ -879,7 +879,7 @@ static bool g_mixer;
 static void *mixer_main(void *arg)
 {
 	(void)arg;
-	xsdk_thread_move(4);
+	xsdk_thread_move(5); /* (4 is the particles') */
 	for (;;) {
 		float *f;
 		NTSTATUS st = xsdk_audio_next_frame(500, &f);

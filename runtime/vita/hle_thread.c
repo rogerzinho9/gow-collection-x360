@@ -794,6 +794,16 @@ static __thread int t_main_depth;
 static __thread uint64_t t_main_since;
 static volatile uint64_t g_main_wait_ns;
 uint64_t gow_hle_main_wait_ns(void) { return g_main_wait_ns; }
+/* the same of the game's Render thread, which makes every GXM call (the draw path is its time) */
+static volatile uint64_t g_render_wait_ns;
+uint64_t gow_hle_render_wait_ns(void) { return g_render_wait_ns; }
+static __thread int t_is_render = -1;
+static bool is_render(void)
+{
+	if (t_is_render < 0)
+		t_is_render = t_self && !strcmp(t_self->name, "Render");
+	return t_is_render > 0;
+}
 static uint64_t wait_clock_ns(void)
 {
 	struct timespec ts;
@@ -803,7 +813,7 @@ static uint64_t wait_clock_ns(void)
 
 static void gow_hle_block_begin_for(uint32_t prefer)
 {
-	if (!t_self && !t_fios && t_main_depth++ == 0)
+	if ((!t_self || is_render()) && !t_fios && t_main_depth++ == 0)
 		t_main_since = wait_clock_ns();
 	if (t_fios && t_fios_out++ == 0)
 		turn_give(prefer);
@@ -813,8 +823,12 @@ void gow_hle_block_begin(void) { gow_hle_block_begin_for(0); }
 
 void gow_hle_block_end(void)
 {
-	if (!t_self && !t_fios && t_main_depth > 0 && --t_main_depth == 0)
-		g_main_wait_ns += wait_clock_ns() - t_main_since;
+	if ((!t_self || is_render()) && !t_fios && t_main_depth > 0 && --t_main_depth == 0) {
+		if (t_self)
+			g_render_wait_ns += wait_clock_ns() - t_main_since;
+		else
+			g_main_wait_ns += wait_clock_ns() - t_main_since;
+	}
 	if (t_fios && --t_fios_out == 0)
 		turn_take();
 }
@@ -830,9 +844,33 @@ static void *thread_main(void *arg)
 #if defined(__PPC__) || defined(__powerpc__)
 	{
 		/* xsdk starts a thread on its creator's hardware thread: every game thread would share one of the console's
-		 * six. They go round hardware threads 1 to 5 (0 keeps the main loop). */
+		 * six. Placed by what they do, the three heavy ones on a core each (two busy threads on one core get half a
+		 * core each, xsdk's docs/HARDWARE.md): the game's main thread has core 0 (hardware thread 0, source/main.c),
+		 * Render, which draws, core 1, the particles core 2. They went round threads 1 to 5 before, which put the
+		 * particles beside the main thread. The light ones share those cores' second threads: files and saves 3, sound
+		 * and movies 5. A file old_cores.txt beside the XEX places them as before, to compare. */
+		static const struct { const char *start; uint32_t hw; } place[] = {{"Render", 2u}, {"Particle", 4u},
+			{"SceFios", 3u}, {"Auto", 3u}, {"Trophy", 3u}, {"audio", 5u}, {"SndStream", 5u}, {"RADSS", 5u}, {"Bink", 5u}};
+		static int old_way = -1;
+		if (old_way < 0) {
+			FILE *f = fopen("old_cores.txt", "rb");
+			old_way = f != 0;
+			if (f)
+				fclose(f);
+		}
 		static uint32_t next_hw;
-		uint32_t hw = 1u + __atomic_fetch_add(&next_hw, 1u, __ATOMIC_RELAXED) % 5u;
+		uint32_t hw = 3u + 2u * (__atomic_load_n(&next_hw, __ATOMIC_RELAXED) & 1u);
+		bool known = false;
+		for (size_t i = 0; i < sizeof place / sizeof place[0] && !old_way && !known; ++i)
+			if (!strncmp(o->name, place[i].start, strlen(place[i].start))) {
+				hw = place[i].hw;
+				known = true;
+			}
+		if (!known) {
+			uint32_t n = __atomic_fetch_add(&next_hw, 1u, __ATOMIC_RELAXED);
+			hw = old_way ? 1u + n % 5u : 3u + 2u * (n & 1u);
+		}
+		xsdk_log_write("vita: thread %s on hardware thread %u%s", o->name, (unsigned)hw, old_way ? " (old_cores.txt)" : "");
 		xsdk_thread_move(hw);
 	}
 #endif
