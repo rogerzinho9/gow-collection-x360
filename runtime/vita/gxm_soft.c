@@ -2169,8 +2169,8 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 		}
 	}
 	/* a symbol on its own (no disc under it: the power-up menu's triangle): the Xbox button in its place */
-	if (white && !g_icon.held && (count <= 32u || count == 288u) && button_of_symbol(count) >= 0 && hx - lx < 24.f &&
-		hy - ly < 24.f) {
+	if (white && !g_icon.held && (count <= 32u || count == 288u) && button_of_symbol(count) >= 0 &&
+		((hx - lx < 24.f && hy - ly < 24.f) || (count == 288u && hx - lx < 96.f && hy - ly < 96.f))) {
 		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, r = fmaxf(hx - lx, hy - ly) * 0.6f;
 		draw_xbox_button(s, cx - r, cy - r, cx + r, cy + r, button_of_symbol(count), ucol[3]);
 		return true;
@@ -2762,6 +2762,17 @@ static uint32_t guest_hash(uint32_t a, uint32_t n, uint32_t h)
 	return h;
 }
 
+/* whether a cached buffer's bytes are checked again now: one not yet found stable (or seen rewritten by the game)
+ * at every draw, as before; one unchanged for 16 checks and never rewritten once in 4 frames. Checking every buffer
+ * every frame took the console's draw path ~13 ms in gameplay; a buffer's first change shows at most 3 frames late,
+ * and it is checked every frame from then on */
+static inline bool buf_due(const GxmGpuBuf *b, uint32_t frame)
+{
+	if (b->stable < 16u || b->dynamic)
+		return b->checked != frame || b->stable < 16u;
+	return frame - b->checked >= 4u;
+}
+
 /* a large buffer's sampled hash misses a change between its samples (the game streams the ship's parts in and out
  * of the same memory): kept, the GPU drew the old vertices or indices (parts of the ship missing, the sky showing
  * through, stray zigzag edges). Every word is read once every 8 frames, a different eighth of the buffers each frame;
@@ -3094,7 +3105,7 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 	 * frame cost the console more than drawing them; those the game rewrites (particles, UI) stay checked each frame */
 	/* checked again within a frame unless it has stayed the same a while: the game rewrites some buffers between two
 	 * draws of one frame (text, the HUD, particles), and those drew the first contents twice (flickering) */
-	if (!ib || ib->checked != frame || ib->stable < 16u) {
+	if (!ib || buf_due(ib, frame)) {
 		TSTART(1);
 		uint32_t h = guest_hash(indices, count * (u32 ? 4u : 2u), 2166136261u);
 		struct { uint32_t a, n; } ia = {indices, count * (u32 ? 4u : 2u)};
@@ -3132,7 +3143,7 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 	bool rebuild = !vb || have < need;
 	/* every buffer checked each frame: skipping the checks of those found unchanged a while left text and objects
 	 * stale (flickering) when the game rewrote them */
-	if (!rebuild && (vb->checked != frame || vb->stable < 16u)) {
+	if (!rebuild && buf_due(vb, frame)) {
 		TSTART(3);
 		h = 2166136261u;
 		const Attr *as[4] = {&pos, &col, &uv, &bone};
@@ -3614,7 +3625,7 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	bool u32 = index_type == 0x01000000u;
 	uint32_t ikey[4] = {indices, count, index_type, 0x49445821u};
 	GxmGpuBuf *ib = gxm_gpu_buffer_find(ikey);
-	if (!ib || ib->checked != frame || ib->stable < 16u) {
+	if (!ib || buf_due(ib, frame)) {
 		uint32_t h = guest_hash(indices, count * (u32 ? 4u : 2u), 2166136261u);
 		struct { uint32_t a, n; } ia = {indices, count * (u32 ? 4u : 2u)};
 		bool missed = ib && ib->hash == h && full_check_changed(ib, frame, idx_hash_all, &ia);
@@ -3682,7 +3693,7 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	struct NativeVtxArg vha = {sbase, sstride, nstreams, need};
 	uint32_t h = 0;
 	bool changed = false;
-	if (!rebuild && (vb->checked != frame || vb->stable < 16u)) {
+	if (!rebuild && buf_due(vb, frame)) {
 		h = native_vhash(&vha, vb->dynamic);
 		if (h == vb->hash && (vb->dynamic || !full_check_changed(vb, frame, native_vhash_all, &vha))) {
 			vb->checked = frame;
