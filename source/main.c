@@ -17,6 +17,7 @@ const uint32_t xsdk_sbrk_max_bytes = 80u << 20;
 #endif
 #include <pthread.h>
 #include "../memory/guest_memory.h"
+#include "../memory/host_pages.h"
 #include "../runtime/vita/vita_runtime.h"
 
 /* Etapa 3: the collection's menu (eboot.bin) with libc and libfios2, recompiled and linked into the XEX; their
@@ -192,6 +193,7 @@ int main(void)
 		if (now - memory_at > 3000000000ull) { /* 5 minutes: whether a long session runs the console out of memory */
 			memory_at = now;
 			log_memory("now");
+			gow_host_lazy_log();
 		}
 		unsigned frames = gow_hle_gxm_frames();
 		if (frames != last_frames || !last_change) {

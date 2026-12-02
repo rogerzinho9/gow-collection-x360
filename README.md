@@ -79,6 +79,7 @@ God Of War Collection/
   exec/            dados dos jogos (do Vita)
   movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
   old_cores.txt    (opcional, vazio) threads nos núcleos como antes, para comparar o desempenho
+  no_lazy_memory.txt (opcional, vazio) volta a entregar de uma vez toda a memória que o jogo reserva
   frameskip.txt    (opcional, vazio) volta ao passo de tempo original do jogo, que pula quadros quando está lento
 ```
 

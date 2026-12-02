@@ -14,6 +14,7 @@
 #include <time.h>
 
 #include "../../memory/guest_memory.h"
+#include "../../memory/host_pages.h"
 #include "xsdk/log.h"
 
 #if defined(__PPC__) || defined(__powerpc__)
@@ -685,6 +686,8 @@ void gow_hle_memblock_usage(void)
 		uint32_t used = 0;
 		for (uint32_t off = o->size & ~0xFFFu; off > 0 && !used; off -= 0x1000u) {
 			uint32_t page = o->base + off - 0x1000u;
+			if (!gow_host_resident(G(page)))
+				continue; /* never touched: looking would give it RAM */
 			for (uint32_t w = 0; w < 0x1000u; w += 64u)
 				if (RD32(page + w) | RD32(page + w + 16u) | RD32(page + w + 32u) | RD32(page + w + 48u)) {
 					used = off;
