@@ -162,7 +162,9 @@ void *gow_guest_host_ptr(uint32_t address, uint32_t length)
 {
 	if (!gow_guest_range_valid(address, length ? length : 1u))
 		return 0;
-	return (void *)(gow_guest_slice[address >> GOW_GUEST_SLICE_SHIFT] + (uintptr_t)address);
+	void *p = (void *)(gow_guest_slice[address >> GOW_GUEST_SLICE_SHIFT] + (uintptr_t)address);
+	/* (file reads and writes: the kernel touches it, not through the fault handler) */
+	return gow_host_lazy_touch(p, length) ? p : 0;
 }
 
 bool gow_guest_write(uint32_t address, const void *source, uint32_t length)
@@ -189,6 +191,8 @@ bool gow_guest_heap_init(uint32_t size_bytes)
 		return true;
 	g_heap = gow_guest_region_create("heap", GOW_GUEST_HEAP_BASE, size_bytes, 0);
 	g_heap_top = GOW_GUEST_HEAP_BASE;
+	if (g_heap)
+		gow_host_lazy_start(g_heap->host, g_heap->size);
 	return g_heap != 0;
 }
 
@@ -238,6 +242,7 @@ static void free_insert(uint32_t a, uint32_t n)
 	}
 }
 
+#define LAZY_FROM (256u << 10)
 /* commits [address, address + bytes) of the heap (whole granules; committing a committed page is harmless) */
 static bool commit_range_locked(uint32_t address, uint32_t bytes)
 {
@@ -247,7 +252,10 @@ static bool commit_range_locked(uint32_t address, uint32_t bytes)
 	uint32_t end = round_up(address + bytes - g_heap->base, GOW_HOST_COMMIT_GRANULE);
 	if (end > g_heap->size)
 		end = g_heap->size;
-	if (!gow_host_commit(g_heap->host + start, end - start)) {
+	/* a large block's pages get RAM as they're touched (host_pages.h); the small ones, threads' stacks and the like, now */
+	bool ok = !gow_host_lazy_on() ? gow_host_commit(g_heap->host + start, end - start) :
+		bytes >= LAZY_FROM || gow_host_lazy_touch(g_heap->host + start, end - start);
+	if (!ok) {
 		xsdk_log_write("gow: guest heap: commit of 0x%08X +%u KiB failed", (unsigned)(g_heap->base + start),
 			(unsigned)((end - start) >> 10));
 		return false;
@@ -304,7 +312,16 @@ uint32_t gow_guest_alloc_ex(uint32_t size, uint32_t align, uint32_t commit_bytes
 			free_insert(result, size);
 			result = 0;
 		} else {
-			memset((uint8_t *)g_heap->host + (result - g_heap->base), 0, commit_bytes);
+			/* (what has no RAM yet comes zeroed when it gets it) */
+			uint8_t *p = (uint8_t *)g_heap->host + (result - g_heap->base), *e = p + commit_bytes;
+			while (p < e) {
+				uint32_t n = GOW_HOST_COMMIT_GRANULE - ((uint32_t)(p - (uint8_t *)g_heap->host) & (GOW_HOST_COMMIT_GRANULE - 1u));
+				if (n > (uint32_t)(e - p))
+					n = (uint32_t)(e - p);
+				if (gow_host_resident(p))
+					memset(p, 0, n);
+				p += n;
+			}
 		}
 	} else {
 		uint32_t a = (g_heap_top + align - 1u) & ~(align - 1u);
