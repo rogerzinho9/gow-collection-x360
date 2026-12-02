@@ -42,6 +42,25 @@ static void log_memory(const char *when)
 		(unsigned)(t->physical_pages >> 8), (unsigned)(t->virtual_pages >> 8), (unsigned)(t->stack_pages >> 8));
 }
 
+/* The console darkens the screen, then switches itself off, when no pad is touched for a while, which a game left open
+ * or a long cutscene comes to. XamResetInactivity (xam.xex ordinal 0x1A1) counts as a touch; xsdk doesn't import it, so
+ * it's looked up here, and left alone where it isn't found. */
+static void keep_awake(void)
+{
+	static void (*reset)(void);
+	static bool looked;
+	if (!looked) {
+		looked = true;
+		HANDLE xam = 0;
+		void *f = 0;
+		if (XexGetModuleHandle("xam.xex", &xam) == 0 && xam && NT_SUCCESS(XexGetProcedureAddress(xam, 0x1A1, &f)))
+			reset = (void (*)(void))(uintptr_t)f;
+		xsdk_log_write("gow: XamResetInactivity %s", reset ? "found: the screen stays on" : "not found");
+	}
+	if (reset)
+		reset();
+}
+
 /* sceAppMgrLoadExec: the Vita replaces the process; here an XEX starts with the chosen program as launch data. God of
  * War II is an XEX of its own (gow2.xex: the menu and GoW II), the collection and GoW I another (gow_collection.xex):
  * one XEX with both games took 80 MB of the console's 480 MB, and with what the games commit the console ran out. */
@@ -163,6 +182,17 @@ int main(void)
 #if defined(GOW_MENU)
 		uint64_t now = 0;
 		KeQuerySystemTime(&now);
+		static uint64_t awake_at, memory_at;
+		if (now - awake_at > 300000000ull) { /* 30 s */
+			awake_at = now;
+			keep_awake();
+		}
+		if (!memory_at)
+			memory_at = now;
+		if (now - memory_at > 3000000000ull) { /* 5 minutes: whether a long session runs the console out of memory */
+			memory_at = now;
+			log_memory("now");
+		}
 		unsigned frames = gow_hle_gxm_frames();
 		if (frames != last_frames || !last_change) {
 			last_frames = frames;
