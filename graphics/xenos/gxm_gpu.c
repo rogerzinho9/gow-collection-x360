@@ -44,7 +44,7 @@ static inline uint32_t bits_of(float f)
 /* 8 MB: the busiest screen (the Power-Up menu, ~550 draws) takes ~110 KB a frame; the console leaves a title 480 MB */
 enum { RING_CHUNK = 1u << 20, RING_CHUNKS = 8, RING_BYTES = RING_CHUNK * RING_CHUNKS };
 static volatile uint32_t *g_ring;
-static uint32_t g_ring_gpu, g_ring_pos, g_chunk_fence[RING_CHUNKS];
+static uint32_t g_ring_gpu, g_ring_chunk, g_ring_used, g_chunk_fence[RING_CHUNKS]; /* the chunk written, its bytes taken */
 
 /* bytes (multiple of 4, at most a chunk) of the ring, never across a chunk's end; NULL if the GPU didn't catch up */
 static volatile uint32_t *ring_alloc(uint32_t bytes, uint32_t *gpu_address)
@@ -52,27 +52,31 @@ static volatile uint32_t *ring_alloc(uint32_t bytes, uint32_t *gpu_address)
 	bytes = (bytes + 63u) & ~63u;
 	if (bytes > RING_CHUNK)
 		return 0;
-	uint32_t chunk = g_ring_pos / RING_CHUNK;
-	if (g_ring_pos + bytes > (chunk + 1u) * RING_CHUNK) {
+	/* (the chunk is kept, not worked out from a position: a chunk filled to its last byte put the position on the next
+	 * one's start, which was then written without its fence, and after the last chunk past the ring altogether, over
+	 * the GPU memory behind it, the fence going into other variables: minutes into a game, X360 Mobile and console) */
+	if (g_ring_used + bytes > RING_CHUNK) {
 		/* the next chunk: what was queued in this one is fenced; the next is written once the GPU passed its fence */
-		g_chunk_fence[chunk] = xsdk_gpu_fence();
-		chunk = (chunk + 1u) % RING_CHUNKS;
-		g_ring_pos = chunk * RING_CHUNK;
-		if (g_chunk_fence[chunk] && !xsdk_gpu_fence_done(g_chunk_fence[chunk])) {
+		g_chunk_fence[g_ring_chunk] = xsdk_gpu_fence();
+		g_ring_chunk = (g_ring_chunk + 1u) % RING_CHUNKS;
+		g_ring_used = 0;
+		uint32_t fence = g_chunk_fence[g_ring_chunk];
+		if (fence && !xsdk_gpu_fence_done(fence)) {
 			uint64_t t0 = now_ns();
-			NTSTATUS status = xsdk_gpu_wait(g_chunk_fence[chunk], 2000);
+			NTSTATUS status = xsdk_gpu_wait(fence, 2000);
 			g_ns_ring_wait += now_ns() - t0;
 			if (!NT_SUCCESS(status)) {
 				xsdk_log_write("gow: GPU: the vertex ring's wait failed: 0x%08X", (unsigned)status);
+				g_ring_used = RING_CHUNK; /* still the GPU's: not written */
 				return 0;
 			}
 		}
-		g_chunk_fence[chunk] = 0;
+		g_chunk_fence[g_ring_chunk] = 0;
 	}
-	volatile uint32_t *p = g_ring + g_ring_pos / 4u;
-	*gpu_address = g_ring_gpu + g_ring_pos;
-	g_ring_pos += bytes;
-	return p;
+	uint32_t at = g_ring_chunk * RING_CHUNK + g_ring_used;
+	*gpu_address = g_ring_gpu + at;
+	g_ring_used += bytes;
+	return g_ring + at / 4u;
 }
 
 /* ---- the shaders and fixed states ---- */
@@ -510,7 +514,23 @@ static void state_reset(void)
 
 static void set_target(Rt *rt)
 {
-	xsdk_gpu_set_target_at(rt->aw, rt->ah, rt->color_tile, rt->depth_tile);
+	uint32_t tiles = xsdk_gpu_target_tiles(rt->aw, rt->ah), ct = rt->color_tile, dt = rt->depth_tile;
+	if (ct + tiles > XSDK_EDRAM_TILES || dt + tiles > XSDK_EDRAM_TILES) {
+		/* never by the allocation below: memory written over (ring_alloc once did), and xsdk's assertion would end the
+		 * game */
+		static unsigned said;
+		if (said++ < 20u)
+			xsdk_log_write("gow: GPU: BAD TILES: target %08X %ux%u, %u tiles, colour %u depth %u; read again: colour %u depth %u",
+				(unsigned)rt->addr, (unsigned)rt->aw, (unsigned)rt->ah, (unsigned)tiles, (unsigned)ct, (unsigned)dt,
+				(unsigned)*(volatile uint32_t *)&rt->color_tile, (unsigned)*(volatile uint32_t *)&rt->depth_tile);
+		if (tiles > XSDK_EDRAM_TILES)
+			return;
+		if (ct + tiles > XSDK_EDRAM_TILES)
+			ct = 0;
+		if (dt + tiles > XSDK_EDRAM_TILES)
+			dt = XSDK_EDRAM_TILES - tiles;
+	}
+	xsdk_gpu_set_target_at(rt->aw, rt->ah, ct, dt);
 	state_reset();
 }
 
@@ -1945,7 +1965,17 @@ static void native_literals(const GxmGpuShader *s, bool pixel)
 		const uint8_t *p = i < s->nlit ? s->lit + 20u * i : 0;
 		uint32_t reg = p ? le32_at(p) : ~0u;
 		if (n && (reg != first + n || n == 64u)) {
-			if (pixel)
+			if (first + n > XSDK_FLOAT_CONSTANTS) {
+				/* checked when the shader was loaded: memory written over since (ring_alloc once did), and xsdk's
+				 * assertion would end the game */
+				static unsigned said;
+				if (said++ < 20u) {
+					const uint8_t *q = s->lit + 20u * (i - n);
+					xsdk_log_write("gow: GPU: BAD LITERALS: shader %016llx %s, literals %u, at %u: first %u count %u; read again: first %u",
+						(unsigned long long)s->hash, pixel ? "pixel" : "vertex", (unsigned)s->nlit, (unsigned)i, (unsigned)first,
+						(unsigned)n, i >= n && i <= s->nlit ? (unsigned)le32_at(q) : 0u);
+				}
+			} else if (pixel)
 				xsdk_gpu_set_pixel_constants(first, run, n);
 			else
 				xsdk_gpu_set_vertex_constants(first, run, n);

@@ -3379,6 +3379,17 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 	bool vz = s->viewport_set && s->vp_zs != 0.f;
 	m.vp[4] = vz ? s->vp_zs : 1.f;
 	m.vp[5] = vz ? s->vp_zo : 0.f;
+	if (d->fp.yuv[0] && d->fp.yuv[1] && d->fp.yuv[2] && (s->textures[0][2] & 0xFFFFu) == 720u &&
+		s->textures[0][2] >> 16 == 480u && s->target_width == 720u && s->target_height == 408u) {
+		/* the games' movies fill the screen: their 720x480 frames have a black frame of their own (the picture is 704x448
+		 * from 8,16) and the games show them 612x408 in the middle of 720x408. Enlarged about the middle, both ways
+		 * alike, until 700 of the picture's columns span the target; about a ninth of its height goes off the edges */
+		const float zoom = 720.f / (612.f * 700.f / 720.f);
+		m.vp[0] *= zoom;
+		m.vp[1] = (m.vp[1] - 360.f) * zoom + 360.f;
+		m.vp[2] *= zoom;
+		m.vp[3] = (m.vp[3] - 204.f) * zoom + 204.f;
+	}
 	if (skinned) {
 		/* the bones the vertices use, and no more: each skinned draw read and sent all 16 matrices */
 		/* read for every draw: small ones (the pause screen's icons and orbs, 96 indices or fewer) went with matrices
