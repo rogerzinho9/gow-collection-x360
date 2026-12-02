@@ -29,7 +29,7 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Gameplay | ✅ primeira fase testada | ✅ primeira fase testada |
 | Áudio (música, vozes, efeitos) | ✅ | ✅ |
 | Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
-| Gráficos | ⚠️ remendos no rosto do Kratos no menu, texturas piscando | ⚠️ igual |
+| Gráficos | ✅ rosto do Kratos no menu corrigido (não pisca mais); ⚠️ a névoa de luz do navio ainda oscila | ✅ em parte (menos testado) |
 | Desempenho no celular (X360 Mobile) | ⚠️ 5–11 fps no gameplay, 20+ fps em menus | ⚠️ ~7 fps |
 | Console Xbox 360 real | ❓ em teste | ❓ em teste |
 | Jogo inteiro do começo ao fim | ❌ não testado | ❌ não testado |
@@ -50,10 +50,16 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | ![Gameplay](docs/screenshots/gow2_gameplay_1.jpg) | ![Gameplay](docs/screenshots/gow2_gameplay_3.jpg) |
 | ![Gameplay](docs/screenshots/gow2_gameplay_4.jpg) | |
 
+### Corrigido recentemente
+
+- **Rosto do Kratos no menu do GoW:** não pisca mais nem tem remendos. A segunda luz dos modelos era gravada na posição
+  errada dos parâmetros do shader e mudava de um desenho para o outro.
+- **Queda do jogo depois de minutos:** o anel de vértices escrevia além do próprio fim.
+- **Cutscenes:** preenchem a tela, sem as bordas pretas do vídeo original.
+
 ### Problemas conhecidos
 
-- Remendos (pedaços mais claros) no rosto do Kratos no menu do GoW, em alguns quadros.
-- Texturas e letras que piscam em alguns quadros.
+- A névoa de luz da cascata, no navio do GoW, oscila em alguns quadros; não se sabe ainda se é do próprio jogo.
 - No celular (X360 Mobile), o gameplay roda a 8–10 fps limitado pelo código do jogo emulado: sem desenhar nada ele
   chega a ~9,5 fps. O custo da renderização é só ~15% do quadro.
 - Botões PlayStation ainda aparecem em alguns tutoriais e QTEs (os que vêm da fonte do jogo).

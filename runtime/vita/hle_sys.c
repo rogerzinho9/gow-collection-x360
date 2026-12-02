@@ -360,6 +360,20 @@ uint64_t gow_hle_now_us(void)
 	if (scale != 1.0)
 		t = (uint64_t)(t * scale);
 #endif
+	/* from the game's start, as the Vita's process time is: counted from the console's, the 32-bit readings the games'
+	 * sound uses (sceKernelGetProcessTimeLow) came round to 0 anywhere in a session rather than 71 minutes into it */
+	static uint64_t g_clock_base;
+	uint64_t base = __atomic_load_n(&g_clock_base, __ATOMIC_ACQUIRE);
+	if (!base) {
+		uint64_t none = 0, first = t - 1000000u;
+#ifndef __PPC__
+		if (getenv("GOW_CLOCK_AT")) /* (a test: the clock started here, in seconds) */
+			first -= (uint64_t)(atof(getenv("GOW_CLOCK_AT")) * 1e6);
+#endif
+		__atomic_compare_exchange_n(&g_clock_base, &none, first, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+		base = none ? none : first;
+	}
+	t -= base;
 	uint64_t last = __atomic_load_n(&g_clock_last, __ATOMIC_RELAXED);
 	for (;;) {
 		if (t <= last) {
