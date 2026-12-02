@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Calls into the runtime added at the start of a few recompiled functions (the games' Bink 2 library).
+"""Calls into the runtime added at the start of a few recompiled functions (the games' Bink 2 library, a matrix product).
 
 The movies are played from MPEG-1 conversions (runtime/vita/movie.c): Bink still reads each movie, keeps its time and
 plays its sound, but its video decoding (the slowest code of the game, about ten times too slow for real time on the
@@ -16,12 +16,14 @@ import re
 import sys
 
 DO_FRAME = "gow_movie_do_frame(c);"
+MATMUL = "gow_matmul4(c); return;"  # the 4x4 matrix product, native (runtime/vita/vita_runtime.c)
 SKIP_DECODE = "if (gow_movie_skip_decode()) { c->r[0] = 1; return; }"
 HOOKS = {
     "gow1_81141af4": DO_FRAME, "gow1_8114c1a8": SKIP_DECODE,
+    "gow1_8110e65c": MATMUL, "gow2_8113d2b4": MATMUL,
     "gow2_8117a5b0": DO_FRAME, "gow2_81184c64": SKIP_DECODE,
 }
-DECLS = "extern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\n"
+DECLS = "extern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\n"
 HEAD = re.compile(r"^((?:__attribute__\(\(\w+\(\"\w+\"\)\)\) )?void (\w+)\(Cpu \*c\) \{\n)", re.M)
 
 

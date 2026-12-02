@@ -487,15 +487,62 @@ uint64_t gow_hle_display_behind_us(void)
 	return clock && now > clock ? now - clock : 0;
 }
 
+/* The games' simulation step. Their frame function measures the last frame and moves the world on by that time, from
+ * 1/60 to 4/60 s: on a frame the console draws in 110 ms everything jumps 4/60 s at once. The engine has a fixed step
+ * too (a flag off, then 60 / rate vblanks): taken here, with the vblanks the game waits for each frame (2, the Vita's
+ * 30 fps), so each frame shown is one step, never skipped; slower than 30 fps the game runs slower instead. A file
+ * frameskip.txt beside the XEX leaves the game's own step. The addresses are the two programs' data (only their frame
+ * function reads them); nothing is written unless they hold what the games ship with. */
+static bool frameskip_file(void)
+{
+	static int have = -1;
+	if (have < 0) {
+		FILE *f = fopen("frameskip.txt", "rb");
+		have = f != 0;
+		if (f)
+			fclose(f);
+		xsdk_log_write("vita: simulation step: %s", have ? "the game's own (frameskip.txt)" : "fixed, one a frame shown");
+	}
+	return have != 0;
+}
+
+static void fixed_step(uint32_t n)
+{
+	static const struct {
+		const char *program;
+		uint32_t flag, rate;
+	} k[2] = {{"gow1", 0x812B75F4u, 0x812B75DCu}, {"gow2", 0x812DF6E8u, 0x812DF6DCu}};
+	const char *program = gow_vita_program();
+	for (int i = 0; i < 2; ++i) {
+		if (strcmp(program, k[i].program) || n < 1u || n > 4u || frameskip_file())
+			continue;
+		uint32_t flag = RD32(k[i].flag), rate = RD32(k[i].rate);
+		if (flag > 7u || rate < 15u || rate > 60u || 60u % rate)
+			return; /* not the data expected */
+		if (flag & 1u)
+			WR32(k[i].flag, flag & ~1u);
+		if (rate != 60u / n)
+			WR32(k[i].rate, 60u / n);
+	}
+}
+
 static void wait_vblanks(uint32_t n)
 {
+	fixed_step(n);
 	pthread_mutex_lock(&g_clock_lock);
 	uint64_t now = gow_hle_now_us();
 	if (!g_game_clock_us)
 		g_game_clock_us = now;
 	g_game_clock_us += 16667u * n;
-	if (now > g_game_clock_us + 250000u)
-		g_game_clock_us = now - 250000u;
+	uint64_t debt = 250000u;
+#ifdef GOW_GPU
+	/* drawn by Xenos no frame's drawing is skipped: a late frame isn't paid back by rushing the next ones (frames of
+	 * 110 ms, then 40, then 110), each takes its own time, and never less than the vblanks asked for */
+	if (gxm_gpu_active())
+		debt = 0;
+#endif
+	if (now > g_game_clock_us + debt)
+		g_game_clock_us = now - debt;
 	uint64_t due = g_game_clock_us;
 	pthread_mutex_unlock(&g_clock_lock);
 	if (due > now) {
