@@ -10,8 +10,8 @@ O `xsdk` gera um `.xex` sem assinatura: precisa de console RGH/JTAG.
 
 ## Estado atual
 
-Os testes foram feitos no **X360 Mobile** (emulador de Xbox 360 baseado no Xenia, Android). O teste em console RGH/JTAG
-real ainda está em andamento.
+Os dois jogos rodam no **console Xbox 360 RGH/JTAG real** e no **X360 Mobile** (emulador baseado no Xenia, Android).
+No console, os gráficos aparecem corretos, inclusive a névoa.
 
 | | Jogável (estimativa) | Situação |
 |---|---|---|
@@ -29,9 +29,10 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Gameplay | ✅ primeira fase testada | ✅ primeira fase testada |
 | Áudio (música, vozes, efeitos) | ✅ | ✅ |
 | Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
-| Gráficos | ✅ rosto do Kratos no menu corrigido (não pisca mais); ⚠️ a névoa de luz do navio ainda oscila | ✅ em parte (menos testado) |
-| Desempenho no celular (X360 Mobile) | ⚠️ 5–11 fps no gameplay, 20+ fps em menus | ⚠️ ~7 fps |
-| Console Xbox 360 real | ❓ em teste | ❓ em teste |
+| Gráficos no console | ✅ sem glitches; névoa correta | ✅ sem glitches; névoa correta |
+| Desempenho no console | ❓ gameplay ainda não medido | ⚠️ 17–19 fps no começo de Rodes; 10–13 fps em cenas com 700–800+ modelos |
+| Desempenho no celular (X360 Mobile) | ⚠️ 14–19 fps em combate no navio | ⚠️ 14–18 fps em Rodes (~700 modelos) |
+| Console Xbox 360 real | ✅ roda | ✅ roda (ver tela branca abaixo) |
 | Jogo inteiro do começo ao fim | ❌ não testado | ❌ não testado |
 
 ### God of War
@@ -52,6 +53,13 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 
 ### Corrigido recentemente
 
+- **Queda do GoW II no console:** uma otimização de chamadas de função regravava valores antigos nos registradores
+  depois de alguns saltos internos, e o interpretador de scripts lia um nome nulo. Agora ela vale só para chamadas
+  normais; conferido com 1,7 bilhão de registradores verificados num build de teste no PC.
+- **Glitches gráficos e névoa:** no console não aparecem mais. As piscadas que restam acontecem só no X360 Mobile.
+- **Desempenho:** sem frameskip (passo fixo de 30 fps), threads do jogo distribuídas nos três núcleos, memória do jogo
+  numa janela linear, chamadas de função mais baratas e vértices copiados para a GPU 8 bytes por vez.
+
 - **Rosto do Kratos no menu do GoW:** não pisca mais nem tem remendos. A segunda luz dos modelos era gravada na posição
   errada dos parâmetros do shader e mudava de um desenho para o outro.
 - **Queda do jogo depois de minutos:** o anel de vértices escrevia além do próprio fim.
@@ -59,11 +67,15 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 
 ### Problemas conhecidos
 
-- A névoa de luz da cascata, no navio do GoW, oscila em alguns quadros; não se sabe ainda se é do próprio jogo.
-- No celular (X360 Mobile), o gameplay roda a 8–10 fps limitado pelo código do jogo emulado: sem desenhar nada ele
-  chega a ~9,5 fps. O custo da renderização é só ~15% do quadro.
+- **Ainda não chega a 30 fps.** Como o passo é fixo, abaixo de 30 fps o jogo anda mais devagar em vez de pular quadros.
+  No console, o gargalo é a lógica do jogo (thread principal, 53–59 ms por quadro); o desenho cabe no tempo. Para 30 fps
+  a lógica precisa ficar cerca de 2× mais rápida: é o próximo trabalho.
+- **Tela branca ao subir uma escada no GoW II (console):** aconteceu com a versão anterior à correção da queda acima;
+  falta confirmar se a correção também resolve isso.
+- Piscadas de alguns modelos só no X360 Mobile.
+- Mensagem `SndStreamBufferLocationTracker full` no log de áudio do GoW II.
+- O salvamento ainda não está implementado.
 - Botões PlayStation ainda aparecem em alguns tutoriais e QTEs (os que vêm da fonte do jogo).
-- Desempenho baixo no emulador do celular; no console real deve ser outro.
 
 ## Instalação no console (RGH/JTAG)
 
