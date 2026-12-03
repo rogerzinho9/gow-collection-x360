@@ -118,6 +118,7 @@ GOW_HOT void WR64(uint32_t a, uint64_t v) { WR32(a, (uint32_t)v); WR32(a + 4, (u
 /* accesses the ARM itself requires to be word-aligned, and those through sp (tools/call_protocol.py): no alignment test */
 #if defined(GOW_CHECK_CALLS)
 extern void gow_check_kept(int ok, const char *function, int reg);
+extern __thread const char *gow_check_callee;
 extern void gow_check_aligned(uint32_t a);
 #define GOW_ASSUME_ALIGNED(a) gow_check_aligned(a)
 #else

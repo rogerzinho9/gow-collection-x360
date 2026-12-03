@@ -43,6 +43,29 @@ def aligned(body, check):
     return "\n".join(out)
 
 
+BL = re.compile(r"^blx?(?:\.w)?$")
+
+
+def calls(body, check):
+    """Only a real call (bl, blx) gets RSOC / RSIC: recomp.py also turns a branch into another function's code (b, bne,
+    cbz, a jump through a register or a table) into a call and a return, and such a piece of a function changes r4-r11,
+    sp and the flags for the code it goes on to (GoW II's script loops: the kept registers written back stale by the
+    return, a null name read, the console's crash). Those keep RSO / RSI."""
+    out, mn = [], ""
+    for line in body.split("\n"):
+        m = LABEL.match(line)
+        if m:
+            mn = m.group(2)
+        elif BL.match(mn):
+            if check:
+                line = CALL.sub(lambda r: '{ RSOC gow_check_callee = "%s"; %s RSIC }' % (
+                    r.group(1).split("(")[0] if "external" not in r.group(1) else r.group(1)[:-1].split(", ")[1], r.group(1)), line)
+            else:
+                line = CALL.sub(r"{ RSOC \1 RSIC }", line)
+        out.append(line)
+    return "\n".join(out)
+
+
 def transform(text, check=False):
     def one(m):
         macros, head, name, body, undef = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5) or ""
@@ -76,7 +99,7 @@ def transform(text, check=False):
             if flags:
                 soc += " c->n = !F.n; c->z = !F.z; c->c = !F.c; c->v = !F.v;"
         macros = re.sub(r"^(#define RSI .*\n)", lambda r: r.group(1) + "#define RSOC %s\n#define RSIC %s\n" % (soc, sic), macros, count=1, flags=re.M)
-        body = CALL.sub(r"{ RSOC \1 RSIC }", body)
+        body = calls(body, check)
         body = body.replace(STOP, "if (__builtin_expect(c->stop != 0, 0)) { RSOC return; }")
         body = body.replace("{ RSO return; }", "{ RSOC return; }")
         return macros + head + body + undef + "#undef RSOC\n#undef RSIC\n"
