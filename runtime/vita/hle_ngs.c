@@ -29,6 +29,7 @@ typedef struct {
 	uint32_t params; /* NGS_MODULES x NGS_PARAM_BYTES */
 	uint32_t updates;
 	bool playing;
+	bool paused, key_off; /* key_off: ends at the next update, the game told (finished callback) */
 	uint32_t kind;   /* its rack's definition: 0 master, 1 reverb, 2 compressor, 3 side chain, 4 scream, 5 ATRAC9 */
 	uint32_t mcb[NGS_MODULES], mcb_user[NGS_MODULES]; /* module callbacks */
 	uint32_t fcb, fcb_user;                            /* finished callback */
@@ -297,6 +298,7 @@ static void h_voice_play(Cpu *c)
 	Voice *v = voice(A0);
 	if (v) {
 		v->playing = true;
+		v->paused = v->key_off = false;
 		at9_start(v);
 		player_start(v);
 		/* each kind of voice the game plays, once: what its modules hold */
@@ -399,9 +401,41 @@ static void h_voice_stop(Cpu *c)
 	pthread_mutex_lock(&g_lock);
 	Voice *v = voice(A0);
 	if (v)
-		v->playing = false;
+		v->playing = v->paused = v->key_off = false;
 	pthread_mutex_unlock(&g_lock);
 	RET(NGS_OK);
+}
+
+/* the game keeps the voice taken until its finished callback comes (gow2 0x8116ad00..0x8116ad7a, callback 0x8116ced0);
+ * without it every sound stopped this way kept its voice, until none was left (SCREAM's "Could not allocate voice") */
+static void h_voice_key_off(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Voice *v = voice(A0);
+	if (v)
+		v->key_off = true;
+	pthread_mutex_unlock(&g_lock);
+	RET(v ? NGS_OK : NGS_ERROR_INVALID_ARG);
+}
+
+static void h_voice_pause(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Voice *v = voice(A0);
+	if (v && v->playing)
+		v->paused = true;
+	pthread_mutex_unlock(&g_lock);
+	RET(v ? NGS_OK : NGS_ERROR_INVALID_ARG);
+}
+
+static void h_voice_resume(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Voice *v = voice(A0);
+	if (v)
+		v->paused = false;
+	pthread_mutex_unlock(&g_lock);
+	RET(v ? NGS_OK : NGS_ERROR_INVALID_ARG);
 }
 
 /* sceNgsVoiceGetStateData(voice, module, mem, size): the master bus's last grain (s16 stereo), an ATRAC9 module's
@@ -455,7 +489,8 @@ static void h_voice_info(Cpu *c)
 		RET(NGS_ERROR_INVALID_ARG);
 		return;
 	}
-	WR32(A1, v->playing ? 1u : 0u);
+	/* available 1, active 2, paused 0x20, key off 0x40: with any of 0x70 the game kills the voice instead of a key off */
+	WR32(A1, v->playing ? 2u | (v->paused ? 0x20u : 0u) | (v->key_off ? 0x40u : 0u) : 1u);
 	WR32(A1 + 4, NGS_MODULES);
 	WR32(A1 + 8, 1);
 	WR32(A1 + 12, 1);
@@ -816,7 +851,12 @@ static void h_system_update(Cpu *c)
 	g_cb_n = 0;
 	for (unsigned i = 0; i < g_voice_count; ++i) {
 		Voice *v = &g_voices[i];
-		if (!v->playing)
+		if (v->key_off) {
+			v->playing = v->paused = v->key_off = false;
+			queue_cb(v->fcb, v, 0, 0, 0, 0, v->fcb_user);
+			continue;
+		}
+		if (!v->playing || v->paused)
 			continue;
 		v->updates++;
 		if (at9_params(v, 0))
@@ -1112,10 +1152,10 @@ const GowHleEntry gow_hle_ngs[] = {
 	{"sceNgsVoiceUnlockParams", h_ok},
 	{"sceNgsVoiceSetParamsBlock", h_set_params_block},
 	{"sceNgsVoicePlay", h_voice_play},
-	{"sceNgsVoiceKeyOff", h_voice_stop},
+	{"sceNgsVoiceKeyOff", h_voice_key_off},
 	{"sceNgsVoiceKill", h_voice_stop},
-	{"sceNgsVoicePause", h_ok},
-	{"sceNgsVoiceResume", h_ok},
+	{"sceNgsVoicePause", h_voice_pause},
+	{"sceNgsVoiceResume", h_voice_resume},
 	{"sceNgsVoiceGetStateData", h_voice_state},
 	{"sceNgsVoiceGetInfo", h_voice_info},
 	{"sceNgsVoiceBypassModule", h_ok},

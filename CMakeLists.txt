@@ -150,7 +150,7 @@ if(GOW_MENU_RECOMP_DIR)
 	add_custom_command(OUTPUT ${GOW_MENU_OUTPUTS}
 		COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/vfp_big_endian.py" "${GOW_MENU_RECOMP_DIR}"
 			"${GOW_MENU_BE}" ${GOW_MENU_ORIGINALS}
-		DEPENDS "${CMAKE_SOURCE_DIR}/tools/vfp_big_endian.py" "${CMAKE_SOURCE_DIR}/tools/neon_locals.py" "${CMAKE_SOURCE_DIR}/tools/recomp_hooks.py" ${GOW_MENU_INPUTS}
+		DEPENDS "${CMAKE_SOURCE_DIR}/tools/vfp_big_endian.py" "${CMAKE_SOURCE_DIR}/tools/neon_locals.py" "${CMAKE_SOURCE_DIR}/tools/call_protocol.py" "${CMAKE_SOURCE_DIR}/tools/recomp_hooks.py" ${GOW_MENU_INPUTS}
 		COMMENT "Fixing the VFP register view of the menu's recompiled C for big-endian")
 	target_sources(gow_collection PRIVATE ${GOW_MENU_SOURCES})
 	set_source_files_properties(${GOW_MENU_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-O1"

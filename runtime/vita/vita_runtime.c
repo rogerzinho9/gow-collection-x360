@@ -227,6 +227,13 @@ static const GowGuestRegion *region_for(uint32_t address)
 	return gow_guest_region_create(name, base, size, 0);
 }
 
+/* an imported variable's slot, linked at 0xfff00000: where it is now (guest_memory.h) */
+static uint32_t moved(uint32_t address)
+{
+	return address >= GOW_GUEST_LINKED_VAR_BASE && address - GOW_GUEST_LINKED_VAR_BASE < GOW_GUEST_VAR_SIZE ?
+		address - GOW_GUEST_LINKED_VAR_BASE + GOW_GUEST_VAR_BASE : address;
+}
+
 bool gow_vita_load_image(const char *path)
 {
 	FILE *f = fopen(path, "rb");
@@ -245,6 +252,7 @@ bool gow_vita_load_image(const char *path)
 		uint32_t address, size, has_bytes;
 		if (!read_u32(f, &address) || !read_u32(f, &size) || !read_u32(f, &has_bytes))
 			goto truncated;
+		address = moved(address);
 		const GowGuestRegion *r = region_for(address);
 		if (!r || !gow_guest_region_commit(r, address + size - r->base)) {
 			xsdk_log_write("vita: %s: no guest memory for 0x%08X +0x%X", path, (unsigned)address, (unsigned)size);
@@ -283,7 +291,7 @@ bool gow_vita_load_image(const char *path)
 				if (exports)
 					g_exports[g_export_count++] = e;
 				else
-					gow_hle_import_var(e.name, e.address);
+					gow_hle_import_var(e.name, moved(e.address));
 			}
 			xsdk_log_write("vita: %s: %u %s", path, (unsigned)n, exports ? "exports" : "imported variables");
 		} else if (!memcmp(tag, "PPRM", 4)) {

@@ -13,6 +13,13 @@ void *gow_host_reserve(uint32_t size)
 	return base;
 }
 
+void *gow_host_reserve_at(void *address, uint32_t size)
+{
+	void *base = address;
+	uint32_t bytes = size;
+	return NT_SUCCESS(NtAllocateVirtualMemory(&base, &bytes, MEM_RESERVE, PAGE_READWRITE, 0)) ? base : 0;
+}
+
 bool gow_host_commit(void *address, uint32_t size)
 {
 	void *base = address;
@@ -81,19 +88,49 @@ bool gow_host_lazy_touch(const void *address, uint32_t size)
 	return true;
 }
 
+/* a fault that isn't a first touch ends the title without a word in its log: what it was, where (addr2line on the build's
+ * .elf) and the calls that led there. Once: the log itself may be what faulted. */
+__attribute__((weak)) const char *gow_hle_thread_name(void);
+__attribute__((noinline)) static void report_fault(const uint32_t *record, const uint8_t *context)
+{
+	static uint32_t reported;
+	if (__atomic_fetch_add(&reported, 1u, __ATOMIC_ACQ_REL) != 0u)
+		return;
+	const uint32_t *w = (const uint32_t *)(const void *)context;
+	uint32_t r1 = w[(0x18 + 8 * 1 + 4) / 4];
+	xsdk_log_write("gow: CRASH %08X at %08X lr %08X, %s of %08X, thread %s", (unsigned)record[0], (unsigned)w[2], (unsigned)w[3],
+		record[4] >= 2u ? (record[5] ? "write" : "read") : "access", (unsigned)record[record[4] >= 2u ? 6 : 5],
+		gow_hle_thread_name ? gow_hle_thread_name() : "?");
+	for (int i = 0; i < 32; i += 8) {
+		const uint32_t *r = w + 0x18 / 4 + 2 * i + 1;
+		xsdk_log_write("gow: CRASH r%-2d %08X %08X %08X %08X %08X %08X %08X %08X", i, (unsigned)r[0], (unsigned)r[2], (unsigned)r[4],
+			(unsigned)r[6], (unsigned)r[8], (unsigned)r[10], (unsigned)r[12], (unsigned)r[14]);
+	}
+	for (int i = 0; i < 16 && r1 && !(r1 & 7u); ++i) {
+		uint32_t up = *(const uint32_t *)(uintptr_t)r1;
+		if (up <= r1 || up - r1 > 0x100000u)
+			break;
+		xsdk_log_write("gow: CRASH called from %08X", (unsigned)((const uint32_t *)(uintptr_t)up)[1]);
+		r1 = up;
+	}
+}
+
 /* the kernel calls it on the faulting thread with r3 at {record, context} (xsdk docs/HARDWARE.md, "How the kernel hands a
  * title its faults"); the record: code, flags, nested, instruction, parameters, read or write, address. -1 runs the
  * instruction again. No lock, no log, no vector registers: it can come inside anything. */
 __attribute__((target("no-altivec"))) static int32_t on_fault(uint32_t pointers)
 {
 	const uint32_t *record = *(const uint32_t *const *)(uintptr_t)pointers;
-	if (record[0] != 0xC0000005u || record[4] < 2u || record[6] - g_lazy_base >= g_lazy_size)
+	if (record[0] != 0xC0000005u || record[4] < 2u || record[6] - g_lazy_base >= g_lazy_size) {
+		report_fault(record, ((const uint8_t *const *)(uintptr_t)pointers)[1]);
 		return 0;
+	}
 	uint32_t granule = (record[6] - g_lazy_base) / GRANULE;
 	void *base = (void *)(uintptr_t)(g_lazy_base + granule * GRANULE);
 	uint32_t bytes = GRANULE;
 	if (!NT_SUCCESS(NtAllocateVirtualMemory(&base, &bytes, MEM_COMMIT, PAGE_READWRITE, 0))) {
 		g_lazy_failed++;
+		report_fault(record, ((const uint8_t *const *)(uintptr_t)pointers)[1]);
 		return 0;
 	}
 	uint32_t bit = 1u << (granule & 31u);
@@ -207,11 +244,18 @@ void gow_host_lazy_log(void)
 
 #else
 
+#define _GNU_SOURCE
 #include <sys/mman.h>
 
 void *gow_host_reserve(uint32_t size)
 {
 	void *p = mmap(0, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	return p == MAP_FAILED ? 0 : p;
+}
+
+void *gow_host_reserve_at(void *address, uint32_t size)
+{
+	void *p = mmap(address, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
 	return p == MAP_FAILED ? 0 : p;
 }
 

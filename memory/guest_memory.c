@@ -6,18 +6,15 @@
 #include <stdio.h>
 
 #include "host_pages.h"
+#include "guest_delta.h"
 #include "xsdk/log.h"
 
 #define MAX_REGIONS 16u
-/* The trap block: one slice and a little more, reserved and never committed. */
-#define TRAP_SIZE (GOW_GUEST_SLICE_SIZE + GOW_HOST_COMMIT_GRANULE)
-
-uintptr_t gow_guest_slice[GOW_GUEST_SLICE_COUNT];
+#define WINDOW_HOST ((uint8_t *)((uintptr_t)GOW_GUEST_WINDOW + GOW_GUEST_DELTA))
 
 static GowGuestRegion g_regions[MAX_REGIONS];
 static unsigned g_region_count;
 static signed char g_slice_owner[GOW_GUEST_SLICE_COUNT]; /* region index, -1 unmapped */
-static uint8_t *g_trap;
 static bool g_initialized;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -34,21 +31,19 @@ bool gow_guest_memory_init(void)
 {
 	if (g_initialized)
 		return true;
-	g_trap = (uint8_t *)gow_host_reserve(TRAP_SIZE);
-	if (!g_trap) {
-		xsdk_log_write("gow: guest memory: could not reserve the trap block");
+	void *window = gow_host_reserve_at(WINDOW_HOST, GOW_GUEST_WINDOW_SIZE);
+	if (window != (void *)WINDOW_HOST) {
+		xsdk_log_write("gow: guest memory: could not reserve the window at %p (got %p)", (void *)WINDOW_HOST, window);
 		return false;
 	}
-	for (uint32_t s = 0; s < GOW_GUEST_SLICE_COUNT; ++s) {
+	for (uint32_t s = 0; s < GOW_GUEST_SLICE_COUNT; ++s)
 		g_slice_owner[s] = -1;
-		gow_guest_slice[s] = (uintptr_t)g_trap - ((uintptr_t)s << GOW_GUEST_SLICE_SHIFT);
-	}
 	g_region_count = 0;
 	g_heap = 0;
 	g_heap_top = 0;
 	g_initialized = true;
-	xsdk_log_write("gow: guest memory: %u slices of %u MiB, trap block at %p", GOW_GUEST_SLICE_COUNT,
-		GOW_GUEST_SLICE_SIZE >> 20, (void *)g_trap);
+	xsdk_log_write("gow: guest memory: window 0x%08X +%u MiB at host %p", GOW_GUEST_WINDOW, GOW_GUEST_WINDOW_SIZE >> 20,
+		(void *)WINDOW_HOST);
 	return true;
 }
 
@@ -56,13 +51,10 @@ void gow_guest_memory_shutdown(void)
 {
 	if (!g_initialized)
 		return;
-	for (unsigned i = 0; i < g_region_count; ++i)
-		gow_host_release(g_regions[i].host, g_regions[i].size);
-	gow_host_release(g_trap, TRAP_SIZE);
+	gow_host_release(WINDOW_HOST, GOW_GUEST_WINDOW_SIZE);
 	memset(g_regions, 0, sizeof g_regions);
 	g_region_count = 0;
 	g_heap = 0;
-	g_trap = 0;
 	g_initialized = false;
 }
 
@@ -85,11 +77,13 @@ static bool commit_locked(GowGuestRegion *r, uint32_t bytes)
 
 const GowGuestRegion *gow_guest_region_create(const char *name, uint32_t base, uint32_t size, uint32_t commit_bytes)
 {
-	if (!g_initialized || size == 0 || (uint64_t)base + size > 0x100000000ull)
+	if (!g_initialized || size == 0 || size > GOW_GUEST_WINDOW_SIZE)
 		return 0;
 	size = round_up(size, GOW_HOST_COMMIT_GRANULE);
-	if ((uint64_t)base + size > 0x100000000ull)
+	if (base - GOW_GUEST_WINDOW > GOW_GUEST_WINDOW_SIZE - size) {
+		xsdk_log_write("gow: guest memory: %s at 0x%08X +%u KiB is outside the window", name, (unsigned)base, (unsigned)(size >> 10));
 		return 0;
+	}
 
 	pthread_mutex_lock(&g_lock);
 	GowGuestRegion *r = 0;
@@ -103,22 +97,15 @@ const GowGuestRegion *gow_guest_region_create(const char *name, uint32_t base, u
 			goto out;
 		}
 	}
-	uint8_t *host = (uint8_t *)gow_host_reserve(size);
-	if (!host) {
-		xsdk_log_write("gow: guest memory: could not reserve %u KiB for %s", (unsigned)(size >> 10), name);
-		goto out;
-	}
+	uint8_t *host = (uint8_t *)((uintptr_t)base + GOW_GUEST_DELTA);
 	r = &g_regions[g_region_count];
 	*r = (GowGuestRegion){.name = name, .base = base, .size = size, .committed = 0, .host = host};
 	if (!commit_locked(r, commit_bytes)) {
-		gow_host_release(host, size);
 		r = 0;
 		goto out;
 	}
-	for (uint32_t s = first; s <= last; ++s) {
+	for (uint32_t s = first; s <= last; ++s)
 		g_slice_owner[s] = (signed char)g_region_count;
-		gow_guest_slice[s] = (uintptr_t)host - (uintptr_t)base;
-	}
 	g_region_count++;
 	xsdk_log_write("gow: guest memory: %-10s 0x%08X-0x%08X -> host %p (%u KiB reserved, %u KiB committed)", name,
 		(unsigned)base, (unsigned)(base + size - 1u), (void *)host, (unsigned)(size >> 10),
@@ -162,7 +149,7 @@ void *gow_guest_host_ptr(uint32_t address, uint32_t length)
 {
 	if (!gow_guest_range_valid(address, length ? length : 1u))
 		return 0;
-	void *p = (void *)(gow_guest_slice[address >> GOW_GUEST_SLICE_SHIFT] + (uintptr_t)address);
+	void *p = (void *)((uintptr_t)address + GOW_GUEST_DELTA);
 	/* (file reads and writes: the kernel touches it, not through the fault handler) */
 	return gow_host_lazy_touch(p, length) ? p : 0;
 }

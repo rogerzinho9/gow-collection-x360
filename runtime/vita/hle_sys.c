@@ -453,10 +453,10 @@ static void h_display_set_framebuf(Cpu *c)
 		static bool snap_region_tried;
 		if (!snap_region_tried) {
 			snap_region_tried = true;
-			if (gow_guest_region_create("display", 0x60000000u, 9u << 20, 9u << 20)) {
-				snap[0] = 0x60000000u;
-				snap[1] = 0x60300000u;
-				snap[2] = 0x60600000u;
+			if (gow_guest_region_create("display", GOW_GUEST_DISPLAY_BASE, 9u << 20, 9u << 20)) {
+				snap[0] = GOW_GUEST_DISPLAY_BASE;
+				snap[1] = GOW_GUEST_DISPLAY_BASE + 0x300000u;
+				snap[2] = GOW_GUEST_DISPLAY_BASE + 0x600000u;
 				snap_size = 3u << 20;
 			}
 		}

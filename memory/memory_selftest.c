@@ -83,10 +83,10 @@ static void synthetic(uint32_t buf)
 		!gow_guest_range_valid(0x00001000u, 4), "valid / unmapped ranges", buf, buf);
 	check(gow_guest_range_valid(GOW_GUEST_VAR_BASE, 4) &&
 		gow_guest_range_valid(GOW_GUEST_VAR_BASE + GOW_GUEST_VAR_SIZE - 4, 4) &&
-		!gow_guest_range_valid(GOW_GUEST_VAR_BASE + GOW_GUEST_VAR_SIZE, 4), "variable slots at 0xFFF00000",
+		!gow_guest_range_valid(GOW_GUEST_VAR_BASE + GOW_GUEST_VAR_SIZE, 4), "variable slots",
 		GOW_GUEST_VAR_BASE, GOW_GUEST_VAR_BASE);
 	WR32(GOW_GUEST_VAR_BASE + 0x1000, 0xA1B2C3D4u);
-	check(RD32(GOW_GUEST_VAR_BASE + 0x1000) == 0xA1B2C3D4u, "RD32/WR32 in the 0xFF slice",
+	check(RD32(GOW_GUEST_VAR_BASE + 0x1000) == 0xA1B2C3D4u, "RD32/WR32 in a variable slot",
 		RD32(GOW_GUEST_VAR_BASE + 0x1000), 0xA1B2C3D4u);
 
 	/* heap */
