@@ -7,13 +7,14 @@ big-endian Xenon the low half of d[k] is s[2k + 1], so every constant single-reg
 pair: ".s[N]" -> ".s[N^1]", ".f[N]" -> ".f[N^1]". The d[] and fd[] views are untouched. The memcpy that move NEON lanes
 between d registers and arrays become VFP_GETV / VFP_SETV (rt.h).
 
-usage: vfp_big_endian.py <in dir> <out dir> <file> [<file> ...]   (paths relative to <in dir>)
+usage: vfp_big_endian.py [--host [--check]] <in dir> <out dir> <file> [<file> ...]   (paths relative to <in dir>)
 """
 import os
 import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import call_protocol  # noqa: E402
 import neon_locals  # noqa: E402
 import recomp_hooks  # noqa: E402
 
@@ -49,7 +50,15 @@ def hot_neon(text):
     return NEON_FUNC.sub(mark, text)
 
 
-def convert(text):
+# the stack guard's address, the code's only reference to the imported variables' slots: moved (memory/guest_memory.h)
+GUARD = "(0xfff0u << 16)"
+
+
+def convert(text, host=False, check=False):
+    text = text.replace(GUARD, "(0x80f0u << 16)")
+    text = call_protocol.transform(text, check)
+    if host:  # (the x86 test build: the games' code as it is, with the changes above)
+        return text
     # first, on the Vita's view: NEON-heavy functions keep their registers in locals (tools/neon_locals.py)
     text = neon_locals.transform(text, lambda body: body.count("memcpy(") >= NEON_HEAVY)[0]
     text = PATTERN.sub(lambda m: ".%s[%d]" % (m.group(1), int(m.group(2)) ^ 1), text)
@@ -63,6 +72,8 @@ def convert(text):
 
 
 def main(argv):
+    host, check = "--host" in argv, "--check" in argv
+    argv = [a for a in argv if not a.startswith("--")]
     if len(argv) < 4:
         raise SystemExit(__doc__)
     src, dst = argv[1], argv[2]
@@ -71,7 +82,7 @@ def main(argv):
             text = f.read()
         out = os.path.join(dst, name)
         os.makedirs(os.path.dirname(out), exist_ok=True)
-        new = convert(text)
+        new = convert(text, host, check)
         # rewrite only when it changes, so the build doesn't redo untouched files
         if os.path.exists(out):
             with open(out, encoding="utf-8") as f:

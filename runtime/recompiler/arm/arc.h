@@ -21,8 +21,8 @@ extern const arc_module_info arc_module;
 void arc_runtime_bind(const arc_func_entry *functions, unsigned count, uint8_t *guest_memory);
 
 /* ---- guest memory: the Xbox 360 slice table (memory/guest_memory.h), unaligned-safe little-endian accesses ---- */
-extern uintptr_t gow_guest_slice[256];
-#define ARC_P(a) ((uint8_t *)(gow_guest_slice[(uint32_t)(a) >> 24] + (uintptr_t)(uint32_t)(a)))
+#include "../../../memory/guest_delta.h"
+#define ARC_P(a) ((uint8_t *)((uintptr_t)(uint32_t)(a) + GOW_GUEST_DELTA))
 /* Vita guest memory is little-endian even though the Xbox 360/Xenon host is big-endian. */
 static inline uint32_t ARC_LW(uint32_t a) {
   const uint8_t *p = ARC_P(a);

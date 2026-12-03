@@ -11,6 +11,8 @@
 
 /* Reserved, inaccessible address space; 0 on failure. */
 void *gow_host_reserve(uint32_t size);
+/* The same at a given place (a multiple of 64 KiB); 0 when it's taken. */
+void *gow_host_reserve_at(void *address, uint32_t size);
 /* Makes [address, address + size) read/write, zero-filled. address/size multiples of GOW_HOST_COMMIT_GRANULE. */
 bool gow_host_commit(void *address, uint32_t size);
 void gow_host_release(void *address, uint32_t size);

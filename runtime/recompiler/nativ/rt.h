@@ -44,10 +44,9 @@ typedef void (*GuestFn)(Cpu *);
  * frame to return to (main.c's recomp_longjmp) */
 typedef struct RecompJmp { uint32_t guest, r[16], fpscr; uint64_t d[8]; jmp_buf host; } RecompJmp;
 extern RecompJmp *recomp_setjmp_begin(Cpu *c);
-/* Xbox 360 (Etapa 2): no 4 GiB arena. Guest memory is 256 slices of 16 MiB (memory/guest_memory.h):
- * host = gow_guest_slice[a >> 24] + a. Unmapped slices point into a reserved, uncommitted trap block. The PC runtime's
- * recomp_mem does not exist here. */
-extern uintptr_t gow_guest_slice[256];
+/* Xbox 360: no 4 GiB arena; host = guest + a constant, in a window reserved at a fixed place (memory/guest_memory.h). The PC
+ * runtime's recomp_mem does not exist here. */
+#include "../../../memory/guest_delta.h"
 /* provided by the host: a call to a guest address that isn't recompiled code (an import) */
 extern void recomp_call_external(Cpu *c, uint32_t addr);
 extern void recomp_unimplemented(Cpu *c, uint32_t addr);
@@ -77,7 +76,7 @@ static inline const void *recomp_addr_map_find(const RecompAddrMap *m, uint32_t 
 
 /* the hot helpers below are always inlined: in the recompiled functions (thousands of lines each) GCC gave up inlining
  * them, and every guest load and store became a call (RD32 and WR32 alone took 9% of a Bink movie on the host) */
-#define G(a) ((uint8_t *)(gow_guest_slice[(uint32_t)(a) >> 24] + (uintptr_t)(uint32_t)(a)))
+#define G(a) ((uint8_t *)((uintptr_t)(uint32_t)(a) + GOW_GUEST_DELTA))
 /* Guest memory is little-endian (the Vita's order). On the big-endian Xenon each multi-byte access swaps; an aligned
  * one is a single load or store (lwbrx/stwbrx), a misaligned one goes byte by byte. Elsewhere (host-side tests) the
  * swaps are identities. */
@@ -93,29 +92,44 @@ static inline const void *recomp_addr_map_find(const RecompAddrMap *m, uint32_t 
 typedef uint32_t gow_u32a __attribute__((may_alias, aligned(4)));
 typedef uint16_t gow_u16a __attribute__((may_alias, aligned(2)));
 #define GOW_ALIGNED(p, n) ((((uintptr_t)(p)) & ((n) - 1u)) == 0)
-static inline uint32_t gow_rd32_bytes(const volatile uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
-static inline uint16_t gow_rd16_bytes(const volatile uint8_t *p) { return (uint16_t)(p[0] | (uint16_t)p[1] << 8); }
-static inline uint32_t RD32(uint32_t a) { const uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 4), 1)) return GOW_LE32(*(const gow_u32a *)p); return gow_rd32_bytes(p); }
-static inline uint16_t RD16(uint32_t a) { const uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 2), 1)) return GOW_LE16(*(const gow_u16a *)p); return gow_rd16_bytes(p); }
-static inline uint8_t RD8(uint32_t a) { return *G(a); }
+#define GOW_HOT static inline __attribute__((always_inline))
+static __attribute__((noinline, unused, cold)) void gow_wr32_bytes(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static __attribute__((noinline, unused, cold)) uint32_t gow_rd32_bytes(const volatile uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static __attribute__((noinline, unused, cold)) uint16_t gow_rd16_bytes(const volatile uint8_t *p) { return (uint16_t)(p[0] | (uint16_t)p[1] << 8); }
+GOW_HOT uint32_t RD32(uint32_t a) { const uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 4), 1)) return GOW_LE32(*(const gow_u32a *)p); return gow_rd32_bytes(p); }
+GOW_HOT uint16_t RD16(uint32_t a) { const uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 2), 1)) return GOW_LE16(*(const gow_u16a *)p); return gow_rd16_bytes(p); }
+GOW_HOT uint8_t RD8(uint32_t a) { return *G(a); }
 /* ordered loads (recomp.py SYNC_MN: in lock-free code): no later load is satisfied before this one -- an acquire load;
  * misaligned, a plain load and a load fence */
-static inline uint32_t RD32A(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 4)) return GOW_LE32(__atomic_load_n((const uint32_t *)p, __ATOMIC_ACQUIRE)); uint32_t v = gow_rd32_bytes(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
-static inline uint16_t RD16A(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 2)) return GOW_LE16(__atomic_load_n((const uint16_t *)p, __ATOMIC_ACQUIRE)); uint16_t v = gow_rd16_bytes(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
-static inline uint8_t RD8A(uint32_t a) { return __atomic_load_n(G(a), __ATOMIC_ACQUIRE); }
+GOW_HOT uint32_t RD32A(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 4)) return GOW_LE32(__atomic_load_n((const uint32_t *)p, __ATOMIC_ACQUIRE)); uint32_t v = gow_rd32_bytes(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
+GOW_HOT uint16_t RD16A(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 2)) return GOW_LE16(__atomic_load_n((const uint16_t *)p, __ATOMIC_ACQUIRE)); uint16_t v = gow_rd16_bytes(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
+GOW_HOT uint8_t RD8A(uint32_t a) { return __atomic_load_n(G(a), __ATOMIC_ACQUIRE); }
 /* a load in a loop that neither stores nor calls (recomp.py spin_loads): relaxed atomic, so the compiler reads it every
  * time round instead of once (a wait on another thread's flag); misaligned, a volatile byte read */
-static inline uint32_t RD32V(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 4)) return GOW_LE32(__atomic_load_n((const uint32_t *)p, __ATOMIC_RELAXED)); return gow_rd32_bytes(p); }
-static inline uint16_t RD16V(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 2)) return GOW_LE16(__atomic_load_n((const uint16_t *)p, __ATOMIC_RELAXED)); return gow_rd16_bytes(p); }
-static inline uint8_t RD8V(uint32_t a) { return __atomic_load_n(G(a), __ATOMIC_RELAXED); }
-static inline void WR32(uint32_t a, uint32_t v) { uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 4), 1)) { *(gow_u32a *)p = GOW_LE32(v); return; } p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
-static inline void WR16(uint32_t a, uint16_t v) { uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 2), 1)) { *(gow_u16a *)p = GOW_LE16(v); return; } p[0] = v; p[1] = v >> 8; }
-static inline void WR8(uint32_t a, uint8_t v) { *G(a) = v; }
-static inline uint64_t RD64(uint32_t a) { return (uint64_t)RD32(a) | (uint64_t)RD32(a + 4) << 32; }
-static inline void WR64(uint32_t a, uint64_t v) { WR32(a, (uint32_t)v); WR32(a + 4, (uint32_t)(v >> 32)); }
+GOW_HOT uint32_t RD32V(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 4)) return GOW_LE32(__atomic_load_n((const uint32_t *)p, __ATOMIC_RELAXED)); return gow_rd32_bytes(p); }
+GOW_HOT uint16_t RD16V(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 2)) return GOW_LE16(__atomic_load_n((const uint16_t *)p, __ATOMIC_RELAXED)); return gow_rd16_bytes(p); }
+GOW_HOT uint8_t RD8V(uint32_t a) { return __atomic_load_n(G(a), __ATOMIC_RELAXED); }
+GOW_HOT void WR32(uint32_t a, uint32_t v) { uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 4), 1)) { *(gow_u32a *)p = GOW_LE32(v); return; } gow_wr32_bytes(p, v); }
+GOW_HOT void WR16(uint32_t a, uint16_t v) { uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 2), 1)) { *(gow_u16a *)p = GOW_LE16(v); return; } p[0] = v; p[1] = v >> 8; }
+GOW_HOT void WR8(uint32_t a, uint8_t v) { *G(a) = v; }
+GOW_HOT uint64_t RD64(uint32_t a) { return (uint64_t)RD32(a) | (uint64_t)RD32(a + 4) << 32; }
+GOW_HOT void WR64(uint32_t a, uint64_t v) { WR32(a, (uint32_t)v); WR32(a + 4, (uint32_t)(v >> 32)); }
+
+/* accesses the ARM itself requires to be word-aligned, and those through sp (tools/call_protocol.py): no alignment test */
+#if defined(GOW_CHECK_CALLS)
+extern void gow_check_kept(int ok, const char *function, int reg);
+extern void gow_check_aligned(uint32_t a);
+#define GOW_ASSUME_ALIGNED(a) gow_check_aligned(a)
+#else
+#define GOW_ASSUME_ALIGNED(a) ((void)0)
+#endif
+GOW_HOT uint32_t RD32N(uint32_t a) { GOW_ASSUME_ALIGNED(a); return GOW_LE32(*(const gow_u32a *)G(a)); }
+GOW_HOT void WR32N(uint32_t a, uint32_t v) { GOW_ASSUME_ALIGNED(a); *(gow_u32a *)G(a) = GOW_LE32(v); }
+GOW_HOT uint64_t RD64N(uint32_t a) { return (uint64_t)RD32N(a) | (uint64_t)RD32N(a + 4) << 32; }
+GOW_HOT void WR64N(uint32_t a, uint64_t v) { WR32N(a, (uint32_t)v); WR32N(a + 4, (uint32_t)(v >> 32)); }
 
 /* condition codes (capstone's ARM_CC_*: EQ=1 .. LE=14, AL=15) */
-static inline int COND(Cpu *c, int cc) {
+GOW_HOT int COND(Cpu *c, int cc) {
 	switch (cc) {
 	case 1: return c->z;               case 2: return !c->z;
 	case 3: return c->c;               case 4: return !c->c;
@@ -127,19 +141,19 @@ static inline int COND(Cpu *c, int cc) {
 	default: return 1;
 	}
 }
-static inline void NZ(Cpu *c, uint32_t r) { c->n = r >> 31; c->z = r == 0; }
-static inline uint32_t ADDC(Cpu *c, uint32_t a, uint32_t b, uint32_t cin, int setf) {
+GOW_HOT void NZ(Cpu *c, uint32_t r) { c->n = r >> 31; c->z = r == 0; }
+GOW_HOT uint32_t ADDC(Cpu *c, uint32_t a, uint32_t b, uint32_t cin, int setf) {
 	uint64_t u = (uint64_t)a + b + cin;
 	uint32_t r = (uint32_t)u;
 	if (setf) { NZ(c, r); c->c = (uint32_t)(u >> 32); c->v = ((~(a ^ b) & (a ^ r)) >> 31) & 1; }
 	return r;
 }
 /* a - b - !cin, as the ARM ARM's AddWithCarry(a, NOT(b), cin) */
-static inline uint32_t SUBC(Cpu *c, uint32_t a, uint32_t b, uint32_t cin, int setf) { return ADDC(c, a, ~b, cin, setf); }
+GOW_HOT uint32_t SUBC(Cpu *c, uint32_t a, uint32_t b, uint32_t cin, int setf) { return ADDC(c, a, ~b, cin, setf); }
 
 /* shifter: type 1 ASR, 2 LSL, 3 LSR, 4 ROR, 5 RRX (capstone ARM_SFT_*; *_REG variants 6..10
  * take the amount from a register). Sets *carry like the barrel shifter when setc. */
-static inline uint32_t SHIFT(Cpu *c, uint32_t v, int type, uint32_t amt, int setc) {
+GOW_HOT uint32_t SHIFT(Cpu *c, uint32_t v, int type, uint32_t amt, int setc) {
 	uint32_t r = v, co = c->c;
 	if (type >= 6) type -= 5;
 	switch (type) {
@@ -161,20 +175,20 @@ static inline uint32_t CLZ(uint32_t v) { return v ? __builtin_clz(v) : 32; }
 static inline uint32_t BSWAP(uint32_t v) { return __builtin_bswap32(v); }
 
 /* VFP comparison into FPSCR NZCV, as vcmp/vcmpe (NaN: 0011) */
-static inline void VCMP(Cpu *c, double a, double b) {
+GOW_HOT void VCMP(Cpu *c, double a, double b) {
 	uint32_t f;
 	if (a != a || b != b) f = 0x3; else if (a == b) f = 0x6; else if (a < b) f = 0x8; else f = 0x2;
 	c->fpscr = (c->fpscr & 0x0fffffffu) | (f << 28);
 }
-static inline void VMRS_APSR2(Cpu *f, const Cpu *c) {   /* (recomp.py's flags as locals: f the function's copy of them) */
+GOW_HOT void VMRS_APSR2(Cpu *f, const Cpu *c) {   /* (recomp.py's flags as locals: f the function's copy of them) */
 	f->n = c->fpscr >> 31; f->z = (c->fpscr >> 30) & 1; f->c = (c->fpscr >> 29) & 1; f->v = (c->fpscr >> 28) & 1;
 }
-static inline void VMRS_APSR(Cpu *c) {
+GOW_HOT void VMRS_APSR(Cpu *c) {
 	c->n = c->fpscr >> 31; c->z = (c->fpscr >> 30) & 1; c->c = (c->fpscr >> 29) & 1; c->v = (c->fpscr >> 28) & 1;
 }
 /* float-to-int conversions saturate and truncate (vcvt.s32/u32.f32 round toward zero) */
-static inline int32_t F2S(double x) { if (x != x) return 0; if (x >= 2147483647.0) return 0x7fffffff; if (x <= -2147483648.0) return (int32_t)0x80000000; return (int32_t)x; }
-static inline uint32_t F2U(double x) { if (x != x || x <= 0) return 0; if (x >= 4294967295.0) return 0xffffffffu; return (uint32_t)x; }
+GOW_HOT int32_t F2S(double x) { if (x != x) return 0; if (x >= 2147483647.0) return 0x7fffffff; if (x <= -2147483648.0) return (int32_t)0x80000000; return (int32_t)x; }
+GOW_HOT uint32_t F2U(double x) { if (x != x || x <= 0) return 0; if (x >= 4294967295.0) return 0xffffffffu; return (uint32_t)x; }
 
 /* exclusive access (ldrex/strex): a per-thread monitor holding the address and the value the
  * load saw; the store is a compare-and-swap against that value (fails if another thread changed it
@@ -224,14 +238,14 @@ static inline uint32_t STREX##N(uint32_t a, uint32_t v) { \
 RECOMP_EXCL_NARROW(B, uint8_t, 3, GOW_LE8)
 RECOMP_EXCL_NARROW(H, uint16_t, 4, GOW_LE16)
 /* NEON floating point always runs in the "standard FPSCR" mode: denormals flushed to zero */
-static inline float FZF(float x) {   /* and NaNs become the default NaN (NEON's DN) */
+GOW_HOT float FZF(float x) {   /* and NaNs become the default NaN (NEON's DN) */
 	uint32_t b; memcpy(&b, &x, 4);
 	if (!(b & 0x7f800000u)) b &= 0x80000000u;
 	else if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x7fffff)) b = 0x7fc00000u;
 	memcpy(&x, &b, 4); return x;
 }
-static inline float B2F(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
-static inline uint32_t F2B(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
+GOW_HOT float B2F(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
+GOW_HOT uint32_t F2B(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
 /* VRSQRTE.F32: the ARMv7 ARM's FPRSqrtEstimate (bit-exact) */
 static inline uint32_t RSQRTE_F32(uint32_t b) {
 	uint32_t sign = b & 0x80000000u, exp = (b >> 23) & 0xff, frac = b & 0x7fffff;
@@ -449,8 +463,8 @@ static inline uint64_t SATU(int64_t v, int bits) { int64_t mx = ((int64_t)1 << b
 #define DNS(x) (x)
 #define DND(x) (x)
 #else
-static inline float DNS(float x) { return x != x ? B2F(0x7fc00000u) : x; }
-static inline double DND(double x) { if (x != x) { uint64_t b = 0x7ff8000000000000ull; memcpy(&x, &b, 8); } return x; }
+GOW_HOT float DNS(float x) { return x != x ? B2F(0x7fc00000u) : x; }
+GOW_HOT double DND(double x) { if (x != x) { uint64_t b = 0x7ff8000000000000ull; memcpy(&x, &b, 8); } return x; }
 #endif
 /* the rounding shifts by register (VRSHL / VQRSHL): the shift the signed low byte, left as VSHL, right rounded
  * (floor((v + 2^(n-1)) / 2^n), in infinite precision; __int128 for the 64-bit elements) */
