@@ -3730,11 +3730,44 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 			uint32_t base = sbase[direct_stream], words = out_stride * need / 4u;
 			if ((base >> 24) == ((base + words * 4u - 1u) >> 24)) {
 				const uint8_t *src = G(base);
-				for (uint32_t w = 0; w < words; ++w) {
+				uint32_t w = 0;
+				/* two words a store, 8 lines read ahead: word stores into the write-combined pool reached ~500 MB/s,
+				 * 64-bit ones with dcbt ~880 (xsdk docs/HARDWARE.md, "Copies into write-combined and cached memory").
+				 * VMX (~1500) gave one block of wrong vertices in 22000 copies on X360 Mobile, the word copy none in
+				 * 46000: not used */
+				if (!((uintptr_t)o & 7u)) {
+					volatile uint64_t *o8 = (volatile uint64_t *)(uintptr_t)o;
+					for (; w + 2u <= words; w += 2u) {
+						const uint8_t *q = src + 4u * w;
+						__builtin_prefetch(q + 1024);
+						uint32_t x0, x1;
+						memcpy(&x0, q, 4);
+						memcpy(&x1, q + 4, 4);
+#if defined(__BIG_ENDIAN__)
+						o8[w / 2u] = (uint64_t)GOW_LE32(x0) << 32 | GOW_LE32(x1);
+#else
+						o8[w / 2u] = (uint64_t)GOW_LE32(x1) << 32 | GOW_LE32(x0);
+#endif
+					}
+				}
+				for (; w < words; ++w) {
 					uint32_t x;
 					memcpy(&x, src + 4u * w, 4);
 					o[w] = GOW_LE32(x);
 				}
+#ifdef GOW_VCONV_CHECK
+				{
+					static unsigned bad, runs;
+					for (uint32_t k = 0; k < words; ++k) {
+						uint32_t x;
+						memcpy(&x, src + 4u * k, 4);
+						if (o[k] != GOW_LE32(x) && bad++ < 20u)
+							xsdk_log_write("gow: vconv: DIRECT MISMATCH word %u of %u: %08X want %08X", (unsigned)k, (unsigned)words, (unsigned)o[k], (unsigned)GOW_LE32(x));
+					}
+					if (++runs % 1000u == 0u)
+						xsdk_log_write("gow: vconv: direct %u checked, %u mismatches", runs, bad);
+				}
+#endif
 			} else {
 				for (uint32_t w = 0; w < words; ++w)
 					o[w] = RD32(base + 4u * w);
