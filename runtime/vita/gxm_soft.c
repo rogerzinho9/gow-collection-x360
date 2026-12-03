@@ -4070,8 +4070,10 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 		if (!d.tw || !d.th)
 			d.rgba = 0;
 	}
-	/* add, src ONE, dst ZERO for colour and alpha: a plain write */
-	if (d.blend && (d.blend_info & 0xFFFFFF00u) == 0x01011100u)
+	/* add, src ONE, dst ZERO for colour and alpha, all four channels written: a plain write. Not with fewer channels:
+	 * the paths without blending write all four, and GoW II's SkyboxBloom, which writes only the alpha of its small
+	 * surface (the sky's mask), then painted that surface white and Upsample the whole screen with it */
+	if (d.blend && (d.blend_info & 0xFFFFFF00u) == 0x01011100u && (d.blend_info & 0xFu) == 0xFu)
 		d.blend = false;
 	d.atest = 0;
 	d.alpha_ref = d.fp.alpha_test >= 0 && s->fragment_uniforms
