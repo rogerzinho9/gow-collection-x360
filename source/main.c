@@ -106,6 +106,10 @@ static void *menu_thread(void *arg)
 	log_memory("at start");
 	uint32_t entry = entries[game];
 	xsdk_log_write("gow: launch data \"%s\": starting %s", launch, program);
+	/* GoW I runs in the collection's XEX, whose log (default.log) the menu's next start overwrites: the game's own
+	 * file keeps it. GoW II has its XEX, and so its log, already. */
+	if (game == 1)
+		xsdk_log_rename("gow1.log");
 	gow_vita_status_set("Loading %s...", titles[game]);
 	if (!entry) {
 		/* a game this XEX wasn't built with: back to the collection menu rather than a black screen */
