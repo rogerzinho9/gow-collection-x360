@@ -138,6 +138,11 @@ bool gxm_gpu_shader_pack_open(const char *path);
 const GxmGpuShader *gxm_gpu_shader(uint64_t hash);
 /* its uniform block's registers (the default uniform buffer's words, 4 a register), 0 none */
 uint32_t gxm_gpu_shader_uniform_regs(const GxmGpuShader *s);
+/* room in GPU memory for the shader's uniform block, which the GPU then loads itself (PM4_LOAD_ALU_CONSTANT, as
+ * vulkan4xenon's milestone 7): words * 4 bytes to write, the block's first word at *skip (the words before it and
+ * after the block, padding to whole groups of 4 registers, written as zeros). NULL: the block shares a group of 4 with
+ * the shader's literals or viewport constants, or the ring had no room; the caller passes the floats instead */
+volatile uint32_t *gxm_gpu_uniform_space(const GxmGpuShader *s, uint32_t *gpu_address, uint32_t *skip, uint32_t *words);
 /* its sampler for texture unit unit, false none */
 bool gxm_gpu_shader_samples(const GxmGpuShader *s, unsigned unit);
 typedef struct {
@@ -154,6 +159,7 @@ typedef struct {
 	const GxmGpuBuf *indices;
 	uint32_t index_count;
 	const float *vu, *fu;          /* the default uniform buffers' words as floats, uniform_regs * 4 of them */
+	uint32_t vu_gpu, fu_gpu;       /* or, when not 0, where gxm_gpu_uniform_space put them for the GPU to load */
 	uint32_t tex[4][4], palette[4];
 	bool clamp[4];
 	float vp[6];                   /* as GxmGpuMesh's */
