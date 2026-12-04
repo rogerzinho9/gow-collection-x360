@@ -3518,6 +3518,48 @@ static void native_uniforms(uint32_t U, uint32_t regs, float *out)
 		out[i] = gow_guest_range_valid(U + i * 4u, 4u) ? f32_of(RD32(U + i * 4u)) : 0.f;
 }
 
+/* the same words for the GPU to load (gxm_gpu_uniform_space): into GPU memory, zeros before and after the block to
+ * the whole groups of 4 registers it takes; two words a store, as the direct vertex copy */
+static void native_uniforms_gpu(uint32_t U, uint32_t regs, volatile uint32_t *dst, uint32_t skip, uint32_t total)
+{
+	uint32_t words = regs * 4u;
+	for (uint32_t i = 0; i < skip; ++i)
+		dst[i] = 0;
+	for (uint32_t i = skip + words; i < total; ++i)
+		dst[i] = 0;
+	volatile uint32_t *o = dst + skip;
+	if (!U || !gow_guest_range_valid(U, 4u)) {
+		for (uint32_t i = 0; i < words; ++i)
+			o[i] = 0;
+		return;
+	}
+	if ((U >> 24) == ((U + words * 4u - 1u) >> 24) && gow_guest_range_valid(U, words * 4u)) {
+		const uint8_t *p = G(U);
+		uint32_t i = 0;
+		if (!((uintptr_t)o & 7u)) {
+			volatile uint64_t *o8 = (volatile uint64_t *)(uintptr_t)o;
+			for (; i + 2u <= words; i += 2u) {
+				uint32_t x0, x1;
+				memcpy(&x0, p + 4u * i, 4);
+				memcpy(&x1, p + 4u * i + 4u, 4);
+#if defined(__BIG_ENDIAN__)
+				o8[i / 2u] = (uint64_t)GOW_LE32(x0) << 32 | GOW_LE32(x1);
+#else
+				o8[i / 2u] = (uint64_t)GOW_LE32(x1) << 32 | GOW_LE32(x0);
+#endif
+			}
+		}
+		for (; i < words; ++i) {
+			uint32_t w;
+			memcpy(&w, p + 4u * i, 4);
+			o[i] = GOW_LE32(w);
+		}
+		return;
+	}
+	for (uint32_t i = 0; i < words; ++i)
+		o[i] = gow_guest_range_valid(U + i * 4u, 4u) ? RD32(U + i * 4u) : 0u;
+}
+
 /* a native draw's vertex streams hashed: sampled for a large buffer, or every word (full) */
 struct NativeVtxArg {
 	const uint32_t *base, *stride;
@@ -3843,9 +3885,19 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	uint32_t vr = gxm_gpu_shader_uniform_regs(vs), fr = gxm_gpu_shader_uniform_regs(ps);
 	if (vr > 256u || fr > 256u)
 		NATIVE_FAIL(11);
-	native_uniforms(s->vertex_uniforms, vr, vu);
-	native_uniforms(s->fragment_uniforms, fr, fu);
-	if ((gxm_gpu_debug & 0x1000u) && gxm_gpu_frame() % 150u < 24u && d->vp.light_dir >= 0 && d->vp.light_color >= 0 &&
+	/* where the shader allows, the GPU loads the block from memory: the CPU writes it once, not into a float array
+	 * that xsdk's setter then copies into the command stream through its own copy (vulkan4xenon, milestone 7) */
+	uint32_t skip, total;
+	volatile uint32_t *ud;
+	if (vr && (ud = gxm_gpu_uniform_space(vs, &n.vu_gpu, &skip, &total)) != 0)
+		native_uniforms_gpu(s->vertex_uniforms, vr, ud, skip, total);
+	else
+		native_uniforms(s->vertex_uniforms, vr, vu);
+	if (fr && (ud = gxm_gpu_uniform_space(ps, &n.fu_gpu, &skip, &total)) != 0)
+		native_uniforms_gpu(s->fragment_uniforms, fr, ud, skip, total);
+	else
+		native_uniforms(s->fragment_uniforms, fr, fu);
+	if ((gxm_gpu_debug & 0x1000u) && !n.vu_gpu && gxm_gpu_frame() % 150u < 24u && d->vp.light_dir >= 0 && d->vp.light_color >= 0 &&
 		d->vp.ambient >= 0 && (uint32_t)d->vp.ambient + 4u <= vr * 4u && (uint32_t)d->vp.light_color + 8u <= vr * 4u) {
 		/* diagnostics: each lit model draw's lights (2 frames every 150) */
 		const float *L = vu + d->vp.light_dir, *C = vu + d->vp.light_color, *A = vu + d->vp.ambient;

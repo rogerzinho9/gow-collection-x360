@@ -40,9 +40,13 @@ static inline uint32_t bits_of(float f)
 	return u;
 }
 
-/* ---- the ring of vertices and indices: chunks, each fenced before it's written again ---- */
-/* 8 MB: the busiest screen (the Power-Up menu, ~550 draws) takes ~110 KB a frame; the console leaves a title 480 MB */
-enum { RING_CHUNK = 1u << 20, RING_CHUNKS = 8, RING_BYTES = RING_CHUNK * RING_CHUNKS };
+/* ---- the ring of vertices, indices and uniform blocks: chunks, each fenced before it's written again ---- */
+/* 16 MB: the busiest screen (the Power-Up menu, ~550 draws) takes ~110 KB a frame of vertices, and GoW II's combat up
+ * to ~2 MB of uniform blocks; the console leaves a title 480 MB */
+enum { RING_CHUNK = 1u << 20, RING_CHUNKS = 16, RING_BYTES = RING_CHUNK * RING_CHUNKS };
+/* uniform blocks loaded by the GPU this period (gxm_gpu_uniform_space); uniform_cpu.txt beside the XEX turns it off */
+static uint32_t g_uniform_loads;
+static int g_uniform_off;
 static volatile uint32_t *g_ring;
 static uint32_t g_ring_gpu, g_ring_chunk, g_ring_used, g_chunk_fence[RING_CHUNKS]; /* the chunk written, its bytes taken */
 
@@ -872,6 +876,13 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 		return false;
 	}
 	g_ring = xsdk_gpu_alloc(RING_BYTES);
+	{
+		FILE *f = fopen("uniform_cpu.txt", "rb");
+		g_uniform_off = f != 0;
+		if (f)
+			fclose(f);
+		xsdk_log_write("gow: GPU: uniform blocks %s", g_uniform_off ? "set by the CPU (uniform_cpu.txt)" : "loaded by the GPU where they can be");
+	}
 	/* 48 MB first (64 with the rest left the console short: its title gets 480 MB, the XEX and the game's heap most) */
 	static const uint32_t pools[] = {32u << 20, 24u << 20, 16u << 20};
 	for (unsigned i = 0; i < sizeof pools / sizeof pools[0] && !g_pool; ++i) {
@@ -1503,13 +1514,13 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 			frames = g_frame - last_frame ? (double)(g_frame - last_frame) : 1.0;
 			last_frame = g_frame;
 			xsdk_log_write("gow: GPU: per frame: draw %.1f ms (ring wait %.1f), uploads %.1f ms (%.1f), present %.1f ms, "
-				"%.0f triangles; %.1f scenes, %.1f meshes, %.1f 2d draws, %u lost, %u presents waited; eDRAM colour let go %u, all %u",
+				"%.0f triangles; %.1f scenes, %.1f meshes (%.1f uniform loads), %.1f 2d draws, %u lost, %u presents waited; eDRAM colour let go %u, all %u",
 				g_ns_draw / 1e6 / frames,
 				g_ns_ring_wait / 1e6 / frames, g_ns_upload / 1e6 / frames, g_uploads / frames, g_ns_present / 1e6 / frames,
-				g_tris / frames, g_nscenes / frames, g_meshes / frames, g_draws2d / frames, (unsigned)g_lost,
+				g_tris / frames, g_nscenes / frames, g_meshes / frames, g_uniform_loads / frames, g_draws2d / frames, (unsigned)g_lost,
 				(unsigned)g_waited, (unsigned)g_edram_forgets, (unsigned)g_edram_resets);
 			g_edram_forgets = g_edram_resets = 0;
-			g_lost = g_waited = g_nscenes = g_meshes = g_draws2d = 0;
+			g_lost = g_waited = g_nscenes = g_meshes = g_draws2d = g_uniform_loads = 0;
 			g_ns_draw = g_ns_ring_wait = g_ns_upload = g_ns_present = g_uploads = g_tris = 0;
 			char line[640];
 			gxm_soft_stats(line, sizeof line, frames);
@@ -1755,6 +1766,7 @@ struct GxmGpuShader {
 	uint32_t nlit;
 	const uint8_t *lit; /* {u32 register, 4 floats} each, in the blob (little-endian) */
 	int ureg, uregs, xreg;
+	int load_first, load_count; /* the uniform block as whole groups of 4 the GPU loads; load_count 0: set by the CPU */
 	int sreg[4];
 	XsdkShader ps; /* a pixel shader's */
 	struct {
@@ -1882,6 +1894,25 @@ static bool native_load(GxmGpuShader *s)
 	}
 	if (s->stage == 1u && !NT_SUCCESS(xsdk_shader_load(&s->ps, s->container, s->container_bytes)))
 		return false;
+	/* the uniform block loaded by the GPU, in whole groups of 4 registers from a multiple of 4: only where none of the
+	 * groups holds a literal or the viewport constants, which the CPU sets (xsdk's setters write whole groups from
+	 * their own copy, which doesn't hold loaded values: either would overwrite the other), and for a pixel shader below
+	 * xsdk's own group */
+	s->load_first = s->load_count = 0;
+	if (s->ureg >= 0 && s->uregs > 0) {
+		int first = s->ureg & ~3, end = (s->ureg + s->uregs + 3) & ~3;
+		bool ok = end <= (s->stage == 1u ? XSDK_PIXEL_CONSTANTS : XSDK_FLOAT_CONSTANTS);
+		if (s->xreg >= 0 && s->xreg + 2 > first && s->xreg < end)
+			ok = false;
+		for (uint32_t i = 0; i < s->nlit && ok; ++i) {
+			int reg = (int)le32_at(s->lit + 20u * i);
+			ok = reg < first || reg >= end;
+		}
+		if (ok) {
+			s->load_first = first;
+			s->load_count = end - first;
+		}
+	}
 	return true;
 }
 
@@ -1907,6 +1938,20 @@ const GxmGpuShader *gxm_gpu_shader(uint64_t hash)
 }
 
 uint32_t gxm_gpu_shader_uniform_regs(const GxmGpuShader *s) { return s && s->uregs > 0 ? (uint32_t)s->uregs : 0u; }
+
+volatile uint32_t *gxm_gpu_uniform_space(const GxmGpuShader *s, uint32_t *gpu_address, uint32_t *skip, uint32_t *words)
+{
+	if (!s || !s->load_count || g_uniform_off)
+		return 0;
+	gxm_gpu_lock();
+	volatile uint32_t *p = g_ready ? ring_alloc((uint32_t)s->load_count * 16u, gpu_address) : 0;
+	gxm_gpu_unlock();
+	if (!p)
+		return 0;
+	*skip = (uint32_t)(s->ureg - s->load_first) * 4u;
+	*words = (uint32_t)s->load_count * 4u;
+	return p;
+}
 bool gxm_gpu_shader_samples(const GxmGpuShader *s, unsigned unit) { return s && unit < 4u && s->sreg[unit] >= 0; }
 
 /* a vertex shader patched for a layout: one copy for each layout it's drawn with (patching one the GPU may run isn't
@@ -2035,9 +2080,15 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 		g_native_vs_set = vs;
 		g_native_ps_set = ps;
 	}
-	if (n->vs->ureg >= 0 && n->vs->uregs > 0 && n->vu)
+	if (n->vu_gpu) {
+		xsdk_gpu_load_vertex_constants((uint32_t)n->vs->load_first, n->vu_gpu, (uint32_t)n->vs->load_count);
+		++g_uniform_loads;
+	} else if (n->vs->ureg >= 0 && n->vs->uregs > 0 && n->vu)
 		xsdk_gpu_set_vertex_constants((uint32_t)n->vs->ureg, n->vu, (uint32_t)n->vs->uregs);
-	if (n->ps->ureg >= 0 && n->ps->uregs > 0 && n->fu)
+	if (n->fu_gpu) {
+		xsdk_gpu_load_pixel_constants((uint32_t)n->ps->load_first, n->fu_gpu, (uint32_t)n->ps->load_count);
+		++g_uniform_loads;
+	} else if (n->ps->ureg >= 0 && n->ps->uregs > 0 && n->fu)
 		xsdk_gpu_set_pixel_constants((uint32_t)n->ps->ureg, n->fu, (uint32_t)n->ps->uregs);
 	if (n->vs->xreg >= 0) {
 		/* the viewport to clip space for this target, as gxm_gpu_draw_mesh's */
