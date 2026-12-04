@@ -80,26 +80,6 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 
 ## Instalação no console (RGH/JTAG)
 
-Há duas formas. As duas usam os mesmos arquivos.
-
-### Pacote GOD (instalado, aparece no dashboard e no Aurora)
-
-O pacote Games on Demand é o formato de instalação do próprio Xbox 360: o jogo vira um "disco" dividido em partes de
-~170 MB (o jogo todo tem ~5,3 GB, acima do limite de 4 GB por arquivo do FAT32 e do HD do console). Gerado pelo
-`tools/make_god.py` (ver Build), fica assim:
-
-```
-Content/0000000000000000/47574331/00007000/
-  00000000          cabeçalho (nome, ícone, hashes)
-  00000000.data/    Data0000 ... Data00NN
-```
-
-Copie a pasta `Content` para a raiz do HD do console (`Hdd1:\`) ou de um pendrive, e o jogo aparece em "Jogos" no
-dashboard e no Aurora/FSD (pode ser preciso mandar o Aurora escanear de novo). Instalado assim, a pasta do jogo é só de
-leitura: o log vai para a raiz do HD (`Hdd1:\default.log`, `gow1.log`, `gow2.log`).
-
-### Pasta (para testes)
-
 Uma pasta no pendrive ou no HD, como os outros jogos homebrew, aberta pelo `default.xex`:
 
 ```
@@ -131,7 +111,7 @@ localmente a partir da sua cópia do God of War Collection do Vita (PCSA00126) e
 ### 1. Ferramentas
 
 - O SDK [xsdk](../xsdk) e a toolchain PowerPC dele (`powerpc-xsdk-elf-gcc`), seguindo `xsdk/docs/GETTING_STARTED.md`.
-- CMake ≥ 3.20, Ninja e Python 3 (com Pillow, opcional, para o ícone do pacote GOD).
+- CMake ≥ 3.20, Ninja e Python 3.
 - Uns 100 GB livres e paciência: cada XEX leva ~45 min para compilar do zero (o código recompilado tem milhões de linhas).
 
 ### 2. Entradas locais
@@ -165,21 +145,9 @@ ou por correções) antes de compilar.
 
 ### 4. Montar a pasta do jogo
 
-Copie os dois XEX e os dados para uma pasta com o layout de "Pasta (para testes)" acima: `default.xex`, `gow2.xex`, as
+Copie os dois XEX e os dados para uma pasta com o layout de "Instalação no console" acima: `default.xex`, `gow2.xex`, as
 imagens `*.img` e `System.psarc` da recompilação, `exec/` do jogo decriptado, `shaders_x360.pack`, as fontes
 `xbox_font_*.bin` e `movies_x360/` (ver Cutscenes).
-
-### 5. Gerar o pacote GOD
-
-```sh
-python3 tools/make_god.py "<pasta do jogo>" <saída> --icon assets/xbox_ui/cover.jpg
-python3 tools/check_god.py <saída>/47574331/00007000/00000000 "<pasta do jogo>"
-```
-
-O `make_god.py` monta a imagem de disco (XDVDFS) direto dos arquivos, sem gravar uma imagem inteira em disco, e a corta
-nas partes do GOD com as listas de hash e o cabeçalho LIVE, como o [iso2god](https://github.com/iliazeus/iso2god-rs)
-(MIT). Logs (`*.log`) ficam de fora. O `check_god.py` confere todos os hashes, remonta a imagem e compara cada arquivo
-com o original. A pasta `<saída>` é a que vai em `Content/0000000000000000/` no console.
 
 ### Cutscenes
 
