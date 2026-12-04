@@ -460,7 +460,10 @@ static inline uint64_t SATU(int64_t v, int bits) { int64_t mx = ((int64_t)1 << b
 /* VFP arithmetic with FPSCR.DN (RunFast, as the console runs): a NaN result is the default NaN. arm64 hosts do that
  * in hardware (recomp_runfast sets FPCR.DN); x86 has no such mode and makes its own (0xffc00000 for 0/0), so there
  * the result is replaced (isacover found vdiv.f32 s3, s3, s3 differing on x86) */
-#if defined(__aarch64__)
+/* The Xenon makes the same default NaN for an invalid operation (0x7fc00000, as ARM's DN) and only passes a NaN operand
+ * through with its own payload, which nothing in the games looks at. The check cost there a compare that waits for the
+ * result after nearly every float operation (52000 in GoW II), stalling the in-order core: left out. */
+#if defined(__aarch64__) || defined(__powerpc__) || defined(__PPC__)
 #define DNS(x) (x)
 #define DND(x) (x)
 #else

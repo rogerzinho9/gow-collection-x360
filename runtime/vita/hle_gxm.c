@@ -769,7 +769,8 @@ static void h_display_queue_add(Cpu *c)
 	}
 #endif
 	uint64_t shown = ++g_frames_shown;
-	if (shown % 900u == 450u) {
+	/* once: it reads through up to 300 MB of the games' memory, a stall of the Render thread each time it ran */
+	if (shown == 450u) {
 		extern void gow_hle_memblock_usage(void);
 		gow_hle_memblock_usage();
 	}

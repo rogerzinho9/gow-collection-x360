@@ -360,14 +360,21 @@ const char *gow_vita_stop_reason(void)
 	return t_reason;
 }
 
-/* the last system calls, for the log when the guest stops */
+/* the last system calls, for the log when the guest stops: RING_EACH of each thread (its slot in g_last), each thread
+ * writing only its own, a cache line apart: one ring shared by all, its index taken atomically, moved its line between
+ * the console's cores on every call (thousands a frame from Render alone) */
 #define RING 48u
-static struct {
+#define RING_EACH 8u
+#define RING_THREADS 64u
+typedef struct {
 	const char *name;
 	uint32_t r0, r1, r2, r3, lr;
 	uint64_t k;
-} g_ring[RING];
-static uint32_t g_ring_next;
+} RingCall;
+static struct {
+	RingCall call[RING_EACH];
+	uint32_t next;
+} __attribute__((aligned(128))) g_ring[RING_THREADS];
 
 static void ring_dump(void);
 void gow_vita_ring_dump(void) { ring_dump(); }
@@ -375,13 +382,36 @@ void gow_vita_ring_dump(void) { ring_dump(); }
 static void ring_dump(void)
 {
 	xsdk_log_write("vita: the last system calls before the stop:");
-	for (uint32_t i = 0; i < RING; ++i) {
-		uint32_t j = (g_ring_next + i) % RING;
-		if (g_ring[j].name)
-			xsdk_log_write("vita:   %6u %-36s %08X %08X %08X %08X lr %08X", (unsigned)g_ring[j].k, g_ring[j].name,
-				(unsigned)g_ring[j].r0, (unsigned)g_ring[j].r1, (unsigned)g_ring[j].r2, (unsigned)g_ring[j].r3,
-				(unsigned)g_ring[j].lr);
-	}
+	/* the RING latest of all threads' (k approximate across threads), oldest first */
+	const RingCall *pick[RING];
+	uint32_t n = 0;
+	for (uint32_t t = 0; t < RING_THREADS; ++t)
+		for (uint32_t i = 0; i < RING_EACH; ++i) {
+			const RingCall *r = &g_ring[t].call[i];
+			if (!r->name)
+				continue;
+			if (n < RING) {
+				pick[n++] = r;
+				continue;
+			}
+			uint32_t low = 0;
+			for (uint32_t j = 1; j < n; ++j)
+				if (pick[j]->k < pick[low]->k)
+					low = j;
+			if (r->k > pick[low]->k)
+				pick[low] = r;
+		}
+	for (uint32_t i = 0; i < n; ++i)
+		for (uint32_t j = i + 1; j < n; ++j)
+			if (pick[j]->k < pick[i]->k) {
+				const RingCall *x = pick[i];
+				pick[i] = pick[j];
+				pick[j] = x;
+			}
+	for (uint32_t i = 0; i < n; ++i)
+		xsdk_log_write("vita:   %6u %-36s %08X %08X %08X %08X lr %08X", (unsigned)pick[i]->k, pick[i]->name,
+			(unsigned)pick[i]->r0, (unsigned)pick[i]->r1, (unsigned)pick[i]->r2, (unsigned)pick[i]->r3,
+			(unsigned)pick[i]->lr);
 }
 
 void gow_vita_stop(const char *format, ...)
@@ -407,7 +437,7 @@ typedef struct {
 	const char *thread, *call;
 	uint32_t r0, r1, r2, r3, lr, mutex_id;
 	uint64_t k;
-} LastCall;
+} __attribute__((aligned(128))) LastCall; /* a cache line each: one thread writes it */
 static LastCall g_last[LAST_SLOTS];
 uint32_t g_trace_calls; /* calls still to log one by one (set when the game opens its sound bank: where the console stopped) */
 static uint32_t g_last_count;
@@ -450,7 +480,6 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 			if (!__atomic_load_n(&g_resolved[h].known, __ATOMIC_ACQUIRE))
 				break;
 			if (g_resolved[h].stub == stub && g_resolved[h].direct) {
-				++g_import_calls;
 				g_resolved[h].direct(c);
 				return;
 			}
@@ -506,10 +535,17 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 	}
 	pthread_mutex_unlock(&g_resolve_lock);
 resolved:;
-	uint64_t k = ++g_import_calls;
+	/* the count kept by each thread and added to the shared one 64 at a time (written on every call, its line went
+	 * between the cores each time); k is approximate across threads, as it was */
+	static __thread uint32_t pending;
+	uint64_t k = g_import_calls + ++pending;
+	if (pending == 64u) {
+		g_import_calls += 64u;
+		pending = 0;
+	}
+	static __thread int slot = -1;
 	{
 		/* each thread's last call, for the watchdog's dump (gow_vita_dump_threads) */
-		static __thread int slot = -1;
 		if (slot < 0) {
 			uint32_t i = __atomic_fetch_add(&g_last_count, 1u, __ATOMIC_RELAXED);
 			slot = i < LAST_SLOTS ? (int)i : LAST_SLOTS - 1;
@@ -531,14 +567,14 @@ resolved:;
 		return;
 	}
 	{
-		uint32_t j = __atomic_fetch_add(&g_ring_next, 1u, __ATOMIC_RELAXED) % RING;
-		g_ring[j].name = name;
-		g_ring[j].r0 = c->r[0];
-		g_ring[j].r1 = c->r[1];
-		g_ring[j].r2 = c->r[2];
-		g_ring[j].r3 = c->r[3];
-		g_ring[j].lr = c->r[14];
-		g_ring[j].k = k;
+		RingCall *r = &g_ring[slot].call[g_ring[slot].next++ % RING_EACH];
+		r->name = name;
+		r->r0 = c->r[0];
+		r->r1 = c->r[1];
+		r->r2 = c->r[2];
+		r->r3 = c->r[3];
+		r->lr = c->r[14];
+		r->k = k;
 	}
 	if (k <= LOG_FIRST_CALLS || (g_trace_calls && __atomic_sub_fetch(&g_trace_calls, 1u, __ATOMIC_RELAXED) < 100000u))
 		xsdk_log_write("vita: %5u %-36s %08X %08X %08X %08X lr %08X%s", (unsigned)k, name, (unsigned)c->r[0],
@@ -689,7 +725,7 @@ void gow_vita_dump_threads(const char *why)
 		const LastCall *l = &g_last[i];
 		xsdk_log_write("vita:   %-24s (id %u) %-34s %08X %08X %08X %08X lr %08X (%llu calls ago)", l->thread ? l->thread : "?",
 			(unsigned)l->mutex_id, l->call ? l->call : "?", (unsigned)l->r0, (unsigned)l->r1, (unsigned)l->r2,
-			(unsigned)l->r3, (unsigned)l->lr, (unsigned long long)(now - l->k));
+			(unsigned)l->r3, (unsigned)l->lr, (unsigned long long)(now > l->k ? now - l->k : 0));
 	}
 	xsdk_log_write("vita: mutexes held:");
 	gow_hle_dump_mutexes();

@@ -149,7 +149,8 @@ static void lock_note(char op, uint32_t work)
 	g_lockhist[me][i].work = work;
 	g_lockhist[me][i].k = gow_vita_import_calls();
 }
-static void gow_hle_block_begin_for(uint32_t prefer);
+static void gow_hle_block_begin_from(uint32_t prefer, void *from);
+#define gow_hle_block_begin_for(p) gow_hle_block_begin_from((p), __builtin_return_address(0))
 
 /* a lock held by another thread is waited for; the owner locks again (recursion) */
 /* the thread's place in o's queue taken out (it got the lock some other way) */
@@ -814,23 +815,33 @@ static uint64_t wait_clock_ns(void)
 	return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
 
-static void gow_hle_block_begin_for(uint32_t prefer)
+/* where a wait of the main or Render thread began (the runtime's code that called in): a long one is logged with it,
+ * for the frames that stall for 100-250 ms with both threads waiting (an address: addr2line on the ELF names it) */
+static __thread void *t_wait_from;
+static void gow_hle_block_begin_from(uint32_t prefer, void *from)
 {
-	if ((!t_self || is_render()) && !t_fios && t_main_depth++ == 0)
+	if ((!t_self || is_render()) && !t_fios && t_main_depth++ == 0) {
 		t_main_since = wait_clock_ns();
+		t_wait_from = from;
+	}
 	if (t_fios && t_fios_out++ == 0)
 		turn_give(prefer);
 }
 
-void gow_hle_block_begin(void) { gow_hle_block_begin_for(0); }
+void gow_hle_block_begin(void) { gow_hle_block_begin_from(0, __builtin_return_address(0)); }
 
 void gow_hle_block_end(void)
 {
 	if ((!t_self || is_render()) && !t_fios && t_main_depth > 0 && --t_main_depth == 0) {
+		uint64_t waited = wait_clock_ns() - t_main_since;
 		if (t_self)
-			g_render_wait_ns += wait_clock_ns() - t_main_since;
+			g_render_wait_ns += waited;
 		else
-			g_main_wait_ns += wait_clock_ns() - t_main_since;
+			g_main_wait_ns += waited;
+		static volatile uint32_t long_waits;
+		if (waited > 40000000u && __atomic_add_fetch(&long_waits, 1u, __ATOMIC_RELAXED) <= 300u)
+			xsdk_log_write("gow: long wait: %s %.1f ms from %p", t_self ? "Render" : "main",
+				(double)waited / 1e6, t_wait_from);
 	}
 	if (t_fios && --t_fios_out == 0)
 		turn_take();
