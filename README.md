@@ -70,8 +70,9 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 - **Ainda não chega a 30 fps.** Como o passo é fixo, abaixo de 30 fps o jogo anda mais devagar em vez de pular quadros.
   No console, o gargalo é a lógica do jogo (thread principal, 53–59 ms por quadro); o desenho cabe no tempo. Para 30 fps
   a lógica precisa ficar cerca de 2× mais rápida: é o próximo trabalho.
-- **Tela branca ao subir uma escada no GoW II (console):** aconteceu com a versão anterior à correção da queda acima;
-  falta confirmar se a correção também resolve isso.
+- **Escada do GoW II (console):** a tela branca foi corrigida (o efeito de céu SkyboxBloom); logo depois o script da fase
+  procura um objeto sem nome e o jogo caía. Agora a busca responde "não encontrado" e registra
+  `gow: object lookup without a name` no log; falta confirmar no console e achar a causa.
 - Piscadas de alguns modelos só no X360 Mobile.
 - Mensagem `SndStreamBufferLocationTracker full` no log de áudio do GoW II.
 - O salvamento ainda não está implementado.
@@ -79,7 +80,27 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 
 ## Instalação no console (RGH/JTAG)
 
-Uma pasta no pendrive ou no HD, como os outros jogos homebrew:
+Há duas formas. As duas usam os mesmos arquivos.
+
+### Pacote GOD (instalado, aparece no dashboard e no Aurora)
+
+O pacote Games on Demand é o formato de instalação do próprio Xbox 360: o jogo vira um "disco" dividido em partes de
+~170 MB (o jogo todo tem ~5,3 GB, acima do limite de 4 GB por arquivo do FAT32 e do HD do console). Gerado pelo
+`tools/make_god.py` (ver Build), fica assim:
+
+```
+Content/0000000000000000/47574331/00007000/
+  00000000          cabeçalho (nome, ícone, hashes)
+  00000000.data/    Data0000 ... Data00NN
+```
+
+Copie a pasta `Content` para a raiz do HD do console (`Hdd1:\`) ou de um pendrive, e o jogo aparece em "Jogos" no
+dashboard e no Aurora/FSD (pode ser preciso mandar o Aurora escanear de novo). Instalado assim, a pasta do jogo é só de
+leitura: o log vai para a raiz do HD (`Hdd1:\default.log`, `gow1.log`, `gow2.log`).
+
+### Pasta (para testes)
+
+Uma pasta no pendrive ou no HD, como os outros jogos homebrew, aberta pelo `default.xex`:
 
 ```
 God Of War Collection/
@@ -88,6 +109,8 @@ God Of War Collection/
   cover.jpeg       capa
   eboot.img gow1.img gow2.img libc.img libfios2.img
   System.psarc
+  shaders_x360.pack
+  xbox_font_gow1.bin xbox_font_gow2.bin
   exec/            dados dos jogos (do Vita)
   movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
   old_cores.txt    (opcional, vazio) threads nos núcleos como antes, para comparar o desempenho
@@ -95,26 +118,68 @@ God Of War Collection/
   frameskip.txt    (opcional, vazio) volta ao passo de tempo original do jogo, que pula quadros quando está lento
 ```
 
-O jogo grava `default.log` (ou `gow2.log`) na mesma pasta, com a memória livre e o que deu errado, se algo der.
-
-A cada 5 segundos uma linha `gow: times:` traz fps, tempo do quadro, e o tempo ocupado e de espera das duas threads do jogo que correm lado a lado: a principal (lógica) e a Render (desenho).
+O jogo grava o log na mesma pasta: `default.log` (menu da coleção), `gow1.log` e `gow2.log`, com a memória livre e o
+que deu errado, se algo der. A cada 5 segundos uma linha `gow: times:` traz fps, tempo do quadro, e o tempo ocupado e de
+espera das duas threads do jogo que correm lado a lado: a principal (lógica) e a Render (desenho). Esperas acima de
+40 ms aparecem como `gow: long wait:`.
 
 ## Build
 
-Primeiro o SDK e a toolchain PowerPC, seguindo `../xsdk/docs/GETTING_STARTED.md` (aqui instalada em
-`/home/roginho/Ports/tools/xsdk-gcc`). O nome da pasta do projeto termina com espaço e os flags de link do xsdk não
-são citados, então o arquivo de toolchain precisa ser alcançado por um caminho sem espaço:
+Nada do jogo vem neste repositório: o código recompilado, os dados, os shaders convertidos e as cutscenes são gerados
+localmente a partir da sua cópia do God of War Collection do Vita (PCSA00126) e nunca devem ser publicados.
+
+### 1. Ferramentas
+
+- O SDK [xsdk](../xsdk) e a toolchain PowerPC dele (`powerpc-xsdk-elf-gcc`), seguindo `xsdk/docs/GETTING_STARTED.md`.
+- CMake ≥ 3.20, Ninja e Python 3 (com Pillow, opcional, para o ícone do pacote GOD).
+- Uns 100 GB livres e paciência: cada XEX leva ~45 min para compilar do zero (o código recompilado tem milhões de linhas).
+
+### 2. Entradas locais
+
+```
+../xsdk/          o SDK
+../gow_recomp/    a recompilação do jogo: eboot/, libc/, libfios2/, gow1_linked/, gow2_linked/, img/
+```
+
+### 3. Compilar os dois XEX
+
+O caminho do arquivo de toolchain não pode ter espaços (os flags de link do xsdk não são citados); se a pasta do
+projeto tiver, use um link:
 
 ```sh
-ln -sfn "$(realpath ../xsdk)" /home/roginho/Ports/xsdk_link
-REC="$(realpath ../gow_recomp)"        # recompilação local: eboot/, libc/, libfios2/, gow1_linked/, gow2_linked/
-COMMON=(-G Ninja -DCMAKE_TOOLCHAIN_FILE=/home/roginho/Ports/xsdk_link/cmake/xsdk.cmake
-  -DXSDK_TOOLCHAIN=/home/roginho/Ports/tools/xsdk-gcc -DCMAKE_BUILD_TYPE=RelWithDebInfo
-  -DGOW_MENU_RECOMP_DIR="$REC" -DGOW_GOW1_ENTRY=0x810983cc -DGOW_GOW2_ENTRY=0x810c7c30)
+ln -sfn "$(realpath ../xsdk)" ~/xsdk_link
+TC=/caminho/da/toolchain                 # a pasta com bin/powerpc-xsdk-elf-gcc
+REC="$(realpath ../gow_recomp)"
+COMMON=(-G Ninja -DCMAKE_TOOLCHAIN_FILE=$HOME/xsdk_link/cmake/xsdk.cmake -DXSDK_TOOLCHAIN="$TC"
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGOW_MENU_RECOMP_DIR="$REC"
+  -DGOW_GOW1_ENTRY=0x810983cc -DGOW_GOW2_ENTRY=0x810c7c30)
 cmake -S . -B build-stage1 "${COMMON[@]}" -DGOW_LINK_GOW1=ON -DGOW_LINK_GOW2=OFF   # -> default.xex
 cmake -S . -B build-gow2   "${COMMON[@]}" -DGOW_LINK_GOW1=OFF -DGOW_LINK_GOW2=ON   # -> gow2.xex
-cmake --build build-stage1 && cmake --build build-gow2
+cmake --build build-stage1 -j2 && cmake --build build-gow2 -j2
 ```
+
+Saídas: `build-stage1/gow_collection.xex` (vira `default.xex`) e `build-gow2/gow_collection.xex` (vira `gow2.xex`).
+O código gerado passa por `tools/vfp_big_endian.py` (registradores VFP no big-endian), `tools/call_protocol.py`
+(protocolo reduzido de chamadas), `tools/neon_locals.py` e `tools/recomp_hooks.py` (trechos trocados por código nativo
+ou por correções) antes de compilar.
+
+### 4. Montar a pasta do jogo
+
+Copie os dois XEX e os dados para uma pasta com o layout de "Pasta (para testes)" acima: `default.xex`, `gow2.xex`, as
+imagens `*.img` e `System.psarc` da recompilação, `exec/` do jogo decriptado, `shaders_x360.pack`, as fontes
+`xbox_font_*.bin` e `movies_x360/` (ver Cutscenes).
+
+### 5. Gerar o pacote GOD
+
+```sh
+python3 tools/make_god.py "<pasta do jogo>" <saída> --icon assets/xbox_ui/cover.jpg
+python3 tools/check_god.py <saída>/47574331/00007000/00000000 "<pasta do jogo>"
+```
+
+O `make_god.py` monta a imagem de disco (XDVDFS) direto dos arquivos, sem gravar uma imagem inteira em disco, e a corta
+nas partes do GOD com as listas de hash e o cabeçalho LIVE, como o [iso2god](https://github.com/iliazeus/iso2god-rs)
+(MIT). Logs (`*.log`) ficam de fora. O `check_god.py` confere todos os hashes, remonta a imagem e compara cada arquivo
+com o original. A pasta `<saída>` é a que vai em `Content/0000000000000000/` no console.
 
 ### Cutscenes
 
