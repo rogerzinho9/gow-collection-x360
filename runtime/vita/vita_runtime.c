@@ -130,6 +130,25 @@ int recomp_is_arm(uint32_t address)
 	return 0;
 }
 
+/* ---- GoW II: an object looked up by a missing name ----
+ * gow2_811349f6 (r0 = result, r1 = name) upper-cases the name, hashes it and looks the object up; at the top of the
+ * first stairs the script interpreter (gow2_81130522, called from gow2_810110bc) gave it no name and the read of guest
+ * address 0 crashed the game on the console (same registers in two builds). tools/recomp_hooks.py calls this first:
+ * a missing name is answered as "not found" (result flag 1, object 0), a case its callers already handle, and the
+ * caller is logged to find why the script had no name. */
+int gow_null_name(Cpu *c)
+{
+	if (c->r[1] != 0)
+		return 0;
+	static volatile uint32_t n;
+	if (__atomic_add_fetch(&n, 1u, __ATOMIC_RELAXED) <= 20u)
+		xsdk_log_write("gow: object lookup without a name (from %08X, result at %08X), taken as not found",
+			(unsigned)c->r[14], (unsigned)c->r[0]);
+	WR32(c->r[0], 1u);
+	c->r[0] = 0;
+	return 1;
+}
+
 /* ---- the games' 4x4 matrix product, native ----
  * gow1_8110e65c and gow2_8113d2b4 (the same instructions): out (r0) row i = sum over j of a[i][j] (r1) * b row j (r2);
  * the bones' and objects' transforms go through it (tools/recomp_hooks.py calls this in its place). The recompiled
