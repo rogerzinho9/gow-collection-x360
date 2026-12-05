@@ -252,6 +252,156 @@ void gow_matmul4(Cpu *c)
 		WR32(out + 4u * i, R.u[i]);
 }
 
+/* ---- the triangle strip builder, native ----
+ * gow1_810b31ce and gow2_810e2eac (the same instructions), the GoW II console profile's top function (10-17% of the
+ * main thread in every scene). Its NEON loop turns four vectors of four ints a vertex into floats: on Xenon each
+ * int <-> float conversion crosses between integer and float registers through memory (a load-hit-store stall each,
+ * ~30 a vertex). Here the floats' bits are made in integer registers, rounded as the hardware does.
+ *
+ * r0 object (its +0xcc: the strip's state S), r1 vertex count, r2 source (16 bytes a vertex, read from r2 - 4: the
+ * position, x y z at +4 /16; the word at r2 + 12, the next vertex's first, 0x8000 = restart the strip), r3, [sp], [sp+4]:
+ * three streams of four ints a vertex (scales 1, 1/128, 1/4096), each null for a default. S: +0 next index, +4 index
+ * count, +8 vertex count, +0xc vertex output (48 bytes a vertex), +0x10 index output (three words a triangle). */
+static inline uint32_t i2f_bits(uint32_t x, uint32_t shift)
+{
+	if (!x)
+		return 0u;
+	uint32_t sign = x & 0x80000000u, a = sign ? 0u - x : x;
+	uint32_t e = 31u - (uint32_t)__builtin_clz(a), m;
+	if (e <= 23u) {
+		m = a << (23u - e);
+	} else {
+		uint32_t sh = e - 23u, rem = a & ((1u << sh) - 1u), half = 1u << (sh - 1u);
+		m = a >> sh;
+		if (rem > half || (rem == half && (m & 1u))) {
+			if (++m == 1u << 24) {
+				m >>= 1;
+				++e;
+			}
+		}
+	}
+	return sign | (e + 127u - shift) << 23 | (m & 0x7FFFFFu);
+}
+
+static void strip_build(Cpu *c)
+{
+	static const uint32_t def_a[4] = {0, 128, 0, 0}, def_b[4] = {128, 128, 128, 128}, def_c[4] = {0, 0, 0, 0};
+	uint32_t count = c->r[1], src = c->r[2], pa = c->r[3], sp = c->r[13];
+	uint32_t pb = RD32(sp), pc = RD32(sp + 4u);
+	uint32_t S = RD32(c->r[0] + 0xccu);
+	uint32_t idx = RD32(S), nidx = RD32(S + 4u), nvtx = RD32(S + 8u), out = RD32(S + 12u), tri = RD32(S + 16u);
+	for (int32_t i = 0; i < (int32_t)count; ++i) {
+		uint32_t q0[4], q1[4], q2[4], q3[4];
+		for (uint32_t k = 0; k < 4u; ++k) {
+			q0[k] = pa ? RD32(pa + 4u * k) : def_a[k];
+			q1[k] = pb ? RD32(pb + 4u * k) : def_b[k];
+			q2[k] = pc ? RD32(pc + 4u * k) : def_c[k];
+			q3[k] = RD32(src - 4u + 4u * k);
+		}
+		uint32_t flag = RD32(src + 12u);
+		WR32(out + 0u, i2f_bits(q3[1], 4));
+		WR32(out + 4u, i2f_bits(q3[2], 4));
+		WR32(out + 8u, i2f_bits(q3[3], 4));
+		WR32(out + 12u, i2f_bits(q0[0], 0));
+		WR32(out + 16u, i2f_bits(q0[1], 0));
+		WR32(out + 20u, i2f_bits(q0[2], 0));
+		WR32(out + 24u, i2f_bits(q1[0], 7));
+		WR32(out + 28u, i2f_bits(q1[1], 7));
+		WR32(out + 32u, i2f_bits(q1[2], 7));
+		WR32(out + 36u, i2f_bits(q1[3], 7));
+		WR32(out + 40u, i2f_bits(q2[0], 12));
+		WR32(out + 44u, i2f_bits(q2[1], 12));
+		++nvtx;
+		src += 16u;
+		pa += pa ? 16u : 0u;
+		pb += pb ? 16u : 0u;
+		pc += pc ? 16u : 0u;
+		out += 48u;
+		if (flag != 0x8000u && (int32_t)(idx + 1u) > 2) {
+			WR32(tri + 8u, idx);
+			WR32(tri, idx - 2u);
+			WR32(tri + 4u, idx - 1u);
+			tri += 12u;
+			nidx += 3u;
+		}
+		++idx;
+	}
+	WR32(S, idx);
+	WR32(S + 4u, nidx);
+	WR32(S + 8u, nvtx);
+	WR32(S + 12u, out);
+	WR32(S + 16u, tri);
+}
+
+/* the first calls run both (this, then the recompiled original over the same input) and compare what they wrote
+ * ("gow: strip builder check" in the log); a difference sends every later call to the original */
+#define STRIP_CHECKS 300u
+static uint32_t g_strip_checks, g_strip_diffs;
+
+/* 0: check this call, 1: native, 2: the recompiled original */
+int gow_strip_mode(void)
+{
+	if (__atomic_load_n(&g_strip_diffs, __ATOMIC_RELAXED))
+		return 2;
+	return __atomic_load_n(&g_strip_checks, __ATOMIC_RELAXED) < STRIP_CHECKS ? 0 : 1;
+}
+
+void gow_strip_build(Cpu *c)
+{
+	strip_build(c);
+}
+
+void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c))
+{
+	uint32_t S = RD32(c->r[0] + 0xccu), count = c->r[1];
+	if ((int32_t)count < 0 || count > 2048u) {
+		orig(c);
+		return;
+	}
+	uint32_t s0[5], r[4], s1[5], s2[5];
+	for (uint32_t k = 0; k < 5u; ++k)
+		s0[k] = RD32(S + 4u * k);
+	for (int k = 0; k < 4; ++k)
+		r[k] = c->r[k];
+	strip_build(c);
+	for (uint32_t k = 0; k < 5u; ++k)
+		s1[k] = RD32(S + 4u * k);
+	uint32_t vbytes = s1[3] - s0[3], ibytes = s1[4] - s0[4];
+	uint8_t *mine = malloc((size_t)vbytes + ibytes + 1u);
+	if (!mine) {
+		__atomic_store_n(&g_strip_checks, STRIP_CHECKS, __ATOMIC_RELAXED);
+		return;
+	}
+	for (uint32_t k = 0; k < vbytes; ++k)
+		mine[k] = RD8(s0[3] + k);
+	for (uint32_t k = 0; k < ibytes; ++k)
+		mine[vbytes + k] = RD8(s0[4] + k);
+	for (uint32_t k = 0; k < 5u; ++k)
+		WR32(S + 4u * k, s0[k]);
+	for (int k = 0; k < 4; ++k)
+		c->r[k] = r[k];
+	orig(c);
+	unsigned bad = 0;
+	for (uint32_t k = 0; k < 5u; ++k) {
+		s2[k] = RD32(S + 4u * k);
+		bad += s2[k] != s1[k];
+	}
+	for (uint32_t k = 0; k < vbytes; ++k)
+		bad += mine[k] != RD8(s0[3] + k);
+	for (uint32_t k = 0; k < ibytes; ++k)
+		bad += mine[vbytes + k] != RD8(s0[4] + k);
+	free(mine);
+	uint32_t n = __atomic_add_fetch(&g_strip_checks, 1u, __ATOMIC_RELAXED);
+	if (bad) {
+		__atomic_add_fetch(&g_strip_diffs, 1u, __ATOMIC_RELAXED);
+		xsdk_log_write("gow: strip builder check: %u differences (count %u, S %08X: %08X %08X %08X vs original %08X %08X %08X); "
+			"the original from now on", bad, (unsigned)count, (unsigned)S, (unsigned)s1[0], (unsigned)s1[1],
+			(unsigned)s1[2], (unsigned)s2[0], (unsigned)s2[1], (unsigned)s2[2]);
+	} else if (n == STRIP_CHECKS) {
+		xsdk_log_write("gow: strip builder check: %u calls alike: native from now on", STRIP_CHECKS);
+	}
+}
+
 /* ---- images ---- */
 typedef struct {
 	uint32_t address;

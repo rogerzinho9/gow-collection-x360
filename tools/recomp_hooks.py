@@ -27,14 +27,19 @@ SCRIPT_STR = ("{ static __thread int in_hook; if (!in_hook && c->r[2] == 3u) { u
 # for it: +0xa0 = -1) if null
 ENTITY_STR = "gow_entity_string(c);"
 NULL_STR = "if (gow_null_strcasecmp(c)) return;"  # libc strcasecmp given a null string (runtime/vita/vita_runtime.c)
+# the triangle strip builder (both games, the same instructions): native, checked against this original first
+def STRIP(name):
+    return ("{ static __thread int in_hook; if (!in_hook) { int m = gow_strip_mode(); if (m == 0) { in_hook = 1; "
+            "gow_strip_verify(c, %s); in_hook = 0; return; } if (m == 1) { gow_strip_build(c); return; } } }" % name)
 HOOKS = {
     "gow1_81141af4": DO_FRAME, "gow1_8114c1a8": SKIP_DECODE,
     "gow1_8110e65c": MATMUL, "gow2_8113d2b4": MATMUL,
     "gow2_8117a5b0": DO_FRAME, "gow2_81184c64": SKIP_DECODE,
     "gow2_811349f6": NULL_NAME, "gow2_81130522": SCRIPT_STR, "gow2_810110bc": ENTITY_STR,
+    "gow1_810b31ce": STRIP("gow1_810b31ce"), "gow2_810e2eac": STRIP("gow2_810e2eac"),
     "fn_820066cc": NULL_STR,  # (libc, both games)
 }
-DECLS = "extern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\n"
+DECLS = "extern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\nextern int gow_strip_mode(void);\nextern void gow_strip_build(Cpu *c);\nextern void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c));\nvoid gow1_810b31ce(Cpu *c);\nvoid gow2_810e2eac(Cpu *c);\n"
 HEAD = re.compile(r"^((?:__attribute__\(\(\w+\(\"\w+\"\)\)\) )?void (\w+)\(Cpu \*c\) \{\n)", re.M)
 
 
