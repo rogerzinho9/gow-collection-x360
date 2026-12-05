@@ -1662,20 +1662,20 @@ static bool vertex_compute(DrawCtx *d, uint32_t vp, uint32_t index, const float 
 	uint32_t stream, offset, format, comps;
 	float p[4] = {0, 0, 0, 1}, col[4] = {1, 1, 1, 1}, uv[4] = {0, 0, 0, 0};
 	uint32_t nstreams = RD32(vp + 8);
-	if (!attr_of(vp, d->vp.pos_reg, &stream, &offset, &format, &comps) || stream >= nstreams)
+	if (!attr_of(vp, d->vp.pos_reg, &stream, &offset, &format, &comps) || stream >= nstreams || !s->streams[stream])
 		return false;
 	uint32_t stride = RD16(vp + 16 + 16u * 8u + stream * 4u);
 	fetch(s->streams[stream] + index * stride + offset, format, comps, p);
 	if (comps < 4)
 		p[3] = 1.f;
 	bool flat_z = comps < 3; /* x, y only: a screen pass (clears); its z is the far plane */
-	if (attr_of(vp, d->vp.color_reg, &stream, &offset, &format, &comps) && stream < nstreams) {
+	if (attr_of(vp, d->vp.color_reg, &stream, &offset, &format, &comps) && stream < nstreams && s->streams[stream]) {
 		stride = RD16(vp + 16 + 16u * 8u + stream * 4u);
 		fetch(s->streams[stream] + index * stride + offset, format, comps, col);
 		if (comps < 4)
 			col[3] = 1.f;
 	}
-	if (attr_of(vp, d->vp.uv_reg, &stream, &offset, &format, &comps) && stream < nstreams) {
+	if (attr_of(vp, d->vp.uv_reg, &stream, &offset, &format, &comps) && stream < nstreams && s->streams[stream]) {
 		stride = RD16(vp + 16 + 16u * 8u + stream * 4u);
 		fetch(s->streams[stream] + index * stride + offset, format, comps, uv);
 	}
@@ -1705,7 +1705,7 @@ static bool vertex_compute(DrawCtx *d, uint32_t vp, uint32_t index, const float 
 	if (d->vp.bones >= 0 && s->vertex_uniforms) {
 		/* GoW's vertex programs: up to two bones (weights w, 1 - w), then the projection, all as row vectors */
 		float bi[4] = {0, 0, 0, 0}, w = 1.f;
-		if (attr_of(vp, d->vp.bone_idx_reg, &stream, &offset, &format, &comps) && stream < nstreams) {
+		if (attr_of(vp, d->vp.bone_idx_reg, &stream, &offset, &format, &comps) && stream < nstreams && s->streams[stream]) {
 			stride = RD16(vp + 16 + 16u * 8u + stream * 4u);
 			fetch(s->streams[stream] + index * stride + offset, format, comps, bi);
 			w = p[3];
@@ -2862,6 +2862,8 @@ static void attr_desc(GxmSoftState *s, uint32_t vp, int reg, Attr *a)
 	if (a->ok) {
 		a->base = s->streams[stream];
 		a->stride = RD16(vp + 16 + 16u * 8u + stream * 4u);
+		/* a stream the game left unset (GoW II, ~16 min in: read of guest 0 on the console) */
+		a->ok = a->base != 0u;
 	}
 }
 
