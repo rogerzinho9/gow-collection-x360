@@ -1453,11 +1453,18 @@ static void times_update(void)
 	g_ov.sum_ms = 0;
 	g_ov.second_start = now;
 	static uint64_t said;
+	static double frames_said; /* frames since the last log line, for the main thread's calls per frame */
+	frames_said += f;
 	bool reset = g_ov_reset;
 	g_ov_reset = false;
 	if (reset || now - said < 5000000000ull)
 		return;
 	said = now;
+	{
+		extern void gow_vita_log_main_calls(double frames);
+		gow_vita_log_main_calls(frames_said);
+		frames_said = 0;
+	}
 	/* two threads side by side: the game's main thread (its logic) and its Render thread, whose busy time the draw
 	 * path is part of. The frame takes the longer of the two, not their sum */
 	double n = g_ov.avg_ms;

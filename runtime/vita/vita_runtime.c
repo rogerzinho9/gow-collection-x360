@@ -165,6 +165,45 @@ int gow_null_strcasecmp(Cpu *c)
 	return 1;
 }
 
+/* the source of those null strings (console log of cfe42f0: after strcasecmp, gow2_81003b36 read guest address 0 too):
+ * the script evaluator gow2_81130522, asked for a string (r2 = 3), gave none, and gow2_810110bc uses the result without
+ * a test. tools/recomp_hooks.py gives its callers an empty string instead (and the entity's kept string, below): the
+ * name of nothing, which the lookups answer as not found. A guest word of 0, made once. */
+static uint32_t empty_string(void)
+{
+	static volatile uint32_t at;
+	uint32_t a = __atomic_load_n(&at, __ATOMIC_ACQUIRE);
+	if (!a) {
+		uint32_t mine = gow_guest_alloc(16u, 16u);
+		if (mine)
+			WR32(mine, 0u);
+		uint32_t expected = 0;
+		if (!__atomic_compare_exchange_n(&at, &expected, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			mine = expected; /* (another thread's: this one's 16 bytes stay unused) */
+		a = mine;
+	}
+	return a;
+}
+
+uint32_t gow_empty_string(uint32_t from)
+{
+	static volatile uint32_t n;
+	if (__atomic_add_fetch(&n, 1u, __ATOMIC_RELAXED) <= 20u)
+		xsdk_log_write("gow: script string without a value (from %08X), taken as empty", (unsigned)from);
+	return empty_string();
+}
+
+void gow_entity_string(Cpu *c)
+{
+	uint32_t e = c->r[0];
+	if (!e || !gow_guest_range_valid(e + 0xa0u, 8u) || RD32(e + 0xa0u) != 0xFFFFFFFFu || RD32(e + 0xa4u) != 0u)
+		return;
+	static volatile uint32_t n;
+	if (__atomic_add_fetch(&n, 1u, __ATOMIC_RELAXED) <= 20u)
+		xsdk_log_write("gow: entity %08X kept no string (from %08X), given an empty one", (unsigned)e, (unsigned)c->r[14]);
+	WR32(e + 0xa4u, empty_string());
+}
+
 /* ---- the games' 4x4 matrix product, native ----
  * gow1_8110e65c and gow2_8113d2b4 (the same instructions): out (r0) row i = sum over j of a[i][j] (r1) * b row j (r2);
  * the bones' and objects' transforms go through it (tools/recomp_hooks.py calls this in its place). The recompiled
@@ -505,6 +544,54 @@ static struct {
 	bool known, said;
 } g_resolved[RESOLVE_SLOTS];
 
+/* the main thread's calls through stubs (system calls, and other modules' functions such as libc's), by slot: only the
+ * main thread writes them; gow_vita_log_main_calls (the "gow: times" line's caller) reads and clears them, racing it
+ * harmlessly. To see what the game's logic spends its frame on besides its own code. */
+static uint32_t g_main_calls[RESOLVE_SLOTS];
+static __thread int t_is_main = -1;
+#define COUNT_MAIN_CALL(h) do { \
+	if (__builtin_expect(t_is_main < 0, 0)) \
+		t_is_main = !strcmp(gow_hle_thread_name(), "main"); \
+	if (t_is_main) \
+		g_main_calls[(h)]++; \
+} while (0)
+
+void gow_vita_log_main_calls(double frames)
+{
+	if (frames < 1.0)
+		return;
+	uint32_t top[6] = {0}, total = 0;
+	int at[6] = {-1, -1, -1, -1, -1, -1};
+	for (int i = 0; i < (int)RESOLVE_SLOTS; ++i) {
+		uint32_t n = g_main_calls[i];
+		if (!n)
+			continue;
+		g_main_calls[i] = 0;
+		total += n;
+		for (int k = 0; k < 6; ++k)
+			if (n > top[k]) {
+				for (int j = 5; j > k; --j) {
+					top[j] = top[j - 1];
+					at[j] = at[j - 1];
+				}
+				top[k] = n;
+				at[k] = i;
+				break;
+			}
+	}
+	char line[512];
+	int len = snprintf(line, sizeof line, "gow: main thread calls per frame: %.0f;", (double)total / frames);
+	for (int k = 0; k < 6 && at[k] >= 0 && len < (int)sizeof line - 80; ++k) {
+		const char *name = g_resolved[at[k]].name;
+		if (name)
+			len += snprintf(line + len, sizeof line - (size_t)len, " %s %.0f", name, (double)top[k] / frames);
+		else
+			len += snprintf(line + len, sizeof line - (size_t)len, " fn %08X %.0f", (unsigned)g_resolved[at[k]].stub,
+				(double)top[k] / frames);
+	}
+	xsdk_log_write("%s", line);
+}
+
 void recomp_call_external(Cpu *c, uint32_t stub)
 {
 	/* the stub's resolution, cached: names were looked up on every call (a twelfth of the game's time) */
@@ -515,6 +602,7 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 			if (!__atomic_load_n(&g_resolved[h].known, __ATOMIC_ACQUIRE))
 				break;
 			if (g_resolved[h].stub == stub && g_resolved[h].direct) {
+				COUNT_MAIN_CALL(h);
 				g_resolved[h].direct(c);
 				return;
 			}
@@ -570,6 +658,7 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 	}
 	pthread_mutex_unlock(&g_resolve_lock);
 resolved:;
+	COUNT_MAIN_CALL(h);
 	/* the count kept by each thread and added to the shared one 64 at a time (written on every call, its line went
 	 * between the cores each time); k is approximate across threads, as it was */
 	static __thread uint32_t pending;
