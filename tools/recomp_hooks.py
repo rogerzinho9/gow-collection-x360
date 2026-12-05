@@ -19,15 +19,22 @@ DO_FRAME = "gow_movie_do_frame(c);"
 MATMUL = "gow_matmul4(c); return;"  # the 4x4 matrix product, native (runtime/vita/vita_runtime.c)
 SKIP_DECODE = "if (gow_movie_skip_decode()) { c->r[0] = 1; return; }"
 NULL_NAME = "if (gow_null_name(c)) return;"  # GoW II: object lookup by a null name (runtime/vita/vita_runtime.c)
+# GoW II: the script evaluator asked for a string (r2 = 3) and giving none (0), which its callers use without a test:
+# run it (the hook's thread-local flag lets the inner call through) and give an empty string instead
+SCRIPT_STR = ("{ static __thread int in_hook; if (!in_hook && c->r[2] == 3u) { uint32_t lr = c->r[14]; in_hook = 1; "
+              "gow2_81130522(c); in_hook = 0; if (c->r[0] == 0u) c->r[0] = gow_empty_string(lr); return; } }")
+# and the entity code that crashed (gow2_810110bc, r0 = the entity): its kept string (+0xa4, when there is no expression
+# for it: +0xa0 = -1) if null
+ENTITY_STR = "gow_entity_string(c);"
 NULL_STR = "if (gow_null_strcasecmp(c)) return;"  # libc strcasecmp given a null string (runtime/vita/vita_runtime.c)
 HOOKS = {
     "gow1_81141af4": DO_FRAME, "gow1_8114c1a8": SKIP_DECODE,
     "gow1_8110e65c": MATMUL, "gow2_8113d2b4": MATMUL,
     "gow2_8117a5b0": DO_FRAME, "gow2_81184c64": SKIP_DECODE,
-    "gow2_811349f6": NULL_NAME,
+    "gow2_811349f6": NULL_NAME, "gow2_81130522": SCRIPT_STR, "gow2_810110bc": ENTITY_STR,
     "fn_820066cc": NULL_STR,  # (libc, both games)
 }
-DECLS = "extern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\n"
+DECLS = "extern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\n"
 HEAD = re.compile(r"^((?:__attribute__\(\(\w+\(\"\w+\"\)\)\) )?void (\w+)\(Cpu \*c\) \{\n)", re.M)
 
 
