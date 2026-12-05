@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import call_protocol  # noqa: E402
 import neon_locals  # noqa: E402
 import recomp_hooks  # noqa: E402
+import vfp_scalar  # noqa: E402
 
 PATTERN = re.compile(r"\.(s|f)\[(\d+)\]")
 # element copies between d registers and temporary arrays (vmovl, vshll, vext, vector arithmetic...) and lane loads and
@@ -62,6 +63,8 @@ def convert(text, host=False, check=False):
     # first, on the Vita's view: NEON-heavy functions keep their registers in locals (tools/neon_locals.py)
     text = neon_locals.transform(text, lambda body: body.count("memcpy(") >= NEON_HEAVY)[0]
     text = PATTERN.sub(lambda m: ".%s[%d]" % (m.group(1), int(m.group(2)) ^ 1), text)
+    # then the VFP registers of functions that only use them as numbers become float locals (tools/vfp_scalar.py)
+    text = vfp_scalar.transform(text, True)[0]
     text = GET.sub(r"VFP_GETV(\1, \2, \3)", text)
     text = SET.sub(r"VFP_SETV(\1, \2, \3)", text)
     text = STB.sub(r"VFP_STB(\1, \2, \3, \4)", text)

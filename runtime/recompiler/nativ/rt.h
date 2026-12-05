@@ -247,6 +247,9 @@ GOW_HOT float FZF(float x) {   /* and NaNs become the default NaN (NEON's DN) */
 }
 GOW_HOT float B2F(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
 GOW_HOT uint32_t F2B(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
+/* a d register kept as its two singles in float locals (tools/vfp_scalar.py): hi and lo are its upper and lower halves */
+#define VGETD(hi, lo) (((uint64_t)F2B(hi) << 32) | (uint64_t)F2B(lo))
+#define VSETD(hi, lo, x) do { uint64_t vsd_t = (x); hi = B2F((uint32_t)(vsd_t >> 32)); lo = B2F((uint32_t)vsd_t); } while (0)
 /* VRSQRTE.F32: the ARMv7 ARM's FPRSqrtEstimate (bit-exact) */
 static inline uint32_t RSQRTE_F32(uint32_t b) {
 	uint32_t sign = b & 0x80000000u, exp = (b >> 23) & 0xff, frac = b & 0x7fffff;
