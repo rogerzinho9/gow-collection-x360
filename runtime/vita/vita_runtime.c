@@ -9,6 +9,7 @@
 
 #include "../../memory/guest_memory.h"
 #include "xsdk/log.h"
+#include "xsdk/thread.h"
 
 /* ---- status line ---- */
 static pthread_mutex_t g_status_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -549,12 +550,120 @@ static struct {
  * harmlessly. To see what the game's logic spends its frame on besides its own code. */
 static uint32_t g_main_calls[RESOLVE_SLOTS];
 static __thread int t_is_main = -1;
+static void prof_register(void);
 #define COUNT_MAIN_CALL(h) do { \
-	if (__builtin_expect(t_is_main < 0, 0)) \
+	if (__builtin_expect(t_is_main < 0, 0)) { \
 		t_is_main = !strcmp(gow_hle_thread_name(), "main"); \
+		prof_register(); \
+	} \
 	if (t_is_main) \
 		g_main_calls[(h)]++; \
 } while (0)
+
+/* ---- the sampling profiler ----
+ * Every recompiled function writes its guest address to gow_prof_at when it starts and after each call it makes returns
+ * (tools/prof_marks.py). A thread on hardware thread 5 (core 2's second thread, beside sound) reads the main and Render
+ * threads' words about 1000 times a second and counts them by function; every 10 seconds the log gets each thread's
+ * functions that took the most samples ("gow: profile main: 12.3% 81012345 ..."; the names are gow1_/gow2_/fn_ and the
+ * address). The game's threads only store; the reads are the sampler's. */
+__thread uint32_t gow_prof_at;
+#define PROF_SLOTS 8192u
+typedef struct {
+	uint32_t at[PROF_SLOTS], n[PROF_SLOTS], total, other;
+} ProfTable;
+static ProfTable g_prof[2];
+static volatile uint32_t *volatile g_prof_word[2]; /* main's and Render's gow_prof_at */
+
+static void prof_count(ProfTable *t, uint32_t at)
+{
+	t->total++;
+	uint32_t h = (at * 2654435761u) >> 19;
+	for (unsigned probe = 0; probe < 32u; ++probe, h = (h + 1u) & (PROF_SLOTS - 1u)) {
+		if (t->at[h] == at) {
+			t->n[h]++;
+			return;
+		}
+		if (!t->n[h]) {
+			t->at[h] = at;
+			t->n[h] = 1;
+			return;
+		}
+	}
+	t->other++;
+}
+
+static void prof_log(const char *thread, ProfTable *t)
+{
+	if (!t->total)
+		return;
+	enum { TOP = 24 };
+	uint32_t best[TOP] = {0}, at[TOP] = {0};
+	for (uint32_t i = 0; i < PROF_SLOTS; ++i) {
+		uint32_t n = t->n[i];
+		if (!n)
+			continue;
+		for (int k = 0; k < TOP; ++k)
+			if (n > best[k]) {
+				for (int j = TOP - 1; j > k; --j) {
+					best[j] = best[j - 1];
+					at[j] = at[j - 1];
+				}
+				best[k] = n;
+				at[k] = t->at[i];
+				break;
+			}
+	}
+	for (int line = 0; line < TOP; line += 8) {
+		char text[600];
+		int len = snprintf(text, sizeof text, "gow: profile %s (%u samples)%s:", thread, (unsigned)t->total,
+			line ? " more" : "");
+		for (int k = line; k < line + 8 && best[k]; ++k) {
+			const char *call = (at[k] >> 28) == 0xFu && (at[k] & 0x0FFFFFFFu) < RESOLVE_SLOTS ?
+				g_resolved[at[k] & 0x0FFFFFFFu].name : 0;
+			if (call)
+				len += snprintf(text + len, sizeof text - (size_t)len, " %.1f%% %.40s", 100.0 * best[k] / t->total, call);
+			else
+				len += snprintf(text + len, sizeof text - (size_t)len, " %.1f%% %08X", 100.0 * best[k] / t->total,
+					(unsigned)at[k]);
+		}
+		xsdk_log_write("%s", text);
+	}
+	memset(t, 0, sizeof *t);
+}
+
+static uint32_t prof_main(void *unused)
+{
+	(void)unused;
+	uint32_t ticks = 0;
+	for (;;) {
+		xsdk_thread_sleep(1);
+		for (int i = 0; i < 2; ++i) {
+			volatile uint32_t *w = g_prof_word[i];
+			if (w)
+				prof_count(&g_prof[i], *w);
+		}
+		if (++ticks % 10000u == 0) {
+			prof_log("main", &g_prof[0]);
+			prof_log("Render", &g_prof[1]);
+		}
+	}
+	return 0;
+}
+
+static void prof_register(void)
+{
+	const char *name = gow_hle_thread_name();
+	int which = !strcmp(name, "main") ? 0 : !strcmp(name, "Render") ? 1 : -1;
+	if (which < 0)
+		return;
+	g_prof_word[which] = &gow_prof_at;
+	static volatile uint32_t started;
+	if (__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		HANDLE t;
+		if (NT_SUCCESS(xsdk_thread_create_on(&t, 64u * 1024u, prof_main, 0, 5u)))
+			xsdk_log_write("gow: sampling profiler started (main and Render, about 1000 samples a second)");
+	}
+}
 
 void gow_vita_log_main_calls(double frames)
 {
@@ -659,6 +768,7 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 	pthread_mutex_unlock(&g_resolve_lock);
 resolved:;
 	COUNT_MAIN_CALL(h);
+	gow_prof_at = 0xF0000000u | h; /* (the profiler: inside this system call, until the caller's next mark) */
 	/* the count kept by each thread and added to the shared one 64 at a time (written on every call, its line went
 	 * between the cores each time); k is approximate across threads, as it was */
 	static __thread uint32_t pending;

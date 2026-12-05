@@ -18,6 +18,7 @@ import call_protocol  # noqa: E402
 import neon_locals  # noqa: E402
 import recomp_hooks  # noqa: E402
 import vfp_scalar  # noqa: E402
+import prof_marks  # noqa: E402
 
 PATTERN = re.compile(r"\.(s|f)\[(\d+)\]")
 # element copies between d registers and temporary arrays (vmovl, vshll, vext, vector arithmetic...) and lane loads and
@@ -71,7 +72,7 @@ def convert(text, host=False, check=False):
     text = LDB.sub(r"VFP_LDB(\1, \2, \3, \4)", text)
     text = ELEM_GET.sub(r"VFP_LE_GET(&\1, \2 + k * \3, \3)", text)
     text = ELEM_SET.sub(r"VFP_LE_SET(\1 + k * \2, &\3, \2)", text)
-    return recomp_hooks.apply(hot_neon(text))
+    return prof_marks.transform(recomp_hooks.apply(hot_neon(text)))
 
 
 def main(argv):
