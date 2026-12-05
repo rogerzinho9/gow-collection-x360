@@ -135,17 +135,33 @@ int recomp_is_arm(uint32_t address)
  * first stairs the script interpreter (gow2_81130522, called from gow2_810110bc) gave it no name and the read of guest
  * address 0 crashed the game on the console (same registers in two builds). tools/recomp_hooks.py calls this first:
  * a missing name is answered as "not found" (result flag 1, object 0), a case its callers already handle, and the
- * caller is logged to find why the script had no name. */
+ * caller (and its caller, saved on the guest stack) is logged to find why the script had no name. */
 int gow_null_name(Cpu *c)
 {
 	if (c->r[1] != 0)
 		return 0;
 	static volatile uint32_t n;
 	if (__atomic_add_fetch(&n, 1u, __ATOMIC_RELAXED) <= 20u)
-		xsdk_log_write("gow: object lookup without a name (from %08X, result at %08X), taken as not found",
-			(unsigned)c->r[14], (unsigned)c->r[0]);
+		xsdk_log_write("gow: object lookup without a name (from %08X, its caller %08X), taken as not found",
+			(unsigned)c->r[14], (unsigned)RD32(c->r[13] + 4u));
 	WR32(c->r[0], 1u);
 	c->r[0] = 0;
+	return 1;
+}
+
+/* the script code then compares the missing object's name (0) with strcasecmp (gow2_810110bc: the console log's second
+ * crash, read of guest address 0 in libc's fn_820066cc). A null string is taken as "": tools/recomp_hooks.py calls this
+ * first in libc's strcasecmp, in both games (on the Vita a null string never reaches it). */
+int gow_null_strcasecmp(Cpu *c)
+{
+	uint32_t a = c->r[0], b = c->r[1];
+	if (a != 0 && b != 0)
+		return 0;
+	static volatile uint32_t n;
+	if (__atomic_add_fetch(&n, 1u, __ATOMIC_RELAXED) <= 20u)
+		xsdk_log_write("gow: strcasecmp of a null string (from %08X), taken as empty", (unsigned)c->r[14]);
+	uint32_t ca = a ? RD8(a) : 0u, cb = b ? RD8(b) : 0u;
+	c->r[0] = ca == cb ? 0u : ca ? 1u : 0xFFFFFFFFu;
 	return 1;
 }
 
