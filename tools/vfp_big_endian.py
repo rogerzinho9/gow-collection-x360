@@ -20,6 +20,8 @@ import recomp_hooks  # noqa: E402
 import vfp_scalar  # noqa: E402
 import prof_marks  # noqa: E402
 
+FZ_FLOAT = re.compile(r"\bFZF\((?!VF_OF\()")
+
 PATTERN = re.compile(r"\.(s|f)\[(\d+)\]")
 # element copies between d registers and temporary arrays (vmovl, vshll, vext, vector arithmetic...) and lane loads and
 # stores: memcpy takes the host's byte order, so on big-endian they go through rt.h's VFP_GETV / VFP_SETV (arrays) and
@@ -72,7 +74,10 @@ def convert(text, host=False, check=False):
     text = LDB.sub(r"VFP_LDB(\1, \2, \3, \4)", text)
     text = ELEM_GET.sub(r"VFP_LE_GET(&\1, \2 + k * \3, \3)", text)
     text = ELEM_SET.sub(r"VFP_LE_SET(\1 + k * \2, &\3, \2)", text)
-    return prof_marks.transform(recomp_hooks.apply(hot_neon(text)))
+    text = recomp_hooks.apply(hot_neon(text))
+    # NEON's flush of a float value: FZR (float compare, rt.h) except on values made from bits (VF_OF: FZF, in integers)
+    text = FZ_FLOAT.sub("FZR(", text)
+    return prof_marks.transform(text)
 
 
 def main(argv):

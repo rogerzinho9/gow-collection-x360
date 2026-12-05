@@ -247,6 +247,16 @@ GOW_HOT float FZF(float x) {   /* and NaNs become the default NaN (NEON's DN) */
 }
 GOW_HOT float B2F(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
 GOW_HOT uint32_t F2B(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
+/* FZF for a value already in a float register (a result, a float local): the same flush and default NaN by a float
+ * compare, where FZF's bit test sent the value through memory and back (a load-hit-store stall each way on Xenon).
+ * Equal to FZF for all 2^32 inputs; FZF stays for values made from bits (VF_OF), whose test is in integers already.
+ * tools/vfp_big_endian.py picks which. */
+GOW_HOT float FZR(float x) {
+	float a = __builtin_fabsf(x);
+	if (__builtin_expect(!(a >= 1.17549435e-38f), 0))
+		return x != x ? B2F(0x7fc00000u) : x * 0.0f;
+	return x;
+}
 /* a d register kept as its two singles in float locals (tools/vfp_scalar.py): hi and lo are its upper and lower halves */
 #define VGETD(hi, lo) (((uint64_t)F2B(hi) << 32) | (uint64_t)F2B(lo))
 #define VSETD(hi, lo, x) do { uint64_t vsd_t = (x); hi = B2F((uint32_t)(vsd_t >> 32)); lo = B2F((uint32_t)vsd_t); } while (0)

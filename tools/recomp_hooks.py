@@ -31,15 +31,22 @@ NULL_STR = "if (gow_null_strcasecmp(c)) return;"  # libc strcasecmp given a null
 def STRIP(name):
     return ("{ static __thread int in_hook; if (!in_hook) { int m = gow_strip_mode(); if (m == 0) { in_hook = 1; "
             "gow_strip_verify(c, %s); in_hook = 0; return; } if (m == 1) { gow_strip_build(c); return; } } }" % name)
+# the skeleton's world matrices (both games, the same instructions): native (VMX), checked against this original first
+def BONES(name, game, constraint):
+    return ("{ static __thread int in_hook; if (!in_hook) { int m = gow_bones_mode(); if (m == 0) { in_hook = 1; "
+            "gow_bones_verify(c, %d, %s, %s); in_hook = 0; return; } if (m == 1) { gow_bones(c, %d, %s); return; } } }"
+            % (game, name, constraint, game, constraint))
 HOOKS = {
     "gow1_81141af4": DO_FRAME, "gow1_8114c1a8": SKIP_DECODE,
     "gow1_8110e65c": MATMUL, "gow2_8113d2b4": MATMUL,
     "gow2_8117a5b0": DO_FRAME, "gow2_81184c64": SKIP_DECODE,
     "gow2_811349f6": NULL_NAME, "gow2_81130522": SCRIPT_STR, "gow2_810110bc": ENTITY_STR,
     "gow1_810b31ce": STRIP("gow1_810b31ce"), "gow2_810e2eac": STRIP("gow2_810e2eac"),
+    "gow1_810d69ee": BONES("gow1_810d69ee", 1, "gow1_810d5f3c"),
+    "gow2_8110897c": BONES("gow2_8110897c", 2, "gow2_81107e8c"),
     "fn_820066cc": NULL_STR,  # (libc, both games)
 }
-DECLS = "extern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\nextern int gow_strip_mode(void);\nextern void gow_strip_build(Cpu *c);\nextern void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c));\nvoid gow1_810b31ce(Cpu *c);\nvoid gow2_810e2eac(Cpu *c);\n"
+DECLS = "extern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\nextern int gow_strip_mode(void);\nextern void gow_strip_build(Cpu *c);\nextern void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c));\nvoid gow1_810b31ce(Cpu *c);\nvoid gow2_810e2eac(Cpu *c);\nextern int gow_bones_mode(void);\nextern void gow_bones(Cpu *c, int game, void (*constraint)(Cpu *c));\nextern void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow1_810d69ee(Cpu *c);\nvoid gow1_810d5f3c(Cpu *c);\nvoid gow2_8110897c(Cpu *c);\nvoid gow2_81107e8c(Cpu *c);\n"
 HEAD = re.compile(r"^((?:__attribute__\(\(\w+\(\"\w+\"\)\)\) )?void (\w+)\(Cpu \*c\) \{\n)", re.M)
 
 

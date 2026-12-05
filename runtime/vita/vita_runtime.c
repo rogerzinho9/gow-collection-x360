@@ -219,23 +219,28 @@ void gow_matmul4(Cpu *c)
 	if (!((out | a | b) & 15u)) { /* (16-byte aligned: no row crosses a 16 MiB slice) */
 		const __vector unsigned char swap = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
 		const __vector float zero = (__vector float)vec_splat_u32(0);
-		__vector float A[4], B[4], R[4];
-		for (int i = 0; i < 4; ++i) {
-			__vector unsigned char x = vec_ld(0, (const unsigned char *)G(a + 16u * (uint32_t)i));
-			__vector unsigned char y = vec_ld(0, (const unsigned char *)G(b + 16u * (uint32_t)i));
-			A[i] = (__vector float)vec_perm(x, x, swap);
-			B[i] = (__vector float)vec_perm(y, y, swap);
-		}
-		for (int i = 0; i < 4; ++i) {
-			__vector float r = vec_madd(B[0], vec_splat(A[i], 0), zero);
-			r = vec_madd(B[1], vec_splat(A[i], 1), r);
-			r = vec_madd(B[2], vec_splat(A[i], 2), r);
-			R[i] = vec_madd(B[3], vec_splat(A[i], 3), r);
-		}
-		for (int i = 0; i < 4; ++i) {
-			__vector unsigned char x = (__vector unsigned char)R[i];
-			vec_st(vec_perm(x, x, swap), 0, (unsigned char *)G(out + 16u * (uint32_t)i));
-		}
+		/* a's lane k byte-swapped and splatted by one vperm (vec_splat after the swap went through the stack) */
+		const __vector unsigned char s0 = {3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0};
+		const __vector unsigned char s1 = {7, 6, 5, 4, 7, 6, 5, 4, 7, 6, 5, 4, 7, 6, 5, 4};
+		const __vector unsigned char s2 = {11, 10, 9, 8, 11, 10, 9, 8, 11, 10, 9, 8, 11, 10, 9, 8};
+		const __vector unsigned char s3 = {15, 14, 13, 12, 15, 14, 13, 12, 15, 14, 13, 12, 15, 14, 13, 12};
+		const unsigned char *pa = (const unsigned char *)G(a), *pb = (const unsigned char *)G(b);
+		__vector unsigned char y0 = vec_ld(0, pb), y1 = vec_ld(16, pb), y2 = vec_ld(32, pb), y3 = vec_ld(48, pb);
+		__vector float B0 = (__vector float)vec_perm(y0, y0, swap), B1 = (__vector float)vec_perm(y1, y1, swap),
+			B2 = (__vector float)vec_perm(y2, y2, swap), B3 = (__vector float)vec_perm(y3, y3, swap);
+#define MROW(i) do { \
+		__vector unsigned char x = vec_ld(16 * (i), pa); \
+		__vector float r = vec_madd(B0, (__vector float)vec_perm(x, x, s0), zero); \
+		r = vec_madd(B1, (__vector float)vec_perm(x, x, s1), r); \
+		r = vec_madd(B2, (__vector float)vec_perm(x, x, s2), r); \
+		r = vec_madd(B3, (__vector float)vec_perm(x, x, s3), r); \
+		vec_st(vec_perm((__vector unsigned char)r, (__vector unsigned char)r, swap), 16 * (i), (unsigned char *)G(out)); \
+	} while (0)
+		MROW(0);
+		MROW(1);
+		MROW(2);
+		MROW(3);
+#undef MROW
 		return;
 	}
 #endif
@@ -399,6 +404,262 @@ void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c))
 			(unsigned)s1[2], (unsigned)s2[0], (unsigned)s2[1], (unsigned)s2[2]);
 	} else if (n == STRIP_CHECKS) {
 		xsdk_log_write("gow: strip builder check: %u calls alike: native from now on", STRIP_CHECKS);
+	}
+}
+
+/* ---- the skeleton's world matrices, native ----
+ * gow1_810d69ee and gow2_8110897c (the same instructions; three of the object's fields 4 bytes apart), 3.6% of GoW II's
+ * main thread on the console: for each bone, its world matrix = its local matrix times its parent's, rows as vectors
+ * (NEON vmul/vmla by lane), then a constraint function for the bones flagged 0x6000, then a "changed" bit. The
+ * recompiled NEON crossed between integer and float registers through memory several times a lane; VMX keeps the
+ * rows in vector registers. Multiply and add stay apart (NEON's vmla rounds twice): the product as madd with -0.
+ *
+ * r0 object (+0x50 local matrices; per game: bone flags words, bone descriptors (16 bytes: +0 flags, +4 first bone,
+ * +8 parent), bone count, changed bits), r1 world matrices out, r2 the root's matrix (out[0]). */
+typedef struct {
+	uint32_t flags_at, desc_at, count_at, bits_at, lr;
+} BoneLayout;
+static const BoneLayout g_bone_layout[3] = {{0, 0, 0, 0, 0}, {0x54, 0x58, 0x5c, 0x64, 0x810d6b3fu},
+	{0x58, 0x5c, 0x60, 0x68, 0x81108acdu}};
+
+/* one row r of a world matrix: ((m0 * l0 + m1 * l1) + m2 * l2) + m3 * l3, lane by lane, as the recompiled NEON did */
+static void bone_row_scalar(const uint32_t m[16], const uint32_t l[4], uint32_t r[4])
+{
+	for (int k = 0; k < 4; ++k) {
+		float acc = FZF(FZF(B2F(m[k])) * FZF(B2F(l[0])));
+		for (int j = 1; j < 4; ++j)
+			acc = FZF(FZF(acc) + FZF(FZF(B2F(m[4 * j + k])) * FZF(B2F(l[j]))));
+		r[k] = F2B(acc);
+	}
+}
+
+/* the bone's "changed" bit: set when there are no bone flags words, else when its parent's is set and its own word */
+static inline __attribute__((always_inline)) void bone_mark(const BoneLayout *L, uint32_t obj, uint32_t fa, int32_t i, int32_t parent)
+{
+	uint32_t pw = obj + L->bits_at + 4u * ((uint32_t)parent >> 5);
+	if (!fa || ((RD32(pw) & 1u << ((uint32_t)parent & 31u)) && RD32(fa + 4u * (uint32_t)i))) {
+		uint32_t w = obj + L->bits_at + 4u * ((uint32_t)i >> 5);
+		WR32(w, RD32(w) | 1u << ((uint32_t)i & 31u));
+	}
+}
+
+/* the constraint, given the rows in the original's stack frame and the flags as its fifth argument; false: stop */
+static __attribute__((noinline)) bool bone_constraint(Cpu *c, const BoneLayout *L, uint32_t sp, uint32_t flags, uint32_t r[16],
+	void (*constraint)(Cpu *c))
+{
+	uint32_t frame = sp - 0xbcu;
+	for (uint32_t k = 0; k < 16u; ++k)
+		WR32(frame + 8u + 4u * k, r[k]);
+	WR32(frame, flags);
+	c->r[0] = frame + 8u;
+	c->r[1] = frame + 0x18u;
+	c->r[2] = frame + 0x28u;
+	c->r[3] = frame + 0x38u;
+	c->r[13] = frame;
+	c->r[14] = L->lr;
+	constraint(c);
+	c->r[13] = sp;
+	if (c->stop)
+		return false;
+	for (uint32_t k = 0; k < 16u; ++k)
+		r[k] = RD32(frame + 8u + 4u * k);
+	return true;
+}
+
+static void bones_run(Cpu *c, int game, void (*constraint)(Cpu *c))
+{
+	const BoneLayout *L = &g_bone_layout[game];
+	uint32_t obj = c->r[0], out = c->r[1], root = c->r[2], sp = c->r[13], frame = sp - 0xbcu;
+	uint32_t local = RD32(obj + 0x50u), fa = RD32(obj + L->flags_at), desc = RD32(obj + L->desc_at);
+	int32_t first = (int16_t)RD16(desc + 4u), count = RD16(obj + L->count_at);
+#if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
+	if (!((out | local | root) & 15u)) {
+		const __vector unsigned char swap = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+		const __vector float negz = {-0.f, -0.f, -0.f, -0.f};
+#define BLD(a) ((__vector float)vec_perm(vec_ld(0, (const unsigned char *)G(a)), vec_ld(0, (const unsigned char *)G(a)), swap))
+#define BST(v, a) vec_st(vec_perm((__vector unsigned char)(v), (__vector unsigned char)(v), swap), 0, (unsigned char *)G(a))
+		/* lane k of a little-endian row, byte-swapped and splatted by one vperm (vec_splat after the swap went through
+		 * the stack) */
+		const __vector unsigned char s0 = {3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0};
+		const __vector unsigned char s1 = {7, 6, 5, 4, 7, 6, 5, 4, 7, 6, 5, 4, 7, 6, 5, 4};
+		const __vector unsigned char s2 = {11, 10, 9, 8, 11, 10, 9, 8, 11, 10, 9, 8, 11, 10, 9, 8};
+		const __vector unsigned char s3 = {15, 14, 13, 12, 15, 14, 13, 12, 15, 14, 13, 12, 15, 14, 13, 12};
+#define BSPL(r, s) ((__vector float)vec_perm(r, r, s))
+#define BROW(l) vec_add(vec_add(vec_add(vec_madd(M0, BSPL(l, s0), negz), vec_madd(M1, BSPL(l, s1), negz)), \
+	vec_madd(M2, BSPL(l, s2), negz)), vec_madd(M3, BSPL(l, s3), negz))
+		__vector float M0 = BLD(root), M1 = BLD(root + 16u), M2 = BLD(root + 32u), M3 = BLD(root + 48u);
+		BST(M0, out);
+		BST(M1, out + 16u);
+		BST(M2, out + 32u);
+		BST(M3, out + 48u);
+		if (first < 0 || first >= count)
+			return;
+		__vector float P0, P1, P2, P3;
+		{ /* the previous bone's rows, as the original reads its stack (unset at first) */
+			union { __vector float v[4]; uint32_t u[16]; } T;
+			for (uint32_t k = 0; k < 16u; ++k)
+				T.u[k] = RD32(frame + 8u + 4u * k);
+			P0 = T.v[0];
+			P1 = T.v[1];
+			P2 = T.v[2];
+			P3 = T.v[3];
+		}
+		int32_t last_parent = 0;
+		for (int32_t i = first; i < count; ++i) {
+			uint32_t d = desc + 16u * (uint32_t)i, lrow = local + 64u * (uint32_t)i, wrow = out + 64u * (uint32_t)i;
+			int32_t parent = (int16_t)RD16(d + 8u);
+			if (parent != last_parent) {
+				if (parent == i - 1) {
+					M0 = P0;
+					M1 = P1;
+					M2 = P2;
+					M3 = P3;
+				} else {
+					uint32_t prow = out + 64u * (uint32_t)parent;
+					M0 = BLD(prow);
+					M1 = BLD(prow + 16u);
+					M2 = BLD(prow + 32u);
+					M3 = BLD(prow + 48u);
+				}
+			}
+			__vector unsigned char L0 = vec_ld(0, (const unsigned char *)G(lrow)), L1 = vec_ld(16, (const unsigned char *)G(lrow)),
+				L2 = vec_ld(32, (const unsigned char *)G(lrow)), L3 = vec_ld(48, (const unsigned char *)G(lrow));
+			__vector float R0 = BROW(L0), R1 = BROW(L1), R2 = BROW(L2), R3 = BROW(L3);
+			uint32_t flags = RD32(d);
+			if (__builtin_expect((flags & 0x6000u) != 0, 0)) {
+				union { __vector float v[4]; uint32_t u[16]; } T;
+				T.v[0] = R0;
+				T.v[1] = R1;
+				T.v[2] = R2;
+				T.v[3] = R3;
+				if (!bone_constraint(c, L, sp, flags, T.u, constraint))
+					return;
+				R0 = T.v[0];
+				R1 = T.v[1];
+				R2 = T.v[2];
+				R3 = T.v[3];
+			}
+			BST(R0, wrow);
+			BST(R1, wrow + 16u);
+			BST(R2, wrow + 32u);
+			BST(R3, wrow + 48u);
+			P0 = R0;
+			P1 = R1;
+			P2 = R2;
+			P3 = R3;
+			bone_mark(L, obj, fa, i, parent);
+			last_parent = parent;
+		}
+#undef BLD
+#undef BST
+#undef BROW
+#undef BSPL
+		return;
+	}
+#endif
+	uint32_t m[16], p[16];
+	for (uint32_t k = 0; k < 16u; ++k) {
+		m[k] = RD32(root + 4u * k);
+		WR32(out + 4u * k, m[k]);
+	}
+	if (first < 0 || first >= count)
+		return;
+	for (uint32_t k = 0; k < 16u; ++k)
+		p[k] = RD32(frame + 8u + 4u * k);
+	int32_t last_parent = 0;
+	for (int32_t i = first; i < count; ++i) {
+		uint32_t d = desc + 16u * (uint32_t)i, lrow = local + 64u * (uint32_t)i, wrow = out + 64u * (uint32_t)i;
+		int32_t parent = (int16_t)RD16(d + 8u);
+		if (parent != last_parent) {
+			if (parent == i - 1)
+				memcpy(m, p, sizeof m);
+			else
+				for (uint32_t k = 0; k < 16u; ++k)
+					m[k] = RD32(out + 64u * (uint32_t)parent + 4u * k);
+		}
+		uint32_t r[16];
+		for (uint32_t j = 0; j < 4u; ++j) {
+			uint32_t l[4];
+			for (uint32_t k = 0; k < 4u; ++k)
+				l[k] = RD32(lrow + 16u * j + 4u * k);
+			bone_row_scalar(m, l, r + 4u * j);
+		}
+		uint32_t flags = RD32(d);
+		if ((flags & 0x6000u) && !bone_constraint(c, L, sp, flags, r, constraint))
+			return;
+		memcpy(p, r, sizeof p);
+		for (uint32_t k = 0; k < 16u; ++k)
+			WR32(wrow + 4u * k, r[k]);
+		bone_mark(L, obj, fa, i, parent);
+		last_parent = parent;
+	}
+}
+
+#define BONE_CHECKS 300u
+static uint32_t g_bone_checks, g_bone_diffs;
+
+int gow_bones_mode(void)
+{
+	if (__atomic_load_n(&g_bone_diffs, __ATOMIC_RELAXED))
+		return 2;
+	return __atomic_load_n(&g_bone_checks, __ATOMIC_RELAXED) < BONE_CHECKS ? 0 : 1;
+}
+
+void gow_bones(Cpu *c, int game, void (*constraint)(Cpu *c))
+{
+	bones_run(c, game, constraint);
+}
+
+/* both, over the same input: the world matrices and the changed bits they wrote (the constraint only rewrites the rows
+ * it is given, so running it twice changes nothing) */
+void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)(Cpu *c))
+{
+	const BoneLayout *L = &g_bone_layout[game];
+	uint32_t obj = c->r[0], out = c->r[1];
+	uint32_t count = RD16(obj + L->count_at), bits = obj + L->bits_at, nbits = (count + 31u) / 32u;
+	uint32_t wbytes = 64u * (count ? count : 1u);
+	uint32_t *keep = malloc(2u * (wbytes + 4u * nbits) + 64u);
+	if (!keep) {
+		orig(c);
+		return;
+	}
+	uint8_t *before = (uint8_t *)keep, *mine = before + wbytes + 4u * nbits;
+	for (uint32_t k = 0; k < wbytes; ++k)
+		before[k] = RD8(out + k);
+	for (uint32_t k = 0; k < 4u * nbits; ++k)
+		before[wbytes + k] = RD8(bits + k);
+	uint32_t r[16];
+	for (int k = 0; k < 16; ++k)
+		r[k] = c->r[k];
+	bones_run(c, game, constraint);
+	for (uint32_t k = 0; k < wbytes; ++k)
+		mine[k] = RD8(out + k);
+	for (uint32_t k = 0; k < 4u * nbits; ++k)
+		mine[wbytes + k] = RD8(bits + k);
+	for (uint32_t k = 0; k < wbytes; ++k)
+		WR8(out + k, before[k]);
+	for (uint32_t k = 0; k < 4u * nbits; ++k)
+		WR8(bits + k, before[wbytes + k]);
+	for (int k = 0; k < 16; ++k)
+		c->r[k] = r[k];
+	orig(c);
+	unsigned bad = 0, first_bad = 0xFFFFFFFFu;
+	for (uint32_t k = 0; k < wbytes + 4u * nbits; ++k) {
+		uint8_t now = k < wbytes ? RD8(out + k) : RD8(bits + k - wbytes);
+		if (now != mine[k]) {
+			if (!bad)
+				first_bad = k;
+			++bad;
+		}
+	}
+	free(keep);
+	uint32_t n = __atomic_add_fetch(&g_bone_checks, 1u, __ATOMIC_RELAXED);
+	if (bad) {
+		__atomic_add_fetch(&g_bone_diffs, 1u, __ATOMIC_RELAXED);
+		xsdk_log_write("gow: bone matrices check: %u bytes differ (first at +%u of %u, %u bones); the original from now on",
+			bad, first_bad, (unsigned)(wbytes + 4u * nbits), (unsigned)count);
+	} else if (n == BONE_CHECKS) {
+		xsdk_log_write("gow: bone matrices check: %u calls alike: native from now on", BONE_CHECKS);
 	}
 }
 
