@@ -563,5 +563,12 @@ extern void recomp_enter(Cpu *c, uint32_t addr);
 #else
 #define ENTER(c, a) ((void)0)
 #endif
+/* the sampling profiler's marks (tools/prof_marks.py): the function the thread is in, by its guest address */
+#if defined(__PPC__) || defined(__powerpc__)
+extern __thread uint32_t gow_prof_at;
+#define GOW_PROF(a) (gow_prof_at = (a))
+#else
+#define GOW_PROF(a) ((void)0)
+#endif
 #define UNIMPL(c, a) do { recomp_unimplemented(c, a); return; } while (0)
 #endif
