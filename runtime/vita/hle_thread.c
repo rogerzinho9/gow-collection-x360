@@ -77,19 +77,34 @@ static Obj *obj_new(int kind, const char *name)
 	gow_vita_stop("out of kernel objects");
 }
 
+/* where an object was last found, by uid and by work area (index + 1; checked on each use, so an object deleted or
+ * replaced since only costs the search again): the search over the table (objects of 400 bytes, a cache miss each) took
+ * ~2-3 us, and GoW II's main thread locks and unlocks lightweight mutexes up to 3600 times a frame (~10% of it) */
+static uint16_t g_uid_cache[MAX_OBJS], g_work_cache[MAX_OBJS];
+
 static Obj *obj_by_uid(uint32_t uid, int kind)
 {
+	uint32_t slot = (uid >> 1) & (MAX_OBJS - 1u), c = g_uid_cache[slot];
+	if (c && g_objs[c - 1u].kind == kind && g_objs[c - 1u].uid == uid)
+		return &g_objs[c - 1u];
 	for (int i = 0; i < MAX_OBJS; ++i)
-		if (g_objs[i].kind == kind && g_objs[i].uid == uid)
+		if (g_objs[i].kind == kind && g_objs[i].uid == uid) {
+			g_uid_cache[slot] = (uint16_t)(i + 1);
 			return &g_objs[i];
+		}
 	return 0;
 }
 
 static Obj *obj_by_work(uint32_t work, int kind)
 {
+	uint32_t slot = ((work >> 2) ^ (work >> 12)) & (MAX_OBJS - 1u), c = g_work_cache[slot];
+	if (c && g_objs[c - 1u].kind == kind && g_objs[c - 1u].work == work)
+		return &g_objs[c - 1u];
 	for (int i = 0; i < MAX_OBJS; ++i)
-		if (g_objs[i].kind == kind && g_objs[i].work == work)
+		if (g_objs[i].kind == kind && g_objs[i].work == work) {
+			g_work_cache[slot] = (uint16_t)(i + 1);
 			return &g_objs[i];
+		}
 	return 0;
 }
 

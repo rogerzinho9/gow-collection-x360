@@ -26,8 +26,39 @@ static uint64_t now_ns(void)
 }
 /* where the time goes: draws (ring writes and state), waits on the ring, texture uploads, presenting */
 static uint64_t g_ns_draw, g_ns_ring_wait, g_ns_upload, g_ns_present, g_uploads, g_tris;
+/* never reset (gxm_soft.c's hitch notes take differences): shader loads and layouts, texture uploads */
+static uint64_t g_hitch_shader_ns, g_hitch_shaders, g_hitch_upload_ns, g_hitch_uploads;
+static uint64_t g_hitch_lock_ns; /* time waited for the lock (another thread held it) */
+static uint64_t g_hitch_tx[4]; /* a texture's time by step: decode, HD pack lookup, colours and mip levels, upload */
+static uint64_t g_hitch_wait_ns, g_hitch_pool_ns; /* waits for the GPU; room made in the pool */
+void gxm_gpu_hitch_counters(uint64_t out[11])
+{
+	out[10] = g_hitch_lock_ns;
+	out[8] = g_hitch_wait_ns;
+	out[9] = g_hitch_pool_ns;
+	for (int k = 0; k < 4; ++k)
+		out[4 + k] = g_hitch_tx[k];
+	out[0] = g_hitch_shader_ns;
+	out[1] = g_hitch_shaders;
+	out[2] = g_hitch_upload_ns;
+	out[3] = g_hitch_uploads;
+}
+static NTSTATUS gpu_wait_timed(uint32_t fence, uint32_t ms)
+{
+	uint64_t t0 = now_ns();
+	NTSTATUS st = xsdk_gpu_wait(fence, ms);
+	g_hitch_wait_ns += now_ns() - t0;
+	return st;
+}
 
-void gxm_gpu_lock(void) { pthread_mutex_lock(&g_lock); }
+void gxm_gpu_lock(void)
+{
+	if (pthread_mutex_trylock(&g_lock) == 0)
+		return;
+	uint64_t t0 = now_ns();
+	pthread_mutex_lock(&g_lock);
+	g_hitch_lock_ns += now_ns() - t0;
+}
 void gxm_gpu_unlock(void) { pthread_mutex_unlock(&g_lock); }
 bool gxm_gpu_active(void) { return __atomic_load_n(&g_active, __ATOMIC_ACQUIRE); }
 bool gxm_gpu_ready(void) { return g_ready; }
@@ -67,7 +98,7 @@ static volatile uint32_t *ring_alloc(uint32_t bytes, uint32_t *gpu_address)
 		uint32_t fence = g_chunk_fence[g_ring_chunk];
 		if (fence && !xsdk_gpu_fence_done(fence)) {
 			uint64_t t0 = now_ns();
-			NTSTATUS status = xsdk_gpu_wait(fence, 2000);
+			NTSTATUS status = gpu_wait_timed(fence, 2000);
 			g_ns_ring_wait += now_ns() - t0;
 			if (!NT_SUCCESS(status)) {
 				xsdk_log_write("gow: GPU: the vertex ring's wait failed: 0x%08X", (unsigned)status);
@@ -158,7 +189,7 @@ static void pool_release(uint32_t off, uint32_t size)
 static void pool_free_later(uint32_t off, uint32_t size)
 {
 	if (g_pending_n >= MAX_PENDING) {
-		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+		gpu_wait_timed(xsdk_gpu_fence(), 1000);
 		for (int i = 0; i < g_pending_n; ++i)
 			pool_release(g_pending[i].off, g_pending[i].size);
 		g_pending_n = 0;
@@ -265,16 +296,67 @@ static bool tex_evict_one_aged(uint32_t age)
 	return true;
 }
 
+/* everything not drawn in the last age frames let go in one pass, its memory free at once (the GPU finished with it
+ * long ago: no wait): the pool filled in fights and each item then went one by one, each with a pass over the tables
+ * and the last ones with a wait for the GPU between them, a frame of 100-400 ms */
+static uint32_t evict_older_than(uint32_t age)
+{
+	if (g_frame < age)
+		return 0;
+	uint32_t n = 0;
+	for (int s = 0; s < TEX_SETS; ++s)
+		for (int w = 0; w < TEX_WAYS; ++w) {
+			GpuTex *t = &g_tex[s][w];
+			if (t->live && t->used + age <= g_frame) {
+				pool_release(t->off, t->size);
+				t->live = false;
+				++n;
+			}
+		}
+	for (int s = 0; s < BUF_SETS; ++s)
+		for (int w = 0; w < BUF_WAYS; ++w) {
+			GxmGpuBuf *b = &g_buf[s][w];
+			if (b->live && b->used + age <= g_frame) {
+				pool_release(b->gpu - g_pool_gpu, (b->bytes + PAGE - 1u) & ~(PAGE - 1u));
+				b->live = false;
+				++n;
+			}
+		}
+	return n;
+}
+
 /* pool memory, making room as textures do; false: none even after waiting for the GPU */
+static bool pool_get_slow(uint32_t bytes, uint32_t *off);
 static bool pool_get(uint32_t bytes, uint32_t *off)
 {
-	bool got = pool_alloc(bytes, off);
+	if (pool_alloc(bytes, off))
+		return true;
+	uint64_t t0 = now_ns();
+	bool got = pool_get_slow(bytes, off);
+	g_hitch_pool_ns += now_ns() - t0;
+	return got;
+}
+static bool pool_get_slow(uint32_t bytes, uint32_t *off)
+{
+	bool got = false;
+	if (!got) {
+		/* first what hasn't been drawn for ~3 seconds, all at once; then the same for a second */
+		uint32_t n = evict_older_than(90u);
+		got = pool_alloc(bytes, off);
+		if (!got)
+			n += evict_older_than(30u);
+		got = got || pool_alloc(bytes, off);
+		static unsigned said;
+		if (n && said++ < 20u)
+			xsdk_log_write("gow: GPU: pool full for %u bytes: %u textures and buffers not drawn lately let go (%s)",
+				(unsigned)bytes, (unsigned)n, got ? "room made" : "not enough");
+	}
 	while (!got && tex_evict_one()) {
 		pool_collect(false);
 		got = pool_alloc(bytes, off);
 	}
 	if (!got) {
-		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+		gpu_wait_timed(xsdk_gpu_fence(), 1000);
 		pool_collect(true);
 		got = pool_alloc(bytes, off);
 		while (!got && tex_evict_one()) {
@@ -288,8 +370,14 @@ static bool pool_get(uint32_t bytes, uint32_t *off)
 			if (said++ < 20u)
 				xsdk_log_write("gow: GPU: pool full for %u bytes: letting go of what the last frame drew", (unsigned)bytes);
 		}
-		while (!got && tex_evict_one_aged(1u)) {
-			xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+		while (!got) {
+			/* 16 at a time between waits (one a wait: as many waits as items) */
+			unsigned k = 0;
+			while (k < 16u && tex_evict_one_aged(1u))
+				++k;
+			if (!k)
+				break;
+			gpu_wait_timed(xsdk_gpu_fence(), 1000);
 			pool_collect(true);
 			got = pool_alloc(bytes, off);
 		}
@@ -385,12 +473,15 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 			return &g_white;
 		}
 	}
+	uint64_t st0 = now_ns();
 	if (pack)
 		memcpy(g_upload, pack, (size_t)w * h * 4u);
 	else if (g_yuv_cr ? !gxm_soft_decode_yuv(tex, g_yuv_cr, g_yuv_cb, g_yuv_k, g_upload) : !gxm_soft_decode_texture(tex, palette, g_upload)) {
 		pool_release(off, (nt.size_bytes + PAGE - 1u) & ~(PAGE - 1u));
 		return &g_white;
 	}
+	uint64_t st1 = now_ns();
+	g_hitch_tx[0] += st1 - st0;
 	if (!pack && !g_yuv_cr) {
 		/* the Android port's HD texture for it (gxm_soft.c), DXT5 with its levels, at most twice the original's size
 		 * a side and 512 (the GPU pool: as large as the original in RGBA) */
@@ -422,7 +513,9 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 				victim->rewrites = rewrites;
 				victim->live = true;
 				g_ns_upload += now_ns() - up0;
+				g_hitch_upload_ns += now_ns() - up0;
 				++g_uploads;
+				++g_hitch_uploads;
 				return &victim->tex;
 			}
 			free(hd);
@@ -430,13 +523,20 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 		}
 		free(hd);
 	}
+	uint64_t st2 = now_ns();
+	g_hitch_tx[1] += st2 - st1;
+	uint64_t st_up = 0;
 	/* 0xAABBGGRR to the format's 0xAARRGGBB */
 	for (uint32_t i = 0, n = w * h; i < n; ++i) {
 		uint32_t c = g_upload[i];
 		g_upload[i] = (c & 0xFF00FF00u) | (c & 0xFFu) << 16 | (c >> 16 & 0xFFu);
 	}
 	xsdk_texture_attach(&nt, g_pool + off / 4u);
-	xsdk_texture_upload(&nt, 0, g_upload, w * 4u);
+	{
+		uint64_t u0 = now_ns();
+		xsdk_texture_upload(&nt, 0, g_upload, w * 4u);
+		st_up += now_ns() - u0;
+	}
 	for (uint32_t level = 1, lw = w, lh = h; level < nt.levels; ++level) {
 		/* each level a 2x2 box of the one above, in place (each written texel lies before those still to read) */
 		uint32_t nw = lw > 1u ? lw / 2u : 1u, nh = lh > 1u ? lh / 2u : 1u;
@@ -452,9 +552,13 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 			}
 		lw = nw;
 		lh = nh;
+		uint64_t u0 = now_ns();
 		xsdk_texture_upload(&nt, level, g_upload, lw * 4u);
+		st_up += now_ns() - u0;
 	}
 	xsdk_gpu_invalidate(nt.address, nt.size_bytes);
+	g_hitch_tx[3] += st_up;
+	g_hitch_tx[2] += now_ns() - st2 - st_up;
 	memcpy(victim->key, key, sizeof key);
 	victim->tex = nt;
 	victim->off = off;
@@ -464,7 +568,9 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 	victim->rewrites = rewrites;
 	victim->live = true;
 	g_ns_upload += now_ns() - up0;
+	g_hitch_upload_ns += now_ns() - up0;
 	++g_uploads;
+	++g_hitch_uploads;
 	return &victim->tex;
 }
 
@@ -883,8 +989,9 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 			fclose(f);
 		xsdk_log_write("gow: GPU: uniform blocks %s", g_uniform_off ? "set by the CPU (uniform_cpu.txt)" : "loaded by the GPU where they can be");
 	}
-	/* 48 MB first (64 with the rest left the console short: its title gets 480 MB, the XEX and the game's heap most) */
-	static const uint32_t pools[] = {32u << 20, 24u << 20, 16u << 20};
+	/* 48 MB first: 32 filled in fights (each time a stall of 100-400 ms). 64 with the rest once left the console short,
+	 * before the game's memory got RAM only when touched (~200 MB stay free in play now) */
+	static const uint32_t pools[] = {48u << 20, 40u << 20, 32u << 20, 24u << 20, 16u << 20};
 	for (unsigned i = 0; i < sizeof pools / sizeof pools[0] && !g_pool; ++i) {
 		g_pool = xsdk_gpu_alloc(pools[i]);
 		g_pool_bytes = g_pool ? pools[i] : 0;
@@ -969,7 +1076,7 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 	uint32_t aw = (width + 31u) & ~31u, ah = (height + 31u) & ~31u;
 	if (rt && (rt->w != width || rt->h != height)) {
 		/* the surface was made again at another size: its texture too (the GPU may still read the old one) */
-		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+		gpu_wait_timed(xsdk_gpu_fence(), 1000);
 		xsdk_texture_free(&rt->tex);
 		rt->made = false;
 		rt = 0;
@@ -984,7 +1091,7 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 			for (int i = 1; i < MAX_RTS; ++i)
 				if (g_rts[i].used < slot->used)
 					slot = &g_rts[i];
-			xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+			gpu_wait_timed(xsdk_gpu_fence(), 1000);
 			xsdk_texture_free(&slot->tex);
 			slot->made = false;
 		}
@@ -1119,7 +1226,7 @@ static const XsdkTexture *depth_texture_of(uint32_t key)
 		return 0;
 	uint32_t w = g_ed[b].w, h = g_ed[b].h;
 	if (g_dt.made && (g_dt.w != w || g_dt.h != h)) {
-		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+		gpu_wait_timed(xsdk_gpu_fence(), 1000);
 		xsdk_texture_free(&g_dt.tex);
 		g_dt.made = false;
 	}
@@ -1760,6 +1867,8 @@ typedef struct {
 } PackEntry;
 static FILE *g_pack;
 static PackEntry *g_pack_index;
+static uint8_t *g_pack_mem; /* the whole pack, read once at the start */
+static uint32_t g_pack_mem_size;
 static uint32_t g_pack_count;
 
 enum { NATIVE_SLOTS = 4096, NATIVE_LAYOUTS = 8 };
@@ -1824,7 +1933,22 @@ bool gxm_gpu_shader_pack_open(const char *path)
 	g_pack = f;
 	g_pack_index = ix;
 	g_pack_count = n;
-	xsdk_log_write("gow: GPU: the game's shaders: %u in %s", (unsigned)n, path);
+	/* the whole pack in memory: a shader first drawn mid-game was read from the USB stick then (a seek and a read on
+	 * the Render thread, the GPU's lock held), and the frame stalled for it (the hitches when a new enemy or effect
+	 * first showed up) */
+	uint64_t t0 = now_ns();
+	if (fseek(f, 0, SEEK_END) == 0) {
+		long size = ftell(f);
+		uint8_t *mem = size > 0 && size < (64l << 20) ? malloc((size_t)size) : 0;
+		if (mem && fseek(f, 0, SEEK_SET) == 0 && fread(mem, 1, (size_t)size, f) == (size_t)size) {
+			g_pack_mem = mem;
+			g_pack_mem_size = (uint32_t)size;
+		} else {
+			free(mem);
+		}
+	}
+	xsdk_log_write("gow: GPU: the game's shaders: %u in %s%s (%.0f ms)", (unsigned)n, path,
+		g_pack_mem ? ", all in memory" : "", (double)(now_ns() - t0) / 1e6);
 	return true;
 }
 
@@ -1844,7 +1968,13 @@ static bool native_load(GxmGpuShader *s)
 	uint8_t *b = malloc((size + 3u) & ~3u);
 	if (!b)
 		return false;
-	if (fseek(g_pack, (long)g_pack_index[lo].off, SEEK_SET) != 0 || fread(b, 1, size, g_pack) != size || size < 12u) {
+	if (g_pack_mem) {
+		if (size < 12u || g_pack_index[lo].off > g_pack_mem_size || size > g_pack_mem_size - g_pack_index[lo].off) {
+			free(b);
+			return false;
+		}
+		memcpy(b, g_pack_mem + g_pack_index[lo].off, size);
+	} else if (fseek(g_pack, (long)g_pack_index[lo].off, SEEK_SET) != 0 || fread(b, 1, size, g_pack) != size || size < 12u) {
 		free(b);
 		return false;
 	}
@@ -1935,7 +2065,10 @@ const GxmGpuShader *gxm_gpu_shader(uint64_t hash)
 	if (!s->used) {
 		s->used = true;
 		s->hash = hash;
+		uint64_t l0 = now_ns();
 		s->ok = native_load(s);
+		g_hitch_shader_ns += now_ns() - l0;
+		g_hitch_shaders++;
 		static unsigned said;
 		if (said++ < 40u)
 			xsdk_log_write("gow: GPU: the game's shader %016llx: %s", (unsigned long long)hash, s->ok ? "loaded" : "not in the pack");
@@ -1963,6 +2096,7 @@ bool gxm_gpu_shader_samples(const GxmGpuShader *s, unsigned unit) { return s && 
 
 /* a vertex shader patched for a layout: one copy for each layout it's drawn with (patching one the GPU may run isn't
  * allowed) */
+static XsdkShader *native_vs_make(GxmGpuShader *s, const GxmGpuNative *n, uint32_t key);
 static XsdkShader *native_vs(GxmGpuShader *s, const GxmGpuNative *n)
 {
 	uint32_t key = 2166136261u;
@@ -1979,6 +2113,15 @@ static XsdkShader *native_vs(GxmGpuShader *s, const GxmGpuNative *n)
 			return s->lay[i].ok ? &s->lay[i].sh : 0;
 	if (s->nlay >= NATIVE_LAYOUTS)
 		return 0;
+	uint64_t l0 = now_ns();
+	XsdkShader *made = native_vs_make(s, n, key);
+	g_hitch_shader_ns += now_ns() - l0;
+	g_hitch_shaders++;
+	return made;
+}
+
+static XsdkShader *native_vs_make(GxmGpuShader *s, const GxmGpuNative *n, uint32_t key)
+{
 	uint32_t i = s->nlay++;
 	s->lay[i].key = key;
 	s->lay[i].ok = false;
