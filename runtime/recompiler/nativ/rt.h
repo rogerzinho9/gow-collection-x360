@@ -575,8 +575,18 @@ extern void recomp_enter(Cpu *c, uint32_t addr);
 #endif
 /* the sampling profiler's marks (tools/prof_marks.py): the function the thread is in, by its guest address */
 #if defined(__PPC__) || defined(__powerpc__)
-extern __thread uint32_t gow_prof_at;
-#define GOW_PROF(a) (gow_prof_at = (a))
+/* a word per hardware thread, each on its own cache line, picked by the processor number in the processor control
+ * region (r13 + 0x10C, xsdk/src/thread.c): main and Render each have a hardware thread of their own. It was a
+ * __thread word, and xsdk's TLS is emulated: every recompiled function called __emutls_get_address on entry (13227
+ * call sites) */
+extern uint32_t gow_prof_hw[8 * 32];
+static inline uint32_t gow_prof_slot(void)
+{
+	uint32_t r;
+	__asm__("lbz %0,0x10C(13)" : "=r"(r));
+	return (r & 7u) * 32u;
+}
+#define GOW_PROF(a) (gow_prof_hw[gow_prof_slot()] = (a))
 #else
 #define GOW_PROF(a) ((void)0)
 #endif

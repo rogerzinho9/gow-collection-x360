@@ -10,7 +10,7 @@
  * The mix follows the game's routing: each voice's grain goes through its own modules (envelope, with its release
  * after a key off; distortion's dry gain; equalizer and filter biquads), then through each patch out of it, with that
  * patch's matrix, into the bus the patch names (reverb, compressor, master). The buses run once a grain, each after
- * every bus feeding it: the compressor compresses, the side chain passes through, the reverb bus runs a room from the game's I3DL2
+ * every bus feeding it: the compressor and side chain pass through (the master compresses), the reverb bus runs a room from the game's I3DL2
  * parameters, the master goes through a look-ahead limiter. Until 2026-12 every patch of a voice went straight to the
  * master: reverb sends played as a second dry copy (sounds jumping by up to 6 dB from area to area), the envelopes'
  * fades were skipped and a key off cut a sound dead. The stages follow nativ's NGS (runtime/audio/ngs.c). */
@@ -66,7 +66,7 @@ typedef struct {
 	/* a bus (master, reverb, compressor, side chain): what reaches it this grain, a reverb's room, the limiter */
 	float *acc;
 	struct Reverb *rv;
-	float lim_red;
+	float lim_red, comp_env;
 } Voice;
 
 typedef struct {
@@ -1303,15 +1303,16 @@ static void master_limit(Voice *v, float *acc, uint32_t gn)
 	v->lim_red = 1.f - g;
 }
 
-/* the compressor bus (the game sets none of its parameters: the console's defaults unknown): above -6 dBFS 3:1, its
- * level followed from the louder channel's peak with a 10 ms attack and a 250 ms release, the gain moved every 8
- * samples. Passed through, everything the game sends there summed raw: fights with many enemies peaked 4 dB over full
- * scale and the master's limiter took them down hard while the quiet parts stayed as they were */
+/* the compression the game's compressor bus would give (it sets none of its parameters: the console's defaults
+ * unknown), on the master after every patch's gain: above -6 dBFS 4:1, its level followed from the louder channel's
+ * peak with a 5 ms attack and a 250 ms release, the gain moved every 8 samples. Without it fights with many enemies
+ * peaked 4 dB over full scale and the limiter took them down hard (up to 40% of the time on the console, 7b6fcfc;
+ * compressing the compressor bus itself left that at 36%: its patch to the master adds gain) */
 static void compress(Voice *v, float *acc, uint32_t gn)
 {
-	const float thr = 0.5f, slope = 1.f - 1.f / 3.f;
-	const float att = 1.f - expf(-8.f / (0.010f * NGS_RATE)), rel = 1.f - expf(-8.f / (0.250f * NGS_RATE));
-	float env = v->lim_red, g0 = env > thr ? powf(thr / env, slope) : 1.f;
+	const float thr = 0.5f, slope = 1.f - 1.f / 4.f;
+	const float att = 1.f - expf(-8.f / (0.005f * NGS_RATE)), rel = 1.f - expf(-8.f / (0.250f * NGS_RATE));
+	float env = v->comp_env, g0 = env > thr ? powf(thr / env, slope) : 1.f;
 	for (uint32_t f = 0; f < gn; f += 8) {
 		float p = 0.f;
 		for (uint32_t k = f; k < f + 8 && k < gn; ++k)
@@ -1325,7 +1326,7 @@ static void compress(Voice *v, float *acc, uint32_t gn)
 		}
 		g0 = g1;
 	}
-	v->lim_red = env < 1e-6f ? 0.f : env;
+	v->comp_env = env < 1e-6f ? 0.f : env;
 }
 
 /* sceNgsSystemUpdate(system): one grain of every playing voice through its modules and routes, the buses in order,
@@ -1402,8 +1403,6 @@ static void h_system_update(Cpu *c)
 			} else {
 				if (v->rv) /* (bypassed: its tail cleared, nothing stale when it comes back) */
 					memset(v->rv, 0, sizeof *v->rv);
-				if (v->kind == 2u)
-					compress(v, v->acc, gn);
 				route(v, v->acc, gn);
 			}
 			done[b] = true;
@@ -1417,6 +1416,7 @@ static void h_system_update(Cpu *c)
 		Voice *v = &g_voices[i];
 		if (v->kind != 0u || !v->acc)
 			continue;
+		compress(v, v->acc, gn);
 		master_limit(v, v->acc, gn);
 		for (uint32_t k = 0; k < 2u * gn; ++k)
 			g_mix[k] += v->acc[k];
