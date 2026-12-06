@@ -288,8 +288,11 @@ static inline uint32_t i2f_bits(uint32_t x, uint32_t shift)
 	return sign | (e + 127u - shift) << 23 | (m & 0x7FFFFFu);
 }
 
+static uint32_t g_strip_vmx_calls, g_strip_calls;
 static void strip_build(Cpu *c)
 {
+	if (++g_strip_calls == 20000u || g_strip_calls == 200000u)
+		xsdk_log_write("gow: strip builder: %u of %u calls through VMX", (unsigned)g_strip_vmx_calls, (unsigned)g_strip_calls);
 	static const uint32_t def_a[4] = {0, 128, 0, 0}, def_b[4] = {128, 128, 128, 128}, def_c[4] = {0, 0, 0, 0};
 	uint32_t count = c->r[1], src = c->r[2], pa = c->r[3], sp = c->r[13];
 	uint32_t pb = RD32(sp), pc = RD32(sp + 4u);
@@ -299,16 +302,31 @@ static void strip_build(Cpu *c)
 #if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
 	/* VMX: vcfsx converts four ints at once, rounding to nearest even and scaling by 2^-n exactly as i2f_bits;
 	 * the output's three vectors put together by vperm, each word byte-swapped in the same vperm */
-	if (!((out | (src - 4u) | pa | pb | pc) & 15u)) {
+	/* (the sources at any 4-byte alignment: lvsl's alignment permute and the byte swap in one vperm, as the guest
+	 * buffers of some models are only 4-aligned and their strips went the integer way, ~30 conversions a vertex) */
+	if (!(out & 15u) && !(((src - 4u) | pa | pb | pc) & 3u)) {
+		g_strip_vmx_calls++;
 		const __vector unsigned char sw = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
 		const __vector unsigned char o0 = {7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16};
 		const __vector unsigned char o1 = {7, 6, 5, 4, 11, 10, 9, 8, 19, 18, 17, 16, 23, 22, 21, 20};
 		const __vector unsigned char o2 = {11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20};
 		const __vector signed int da = {0, 128, 0, 0}, db = {128, 128, 128, 128}, dc = {0, 0, 0, 0};
-#define SLD(a) ((__vector signed int)vec_perm(vec_ld(0, (const unsigned char *)G(a)), vec_ld(0, (const unsigned char *)G(a)), sw))
+		/* each stream's permute: its alignment (fixed, the strides being 16) with the byte swap */
+#define SPERM(a) vec_perm(vec_lvsl(0, (const unsigned char *)G(a)), vec_lvsl(0, (const unsigned char *)G(a)), sw)
+		const __vector unsigned char p3 = SPERM(src - 4u), pa_ = pa ? SPERM(pa) : sw, pb_ = pb ? SPERM(pb) : sw,
+			pc_ = pc ? SPERM(pc) : sw;
+#undef SPERM
+#define SLD(a, pm) ((__vector signed int)vec_perm(vec_ld(0, (const unsigned char *)G(a)), vec_ld(15, (const unsigned char *)G(a)), pm))
 		for (; i < (int32_t)count; ++i) {
-			__vector float f3 = vec_ctf(SLD(src - 4u), 4), f0 = vec_ctf(pa ? SLD(pa) : da, 0);
-			__vector float f1 = vec_ctf(pb ? SLD(pb) : db, 7), f2 = vec_ctf(pc ? SLD(pc) : dc, 12);
+			__builtin_prefetch(G(src + 256u));
+			if (pa)
+				__builtin_prefetch(G(pa + 256u));
+			if (pb)
+				__builtin_prefetch(G(pb + 256u));
+			if (pc)
+				__builtin_prefetch(G(pc + 256u));
+			__vector float f3 = vec_ctf(SLD(src - 4u, p3), 4), f0 = vec_ctf(pa ? SLD(pa, pa_) : da, 0);
+			__vector float f1 = vec_ctf(pb ? SLD(pb, pb_) : db, 7), f2 = vec_ctf(pc ? SLD(pc, pc_) : dc, 12);
 			uint32_t flag = RD32(src + 12u);
 			vec_st(vec_perm((__vector unsigned char)f3, (__vector unsigned char)f0, o0), 0, (unsigned char *)G(out));
 			vec_st(vec_perm((__vector unsigned char)f0, (__vector unsigned char)f1, o1), 0, (unsigned char *)G(out + 16u));
@@ -712,11 +730,14 @@ static bool strip2_build(Cpu *c, int game)
 #if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
 	uint32_t count = c->r[1], src = c->r[2], S = RD32(c->r[0] + 0xccu), k = g_strip2_consts[game];
 	uint32_t idx = RD32(S), nidx = RD32(S + 4u), nvtx = RD32(S + 8u), out = RD32(S + 12u), tri = RD32(S + 16u);
-	if ((src | out) & 15u)
+	if ((out & 15u) || (src & 3u))
 		return false;
 	const __vector unsigned char sw = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+	/* (a source only 4-aligned too: its alignment permute and the byte swap in one vperm) */
+	const __vector unsigned char sp = vec_perm(vec_lvsl(0, (const unsigned char *)G(src)),
+		vec_lvsl(0, (const unsigned char *)G(src)), sw);
 	const __vector float negz = {-0.f, -0.f, -0.f, -0.f};
-#define S2LD(a) ((__vector float)vec_perm(vec_ld(0, (const unsigned char *)G(a)), vec_ld(0, (const unsigned char *)G(a)), sw))
+#define S2LD(a) ((__vector float)vec_perm(vec_ld(0, (const unsigned char *)G(a)), vec_ld(15, (const unsigned char *)G(a)), sp))
 	/* (the literal pool is 4-byte aligned only: its words one by one) */
 	union { __vector float v; uint32_t u[4]; } K0, K1;
 	for (uint32_t j = 0; j < 4u; ++j) {
@@ -725,6 +746,7 @@ static bool strip2_build(Cpu *c, int game)
 	}
 	__vector float scale = K0.v, bias = K1.v;
 	for (int32_t i = 0; i < (int32_t)count; ++i) {
+		__builtin_prefetch(G(src + 256u));
 		__vector float v = vec_add(bias, vec_madd(scale, S2LD(src), negz));
 		uint32_t flag = RD32(src + 12u);
 		vec_st(vec_perm((__vector unsigned char)v, (__vector unsigned char)v, sw), 0, (unsigned char *)G(out));
@@ -1792,4 +1814,127 @@ void gow_vita_dump_threads(const char *why)
 	}
 	xsdk_log_write("vita: mutexes held:");
 	gow_hle_dump_mutexes();
+}
+
+/* ---- the shadow builders' vertex transform loops, native (tools/recomp_hooks.py loop_hooks) ----
+ * Each iteration: v = the 4 floats at r1; q = c0 * v.x, then q += c1 * v.y, c2 * v.z, c3 * v.w (NEON vmul / vmla:
+ * each product rounded, then each sum; denormals flushed); q stored at the stack slot stk and copied to lr; r1 and lr
+ * step 16, r7 one, until r7 >= n (signed). The columns come as the NEON d registers' bits (lane 0 in the low word).
+ * Out: the registers as the loop leaves them (d0 = the slot's upper half as reloaded, d1 = the last vertex's z and w).
+ * The first 300 loops are checked against the same arithmetic done a float at a time. */
+typedef struct { uint32_t r1, lr, r7; uint64_t d0, d1, a0, a1; } GowXform;
+static float xf_fz(float x)
+{
+	uint32_t b;
+	memcpy(&b, &x, 4);
+	if (!(b & 0x7f800000u))
+		b &= 0x80000000u;
+	else if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x7fffffu))
+		b = 0x7fc00000u;
+	memcpy(&x, &b, 4);
+	return x;
+}
+static float xf_lane(uint64_t lo, uint64_t hi, unsigned k)
+{
+	uint32_t u = (uint32_t)((k < 2u ? lo : hi) >> (32u * (k & 1u)));
+	float f;
+	memcpy(&f, &u, 4);
+	return f;
+}
+static uint32_t g_xform_checks, g_xform_bad;
+
+int gow_xform_loop(GowXform *o, uint32_t r1, uint32_t lr, uint32_t r7, uint32_t n, uint32_t stk, uint64_t c0,
+	uint64_t c1, uint64_t c2, uint64_t c3, uint64_t c4, uint64_t c5, uint64_t c6, uint64_t c7)
+{
+#if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
+	if (g_xform_bad || ((r1 | lr) & 3u) || (int32_t)(n - r7) <= 0 || n - r7 > 65536u)
+		return 0;
+	uint32_t iters = n - r7;
+	if (!gow_guest_range_valid(r1, iters * 16u) || !gow_guest_range_valid(lr, iters * 16u) ||
+		!gow_guest_range_valid(stk, 16u))
+		return 0;
+	const uint64_t cl[8] = {c0, c1, c2, c3, c4, c5, c6, c7};
+	union { __vector float v; uint32_t u[4]; } C[4];
+	for (int j = 0; j < 4; ++j) {
+		C[j].u[0] = (uint32_t)cl[2 * j];
+		C[j].u[1] = (uint32_t)(cl[2 * j] >> 32);
+		C[j].u[2] = (uint32_t)cl[2 * j + 1];
+		C[j].u[3] = (uint32_t)(cl[2 * j + 1] >> 32);
+	}
+	const __vector unsigned char sw = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+	const __vector float negz = {-0.f, -0.f, -0.f, -0.f};
+	const unsigned char *src = (const unsigned char *)G(r1);
+	unsigned char *dst = (unsigned char *)G(lr);
+	const __vector unsigned char sp = vec_perm(vec_lvsl(0, src), vec_lvsl(0, src), sw);
+	bool aligned = !((uintptr_t)dst & 15u);
+	union { __vector float v; uint32_t u[4]; } q = {negz}, last = {negz};
+	for (uint32_t i = 0; i < iters; ++i) {
+		const unsigned char *s = src + 16u * i;
+		__builtin_prefetch(s + 256);
+		__vector float v = (__vector float)vec_perm(vec_ld(0, s), vec_ld(15, s), sp);
+		__vector float a = vec_madd(C[0].v, vec_splat(v, 0), negz);
+		a = vec_add(a, vec_madd(C[1].v, vec_splat(v, 1), negz));
+		a = vec_add(a, vec_madd(C[2].v, vec_splat(v, 2), negz));
+		a = vec_add(a, vec_madd(C[3].v, vec_splat(v, 3), negz));
+		if (aligned) {
+			vec_st(vec_perm((__vector unsigned char)a, (__vector unsigned char)a, sw), 0, dst + 16u * i);
+		} else {
+			q.v = a;
+			for (int k = 0; k < 4; ++k)
+				WR32(lr + 16u * i + 4u * k, q.u[k]);
+		}
+		if (i + 1u == iters) {
+			q.v = a;
+			last.v = v;
+		}
+	}
+	if (g_xform_checks < 300u) {
+		/* the same arithmetic a float at a time, as the recompiled loop does it */
+		uint32_t bad = 0;
+		for (uint32_t i = 0; i < iters; ++i) {
+			float x[4];
+			for (int k = 0; k < 4; ++k) {
+				uint32_t b = RD32(r1 + 16u * i + 4u * k);
+				memcpy(&x[k], &b, 4);
+				x[k] = xf_fz(x[k]);
+			}
+			for (unsigned l = 0; l < 4u; ++l) {
+				float a = xf_fz(xf_fz(xf_lane(cl[0], cl[1], l)) * x[0]);
+				for (unsigned j = 1; j < 4u; ++j)
+					a = xf_fz(xf_fz(a) + xf_fz(xf_fz(xf_lane(cl[2 * j], cl[2 * j + 1], l)) * x[j]));
+				uint32_t want;
+				memcpy(&want, &a, 4);
+				uint32_t at = lr + 16u * i + 4u * l;
+				if (RD32(at) != want) {
+					if (!bad++)
+						xsdk_log_write("gow: shadow transform check: vertex %u lane %u: %08X, the original %08X",
+							(unsigned)i, l, (unsigned)RD32(at), (unsigned)want);
+					WR32(at, want);
+				}
+				if (i + 1u == iters)
+					q.u[l] = want;
+			}
+		}
+		if (bad) {
+			__atomic_store_n(&g_xform_bad, 1u, __ATOMIC_RELAXED);
+			xsdk_log_write("gow: shadow transform check: %u words differ: the original from now on", (unsigned)bad);
+		} else if (__atomic_add_fetch(&g_xform_checks, 1u, __ATOMIC_RELAXED) == 300u) {
+			xsdk_log_write("gow: shadow transform check: 300 loops alike: native from now on");
+		}
+	}
+	for (int k = 0; k < 4; ++k)
+		WR32(stk + 4u * k, q.u[k]);
+	o->r1 = r1 + 16u * iters;
+	o->lr = lr + 16u * iters;
+	o->r7 = n;
+	o->a0 = (uint64_t)q.u[0] | (uint64_t)q.u[1] << 32;
+	o->a1 = (uint64_t)q.u[2] | (uint64_t)q.u[3] << 32;
+	o->d0 = o->a1;
+	o->d1 = (uint64_t)last.u[2] | (uint64_t)last.u[3] << 32; /* (the bits as loaded: RD32N's) */
+	return 1;
+#else
+	(void)o, (void)r1, (void)lr, (void)r7, (void)n, (void)stk, (void)c0, (void)c1, (void)c2, (void)c3, (void)c4, (void)c5,
+		(void)c6, (void)c7;
+	return 0;
+#endif
 }
