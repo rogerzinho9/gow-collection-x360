@@ -261,7 +261,7 @@ static GxmGpuBuf g_buf[BUF_SETS][BUF_WAYS];
 
 static void buf_drop(GxmGpuBuf *b)
 {
-	if (b->live)
+	if (b->live && !b->ring)
 		pool_free_later(b->gpu - g_pool_gpu, (b->bytes + PAGE - 1u) & ~(PAGE - 1u));
 	b->live = false;
 }
@@ -317,7 +317,8 @@ static uint32_t evict_older_than(uint32_t age)
 		for (int w = 0; w < BUF_WAYS; ++w) {
 			GxmGpuBuf *b = &g_buf[s][w];
 			if (b->live && b->used + age <= g_frame) {
-				pool_release(b->gpu - g_pool_gpu, (b->bytes + PAGE - 1u) & ~(PAGE - 1u));
+				if (!b->ring)
+					pool_release(b->gpu - g_pool_gpu, (b->bytes + PAGE - 1u) & ~(PAGE - 1u));
 				b->live = false;
 				++n;
 			}
@@ -354,9 +355,11 @@ static void pool_trim_step(void)
 			GxmGpuBuf *b = &g_buf[j / BUF_WAYS][j % BUF_WAYS];
 			if (b->live && b->used + age <= g_frame) {
 				uint32_t sz = (b->bytes + PAGE - 1u) & ~(PAGE - 1u);
-				pool_release(b->gpu - g_pool_gpu, sz);
+				if (!b->ring) {
+					pool_release(b->gpu - g_pool_gpu, sz);
+					free_bytes += sz;
+				}
 				b->live = false;
-				free_bytes += sz;
 			}
 		}
 	}
@@ -489,7 +492,10 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 	}
 	uint32_t levels = 1;
 	extern unsigned gxm_gpu_debug; /* diagnostics: 0x100000 no mip levels */
-	if (rewrites < 4u && !g_yuv_cr && !(gxm_gpu_debug & 0x100000u))
+	/* (none for a size not a power of two: the game's scenery is all powers of two; 720x480 is a movie frame, drawn
+	 * full screen, whose levels cost 7-25 ms a frame on the console) */
+	bool pow2 = !(w & (w - 1u)) && !(h & (h - 1u));
+	if (rewrites < 4u && pow2 && !g_yuv_cr && !(gxm_gpu_debug & 0x100000u))
 		for (uint32_t m = w > h ? w : h; m > 1u && levels < 12u; m >>= 1)
 			++levels;
 	XsdkTexture nt;
@@ -1737,11 +1743,25 @@ GxmGpuBuf *gxm_gpu_buffer_find(const uint32_t key[4])
 	return found;
 }
 
+static GxmGpuBuf *buffer_alloc_locked(const uint32_t key[4], uint32_t bytes, uint32_t hash, bool frame);
 GxmGpuBuf *gxm_gpu_buffer_alloc(const uint32_t key[4], uint32_t bytes, uint32_t hash)
 {
 	if (!g_ready || !bytes || bytes > (g_pool_bytes >> 2))
 		return 0;
 	gxm_gpu_lock();
+	return buffer_alloc_locked(key, bytes, hash, false);
+}
+
+GxmGpuBuf *gxm_gpu_buffer_alloc_frame(const uint32_t key[4], uint32_t bytes, uint32_t hash)
+{
+	if (!g_ready || !bytes || bytes > (g_pool_bytes >> 2))
+		return 0;
+	gxm_gpu_lock();
+	return buffer_alloc_locked(key, bytes, hash, bytes <= RING_CHUNK / 8u);
+}
+
+static GxmGpuBuf *buffer_alloc_locked(const uint32_t key[4], uint32_t bytes, uint32_t hash, bool frame)
+{
 	GxmGpuBuf *victim = 0, *same = 0;
 	for (int i = 0; i < BUF_WAYS * BUF_SPAN; ++i) {
 		GxmGpuBuf *b = buf_slot(key, i);
@@ -1768,8 +1788,9 @@ GxmGpuBuf *gxm_gpu_buffer_alloc(const uint32_t key[4], uint32_t bytes, uint32_t 
 				victim = buf_slot(key, i);
 	}
 	buf_drop(victim);
-	uint32_t off;
-	if (!pool_get(bytes, &off)) {
+	uint32_t off = 0, rgpu = 0;
+	volatile uint32_t *rp = frame ? ring_alloc(bytes, &rgpu) : 0;
+	if (!rp && !pool_get(bytes, &off)) {
 		static unsigned said;
 		if (said++ < 8u)
 			xsdk_log_write("gow: GPU: no memory for a %u-byte vertex or index buffer", (unsigned)bytes);
@@ -1777,8 +1798,9 @@ GxmGpuBuf *gxm_gpu_buffer_alloc(const uint32_t key[4], uint32_t bytes, uint32_t 
 		return 0;
 	}
 	memcpy(victim->key, key, sizeof victim->key);
-	victim->data = g_pool + off / 4u;
-	victim->gpu = g_pool_gpu + off;
+	victim->ring = rp != 0;
+	victim->data = rp ? rp : g_pool + off / 4u;
+	victim->gpu = rp ? rgpu : g_pool_gpu + off;
 	victim->bytes = bytes;
 	victim->hash = hash;
 	victim->checked = victim->used = g_frame;

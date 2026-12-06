@@ -295,7 +295,43 @@ static void strip_build(Cpu *c)
 	uint32_t pb = RD32(sp), pc = RD32(sp + 4u);
 	uint32_t S = RD32(c->r[0] + 0xccu);
 	uint32_t idx = RD32(S), nidx = RD32(S + 4u), nvtx = RD32(S + 8u), out = RD32(S + 12u), tri = RD32(S + 16u);
-	for (int32_t i = 0; i < (int32_t)count; ++i) {
+	int32_t i = 0;
+#if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
+	/* VMX: vcfsx converts four ints at once, rounding to nearest even and scaling by 2^-n exactly as i2f_bits;
+	 * the output's three vectors put together by vperm, each word byte-swapped in the same vperm */
+	if (!((out | (src - 4u) | pa | pb | pc) & 15u)) {
+		const __vector unsigned char sw = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+		const __vector unsigned char o0 = {7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16};
+		const __vector unsigned char o1 = {7, 6, 5, 4, 11, 10, 9, 8, 19, 18, 17, 16, 23, 22, 21, 20};
+		const __vector unsigned char o2 = {11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20};
+		const __vector signed int da = {0, 128, 0, 0}, db = {128, 128, 128, 128}, dc = {0, 0, 0, 0};
+#define SLD(a) ((__vector signed int)vec_perm(vec_ld(0, (const unsigned char *)G(a)), vec_ld(0, (const unsigned char *)G(a)), sw))
+		for (; i < (int32_t)count; ++i) {
+			__vector float f3 = vec_ctf(SLD(src - 4u), 4), f0 = vec_ctf(pa ? SLD(pa) : da, 0);
+			__vector float f1 = vec_ctf(pb ? SLD(pb) : db, 7), f2 = vec_ctf(pc ? SLD(pc) : dc, 12);
+			uint32_t flag = RD32(src + 12u);
+			vec_st(vec_perm((__vector unsigned char)f3, (__vector unsigned char)f0, o0), 0, (unsigned char *)G(out));
+			vec_st(vec_perm((__vector unsigned char)f0, (__vector unsigned char)f1, o1), 0, (unsigned char *)G(out + 16u));
+			vec_st(vec_perm((__vector unsigned char)f1, (__vector unsigned char)f2, o2), 0, (unsigned char *)G(out + 32u));
+			++nvtx;
+			src += 16u;
+			pa += pa ? 16u : 0u;
+			pb += pb ? 16u : 0u;
+			pc += pc ? 16u : 0u;
+			out += 48u;
+			if (flag != 0x8000u && (int32_t)(idx + 1u) > 2) {
+				WR32(tri + 8u, idx);
+				WR32(tri, idx - 2u);
+				WR32(tri + 4u, idx - 1u);
+				tri += 12u;
+				nidx += 3u;
+			}
+			++idx;
+		}
+#undef SLD
+	}
+#endif
+	for (; i < (int32_t)count; ++i) {
 		uint32_t q0[4], q1[4], q2[4], q3[4];
 		for (uint32_t k = 0; k < 4u; ++k) {
 			q0[k] = pa ? RD32(pa + 4u * k) : def_a[k];
@@ -663,6 +699,125 @@ void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)
 	}
 }
 
+/* ---- the float triangle strip builder, native ----
+ * gow1_810b354e and gow2_810e329c (the same instructions): the strip builder's float twin, 3-5% of the main thread in
+ * fights. Each vertex (16 bytes; its fourth word the strip flag: 0x8000 restart, 1 the triangle's first two corners
+ * swapped) becomes bias + scale * vertex (NEON vmla: product rounded, then the sum), the two constants in the code's
+ * literal pool. r0 object (+0xcc the strip state, as strip_build's), r1 vertex count, r2 source. */
+static const uint32_t g_strip2_consts[3] = {0, 0x810b35ecu, 0x810e3338u};
+
+/* false: not done here (no VMX, or not 16-byte aligned): the original runs */
+static bool strip2_build(Cpu *c, int game)
+{
+#if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
+	uint32_t count = c->r[1], src = c->r[2], S = RD32(c->r[0] + 0xccu), k = g_strip2_consts[game];
+	uint32_t idx = RD32(S), nidx = RD32(S + 4u), nvtx = RD32(S + 8u), out = RD32(S + 12u), tri = RD32(S + 16u);
+	if ((src | out) & 15u)
+		return false;
+	const __vector unsigned char sw = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+	const __vector float negz = {-0.f, -0.f, -0.f, -0.f};
+#define S2LD(a) ((__vector float)vec_perm(vec_ld(0, (const unsigned char *)G(a)), vec_ld(0, (const unsigned char *)G(a)), sw))
+	/* (the literal pool is 4-byte aligned only: its words one by one) */
+	union { __vector float v; uint32_t u[4]; } K0, K1;
+	for (uint32_t j = 0; j < 4u; ++j) {
+		K0.u[j] = RD32(k + 4u * j);
+		K1.u[j] = RD32(k + 16u + 4u * j);
+	}
+	__vector float scale = K0.v, bias = K1.v;
+	for (int32_t i = 0; i < (int32_t)count; ++i) {
+		__vector float v = vec_add(bias, vec_madd(scale, S2LD(src), negz));
+		uint32_t flag = RD32(src + 12u);
+		vec_st(vec_perm((__vector unsigned char)v, (__vector unsigned char)v, sw), 0, (unsigned char *)G(out));
+		out += 16u;
+		src += 16u;
+		++nvtx;
+		uint32_t at = idx++;
+		if (flag != 0x8000u && (int32_t)idx > 2) {
+			WR32(tri, flag == 1u ? at - 1u : at - 2u);
+			WR32(tri + 4u, flag == 1u ? at - 2u : at - 1u);
+			WR32(tri + 8u, at);
+			tri += 12u;
+			nidx += 3u;
+		}
+	}
+#undef S2LD
+	WR32(S, idx);
+	WR32(S + 4u, nidx);
+	WR32(S + 8u, nvtx);
+	WR32(S + 12u, out);
+	WR32(S + 16u, tri);
+	return true;
+#else
+	(void)c;
+	(void)game;
+	return false;
+#endif
+}
+
+#define STRIP2_CHECKS 300u
+static uint32_t g_strip2_checks, g_strip2_diffs;
+
+int gow_strip2_mode(void)
+{
+	if (__atomic_load_n(&g_strip2_diffs, __ATOMIC_RELAXED))
+		return 2;
+	return __atomic_load_n(&g_strip2_checks, __ATOMIC_RELAXED) < STRIP2_CHECKS ? 0 : 1;
+}
+
+int gow_strip2(Cpu *c, int game)
+{
+	return strip2_build(c, game);
+}
+
+/* both over the same input: the vertices, the triangles and the state they wrote */
+void gow_strip2_verify(Cpu *c, int game, void (*orig)(Cpu *c))
+{
+	uint32_t S = RD32(c->r[0] + 0xccu), count = c->r[1];
+	if ((int32_t)count <= 0 || count > 65536u) {
+		orig(c);
+		return;
+	}
+	uint32_t out = RD32(S + 12u), tri = RD32(S + 16u), nv = 16u * count, nt = 12u * count, all = nv + nt + 20u;
+	uint8_t *before = malloc(2u * all), *mine = before ? before + all : 0;
+	if (!before) {
+		orig(c);
+		return;
+	}
+#define S2AT(j) ((j) < nv ? out + (j) : (j) < nv + nt ? tri + (j) - nv : S + (j) - nv - nt)
+	for (uint32_t j = 0; j < all; ++j)
+		before[j] = RD8(S2AT(j));
+	uint32_t r[16];
+	for (int j = 0; j < 16; ++j)
+		r[j] = c->r[j];
+	bool done = strip2_build(c, game);
+	if (done) {
+		for (uint32_t j = 0; j < all; ++j)
+			mine[j] = RD8(S2AT(j));
+		for (uint32_t j = 0; j < all; ++j)
+			WR8(S2AT(j), before[j]);
+		for (int j = 0; j < 16; ++j)
+			c->r[j] = r[j];
+	}
+	orig(c);
+	unsigned bad = 0, first_bad = 0;
+	if (done)
+		for (uint32_t j = 0; j < all; ++j)
+			if (RD8(S2AT(j)) != mine[j] && !bad++)
+				first_bad = j;
+#undef S2AT
+	free(before);
+	if (!done)
+		return;
+	uint32_t n = __atomic_add_fetch(&g_strip2_checks, 1u, __ATOMIC_RELAXED);
+	if (bad) {
+		__atomic_add_fetch(&g_strip2_diffs, 1u, __ATOMIC_RELAXED);
+		xsdk_log_write("gow: float strip check: %u bytes differ (first at +%u of %u, %u vertices); the original from now on",
+			bad, first_bad, (unsigned)all, (unsigned)count);
+	} else if (n == STRIP2_CHECKS) {
+		xsdk_log_write("gow: float strip check: %u calls alike: native from now on", STRIP2_CHECKS);
+	}
+}
+
 /* ---- the skinned skeleton's matrices, native ----
  * gow2_811095a8, gow1_810d761a and gow1_810d80e2 (the same instructions; GoW I's fields 4 bytes lower, 810d80e2 without
  * the per-bone enable words): the console's busiest game code on the main thread (GoW I 6.4%, GoW II 5%). For each bone
@@ -678,13 +833,14 @@ void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)
 typedef struct {
 	uint32_t head_at, enable_at, desc_at, count_at, bits_at, frame, lr, skin;
 } SkinLayout;
-static const SkinLayout g_skin_layout[5] = {
+static const SkinLayout g_skin_layout[6] = {
 	{0x64, 0x58, 0x5c, 0x60, 0x68, 100u + 0x1d4u, 0x81109d79u, 1}, /* gow2_811095a8 */
 	{0x60, 0x54, 0x58, 0x5c, 0x64, 100u + 0x1d4u, 0x810d7debu, 1}, /* gow1_810d761a */
 	{0x60, 0, 0x58, 0x5c, 0x64, 100u + 0x1ccu, 0x810d88a1u, 1},    /* gow1_810d80e2 */
 	/* the same walk for world matrices only (no skin: r1 world matrices out, r2 the root's matrix) */
 	{0, 0, 0x5c, 0x60, 0x68, 100u + 0xf4u, 0x811094d1u, 0},        /* gow2_811090a0 */
 	{0, 0, 0x58, 0x5c, 0x64, 100u + 0xf4u, 0x810d7543u, 0},        /* gow1_810d7112 */
+	{0x64, 0, 0x5c, 0x60, 0x68, 100u + 0x1ccu, 0x8110a82fu, 1},    /* gow2_8110a070 (as gow1_810d80e2) */
 };
 
 /* the constraint, as the original calls it from its frame (rows at +8, the flags as its fifth argument); false: stop */
@@ -855,7 +1011,7 @@ static bool skin_run(Cpu *c, int v, void (*constraint)(Cpu *c))
 }
 
 #define SKIN_CHECKS 300u
-static uint32_t g_skin_checks[5], g_skin_diffs[5];
+static uint32_t g_skin_checks[6], g_skin_diffs[6];
 
 int gow_skin_mode(int v)
 {

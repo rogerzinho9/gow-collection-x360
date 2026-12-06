@@ -96,6 +96,7 @@ typedef struct {
 	uint32_t full;   /* the caller's: a hash of every word (checked now and then; 0 not yet taken) */
 	bool dynamic;    /* the caller's: seen rewritten by the game; kept when the buffer is made again on the same key */
 	bool live;
+	bool ring;       /* in the vertex ring (gxm_gpu_buffer_alloc_frame): good for the frame it was made in only */
 } GxmGpuBuf;
 /* presented frames so far (buffers are checked once a frame) */
 uint32_t gxm_gpu_frame(void);
@@ -103,6 +104,9 @@ GxmGpuBuf *gxm_gpu_buffer_find(const uint32_t key[4]);
 /* memory for the buffer (replacing what the key held); the caller fills data, then gxm_gpu_buffer_written */
 GxmGpuBuf *gxm_gpu_buffer_alloc(const uint32_t key[4], uint32_t bytes, uint32_t hash);
 void gxm_gpu_buffer_written(GxmGpuBuf *b);
+/* the same in the vertex ring, for a buffer the game rewrites every frame (no pool page of its own each time); falls
+ * back to the pool when the ring has no room */
+GxmGpuBuf *gxm_gpu_buffer_alloc_frame(const uint32_t key[4], uint32_t bytes, uint32_t hash);
 
 /* a draw of cached buffers, its vertices transformed by the GPU as GoW's vertex programs do (shaders/gxm_mesh.vert) */
 enum { GXM_MESH_VERTEX_BYTES = 40 }; /* position f32 x4 (w the first bone's weight when skinned), colour f16 x4, uv f32

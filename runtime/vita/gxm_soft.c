@@ -3437,18 +3437,24 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 	 * frame cost the console more than drawing them; those the game rewrites (particles, UI) stay checked each frame */
 	/* checked again within a frame unless it has stayed the same a while: the game rewrites some buffers between two
 	 * draws of one frame (text, the HUD, particles), and those drew the first contents twice (flickering) */
-	if (!ib || buf_due(ib, frame)) {
+	/* one in the vertex ring is good for the frame it was made in only */
+	bool ring_stale = ib && ib->ring && ib->checked != frame;
+	if (!ib || ring_stale || buf_due(ib, frame)) {
 		TSTART(1);
 		uint32_t h = guest_hash(indices, count * (u32 ? 4u : 2u), 2166136261u);
 		struct { uint32_t a, n; } ia = {indices, count * (u32 ? 4u : 2u)};
-		bool missed = ib && ib->hash == h && full_check_changed(ib, frame, idx_hash_all, &ia);
+		bool missed = ib && !ib->ring && ib->hash == h && full_check_changed(ib, frame, idx_hash_all, &ia);
 		TEND(1);
-		if (ib && ib->hash == h && !missed) {
+		if (ib && !ring_stale && ib->hash == h && !missed) {
 			ib->checked = frame;
 			ib->stable++;
 		} else {
 			TSTART(2);
-			ib = gxm_gpu_buffer_alloc(ikey, count * 4u, h);
+			/* rewritten by the game since it was made (GoW's triangle strips are built anew each frame, ~1000 a
+			 * frame in fights): into the vertex ring, not a pool page of its own each frame; unchanged since (one
+			 * that changed once, as a level streams in): kept in the pool again */
+			bool rewritten = ib && ib->hash != h;
+			ib = rewritten ? gxm_gpu_buffer_alloc_frame(ikey, count * 4u, h) : gxm_gpu_buffer_alloc(ikey, count * 4u, h);
 			if (!ib)
 				return false;
 			uint32_t mx = 0;
@@ -4023,15 +4029,17 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	bool u32 = index_type == 0x01000000u;
 	uint32_t ikey[4] = {indices, count, index_type, 0x49445821u};
 	GxmGpuBuf *ib = gxm_gpu_buffer_find(ikey);
-	if (!ib || buf_due(ib, frame)) {
+	bool ring_stale = ib && ib->ring && ib->checked != frame; /* (as gpu_mesh's) */
+	if (!ib || ring_stale || buf_due(ib, frame)) {
 		uint32_t h = guest_hash(indices, count * (u32 ? 4u : 2u), 2166136261u);
 		struct { uint32_t a, n; } ia = {indices, count * (u32 ? 4u : 2u)};
-		bool missed = ib && ib->hash == h && full_check_changed(ib, frame, idx_hash_all, &ia);
-		if (ib && ib->hash == h && !missed) {
+		bool missed = ib && !ib->ring && ib->hash == h && full_check_changed(ib, frame, idx_hash_all, &ia);
+		if (ib && !ring_stale && ib->hash == h && !missed) {
 			ib->checked = frame;
 			ib->stable++;
 		} else {
-			ib = gxm_gpu_buffer_alloc(ikey, count * 4u, h);
+			bool rewritten = ib && ib->hash != h;
+			ib = rewritten ? gxm_gpu_buffer_alloc_frame(ikey, count * 4u, h) : gxm_gpu_buffer_alloc(ikey, count * 4u, h);
 			if (!ib)
 				NATIVE_FAIL(7);
 			uint32_t mx = 0;
@@ -4370,20 +4378,24 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	}
 	{
 		/* each program pair once: what the rasterizer made of it */
-		static uint32_t seen[512][2], last[2];
+		/* (each new pair logged once: a hash set; the list searched from its start at every change of programs, ~1000
+		 * a frame in fights, cost the draw path time for a log line) */
+		static uint32_t seen[2048][2], last[2], used;
 		bool known = last[0] == vgxp && last[1] == fgxp;
-		for (int k = 0; k < 512 && !known; ++k)
-			if (seen[k][0] == vgxp && seen[k][1] == fgxp)
+		uint32_t at = ((vgxp >> 4) * 2654435761u ^ (fgxp >> 4) * 40503u) & 2047u;
+		for (uint32_t k = 0; k < 2048u && !known; ++k, at = (at + 1u) & 2047u) {
+			if (!seen[at][0])
+				break;
+			if (seen[at][0] == vgxp && seen[at][1] == fgxp)
 				known = true;
+		}
+		known = known || used >= 1536u; /* (full enough: no more logging) */
 		last[0] = vgxp;
 		last[1] = fgxp;
 		if (!known) {
-			for (int k = 0; k < 512; ++k)
-				if (!seen[k][0]) {
-					seen[k][0] = vgxp;
-					seen[k][1] = fgxp;
-					break;
-				}
+			seen[at][0] = vgxp;
+			seen[at][1] = fgxp;
+			++used;
 			char names[512];
 			size_t n = 0;
 			uint32_t progs[2] = {RD32(vp), RD32(fp)};
