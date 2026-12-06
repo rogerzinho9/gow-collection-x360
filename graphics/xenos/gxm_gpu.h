@@ -97,6 +97,7 @@ typedef struct {
 	bool dynamic;    /* the caller's: seen rewritten by the game; kept when the buffer is made again on the same key */
 	bool live;
 	bool ring;       /* in the vertex ring (gxm_gpu_buffer_alloc_frame): good for the frame it was made in only */
+	bool idx16;      /* an index buffer's: 16-bit indices (else 32-bit) */
 } GxmGpuBuf;
 /* presented frames so far (buffers are checked once a frame) */
 uint32_t gxm_gpu_frame(void);
