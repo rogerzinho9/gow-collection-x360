@@ -1,4 +1,11 @@
 #include "gxm_soft.h"
+#if defined(__ALTIVEC__)
+#include <altivec.h>
+#undef vector
+#undef pixel
+#undef bool
+#define bool _Bool
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -3092,6 +3099,129 @@ static uint32_t guest_hash(uint32_t a, uint32_t n, uint32_t h)
 	return h;
 }
 
+/* 16-bit guest indices (little-endian, as they lie in host memory at hp, 2-aligned) into 32-bit big-endian words at
+ * dst (GPU memory, write-combined); returns the largest. With hash: hp is 4-aligned and the bytes few enough for
+ * guest_hash to read every word, and *hash (on entry its seed) becomes exactly what guest_hash gives, from the same
+ * pass. The index stream of a fight (~1 MB a frame, the strips built anew each frame) took the Render thread ~4.5 ms
+ * one 32-bit store at a time, plus ~2 ms reading it again for the hash: VMX loads with a prefetch ahead and 128-bit
+ * stores into the write-combined memory instead (docs/HARDWARE.md in the SDK: 1485 MB/s against 517) */
+static bool g_idx16_scalar; /* the VMX way found different from the scalar one: the scalar from then on */
+/* 16-bit guest indices (little-endian, as they lie in host memory at hp, 2-aligned) into big-endian 16-bit indices
+ * at dst (GPU memory, write-combined: written as whole words, the last half of an odd count's last word 0); returns
+ * the largest. With hash: hp is 4-aligned and the bytes few enough for guest_hash to read every word, and *hash (on
+ * entry its seed) becomes exactly what guest_hash gives, from the same pass. The index stream of a fight (~1 MB a
+ * frame, the strips built anew each frame) took the Render thread ~4.5 ms widened to 32 bits one store at a time,
+ * plus ~2 ms reading it again for the hash: 16 bits as the game has them (the GPU reads big-endian 16-bit indices),
+ * VMX loads with a prefetch ahead and 128-bit stores into the write-combined memory (the SDK's docs/HARDWARE.md:
+ * 1485 MB/s against 517) */
+static uint32_t idx16_work(const uint8_t *hp, uint32_t indices, uint32_t count, volatile uint32_t *dst,
+	uint32_t *hash)
+{
+	const uint16_t *q = (const uint16_t *)hp;
+	uint32_t mx = 0, i = 0;
+	uint32_t h = hash ? *hash : 0, h0 = h, h1 = h ^ 0x9E3779B9u, h2 = h ^ 0x85EBCA6Bu, h3 = h ^ 0xC2B2AE35u;
+#if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
+	if (!g_idx16_scalar && !((uintptr_t)dst & 15u) && count >= 8u) {
+		typedef __vector unsigned char V8;
+		typedef __vector unsigned short V16;
+		typedef __vector unsigned int V32;
+		/* each little-endian halfword swapped */
+		const V8 swap = {1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14};
+		const V8 align = vec_lvsl(0, hp);
+		V16 vmax = (V16)vec_splat_u8(0);
+		V32 vh = {h0, h1, h2, h3};
+		const V32 s1 = vec_splat_u32(1), s4 = vec_splat_u32(4), s7 = vec_splat_u32(7), s8 = vec_splat_u32(8);
+		const V32 s24 = vec_add(vec_splat_u32(12), vec_splat_u32(12));
+		__vector unsigned char *out = (__vector unsigned char *)(uintptr_t)dst;
+		uint32_t groups = count / 8u;
+		for (uint32_t g = 0; g < groups; ++g) {
+			const uint8_t *p = hp + g * 16u;
+			__builtin_prefetch(p + 256);
+			V8 s = vec_perm(vec_ld(0, p), vec_ld(15, p), align);
+			if (hash) {
+				/* the four FNV chains, one a lane: words i..i+3 of a group of four, as guest_hash takes them; times
+				 * 16777619 = 2^24 + 256 + 128 + 16 + 2 + 1, in shifts (VMX has no 32-bit multiply) */
+				V32 x = vec_xor(vh, (V32)s);
+				vh = vec_add(vec_add(vec_add(x, vec_sl(x, s1)), vec_add(vec_sl(x, s4), vec_sl(x, s7))),
+					vec_add(vec_sl(x, s8), vec_sl(x, s24)));
+			}
+			V8 o = vec_perm(s, s, swap);
+			vmax = vec_max(vmax, (V16)o);
+			out[g] = o;
+		}
+		union { V16 v; uint16_t w[8]; } m = {vmax};
+		for (int k = 0; k < 8; ++k)
+			mx = m.w[k] > mx ? m.w[k] : mx;
+		union { V32 v; uint32_t w[4]; } hv = {vh};
+		h0 = hv.w[0], h1 = hv.w[1], h2 = hv.w[2], h3 = hv.w[3];
+		i = groups * 8u;
+	}
+#endif
+	for (uint32_t k = i; k < count; k += 2u) {
+		uint32_t a = __builtin_bswap16(q[k]), b = k + 1u < count ? __builtin_bswap16(q[k + 1u]) : 0u;
+#if !(defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+		a = q[k], b = k + 1u < count ? q[k + 1u] : 0u;
+#endif
+		dst[k / 2u] = a << 16 | b;
+		mx = a > mx ? a : mx;
+		mx = b > mx ? b : mx;
+	}
+	if (hash) {
+		/* the rest as guest_hash does: the groups of four words left to its four chains, the last up to 3 to h0 */
+		const uint32_t *w = (const uint32_t *)hp;
+		uint32_t nw = count / 2u, j = i / 2u;
+		for (; j + 3u < nw; j += 4u) {
+			h0 = (h0 ^ w[j]) * 16777619u;
+			h1 = (h1 ^ w[j + 1u]) * 16777619u;
+			h2 = (h2 ^ w[j + 2u]) * 16777619u;
+			h3 = (h3 ^ w[j + 3u]) * 16777619u;
+		}
+		for (; j < nw; ++j)
+			h0 = (h0 ^ w[j]) * 16777619u;
+		uint32_t n = count * 2u;
+		h = (h0 ^ (h1 << 7 | h1 >> 25) ^ (h2 << 13 | h2 >> 19) ^ (h3 << 19 | h3 >> 13)) * 16777619u;
+		h = (h ^ (n >= 4u ? RD32(indices + n - 4u) : RD8(indices))) * 16777619u;
+		*hash = h;
+	}
+	return mx;
+}
+
+/* the first 200 conversions checked against the scalar way and guest_hash */
+static uint32_t idx16_convert(const uint8_t *hp, uint32_t indices, uint32_t count, volatile uint32_t *dst,
+	uint32_t *hash)
+{
+	static uint32_t checks;
+	uint32_t seed = hash ? *hash : 0, mx = idx16_work(hp, indices, count, dst, hash);
+	if (g_idx16_scalar || checks >= 200u || count < 8u)
+		return mx;
+	const uint16_t *q = (const uint16_t *)hp;
+	uint32_t want = 0, bad = 0;
+	for (uint32_t k = 0; k < count; ++k) {
+		uint32_t v = __builtin_bswap16(q[k]);
+#if !(defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+		v = q[k];
+#endif
+		want = v > want ? v : want;
+		uint32_t got = dst[k / 2u];
+		bad += (k & 1u ? got & 0xFFFFu : got >> 16) != v;
+	}
+	bad += (count & 1u) && (dst[count / 2u] & 0xFFFFu);
+	uint32_t gh = hash ? guest_hash(indices, count * 2u, seed) : 0;
+	if (bad || want != mx || (hash && gh != *hash)) {
+		g_idx16_scalar = true;
+		xsdk_log_write("gow: index check: VMX conversion differs (%u indices, largest %u/%u, hash %08X/%08X): scalar from now on",
+			(unsigned)bad, (unsigned)mx, (unsigned)want, hash ? (unsigned)*hash : 0u, (unsigned)gh);
+		uint32_t h2 = seed;
+		mx = idx16_work(hp, indices, count, dst, hash ? &h2 : 0);
+		if (hash)
+			*hash = h2;
+		return mx;
+	}
+	if (++checks == 200u)
+		xsdk_log_write("gow: index check: 200 VMX conversions alike: no more checks");
+	return mx;
+}
+
 /* whether a cached buffer's bytes are checked again now: one not yet found stable (or seen rewritten by the game)
  * at every draw, as before; one unchanged for 16 checks and never rewritten once in 4 frames. Checking every buffer
  * every frame took the console's draw path ~13 ms in gameplay; a buffer's first change shows at most 3 frames late,
@@ -3439,7 +3569,26 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 	 * draws of one frame (text, the HUD, particles), and those drew the first contents twice (flickering) */
 	/* one in the vertex ring is good for the frame it was made in only */
 	bool ring_stale = ib && ib->ring && ib->checked != frame;
-	if (!ib || ring_stale || buf_due(ib, frame)) {
+	const uint8_t *ihp = u32 || (indices & 3u) || count * 2u > 16384u ? 0
+		: (const uint8_t *)gow_guest_host_ptr(indices, count * 2u);
+	if (ring_stale && ihp && ib->stable < 4u) {
+		/* rewritten each frame, a strip of the fight's (~1000 a frame): no hash first, it would be made anew either
+		 * way. Into the ring at once, the hash taken in the same pass; found the same 4 frames in a row, it goes the
+		 * way below again (and into the pool) */
+		TSTART(2);
+		uint32_t old_hash = ib->hash, old_stable = ib->stable;
+		ib = gxm_gpu_buffer_alloc_frame(ikey, count * 4u, 0);
+		if (!ib)
+			return false;
+		uint32_t h = 2166136261u;
+		ib->user = idx16_convert(ihp, indices, count, ib->data, &h);
+		ib->idx16 = true;
+		ib->hash = h;
+		ib->stable = h == old_hash ? old_stable + 1u : 0u;
+		ib->dynamic = true;
+		gxm_gpu_buffer_written(ib);
+		TEND(2);
+	} else if (!ib || ring_stale || buf_due(ib, frame)) {
 		TSTART(1);
 		uint32_t h = guest_hash(indices, count * (u32 ? 4u : 2u), 2166136261u);
 		struct { uint32_t a, n; } ia = {indices, count * (u32 ? 4u : 2u)};
@@ -3461,15 +3610,8 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 			const uint8_t *hp = (const uint8_t *)gow_guest_host_ptr(indices, count * (u32 ? 4u : 2u));
 			if (hp && !u32 && !(indices & 1u)) {
 				/* (16-bit, the usual: straight from host memory, no per-index type test) */
-				const uint16_t *q = (const uint16_t *)hp;
-				for (uint32_t i = 0; i < count; ++i) {
-					uint32_t v = __builtin_bswap16(q[i]);
-#if !(defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-					v = q[i];
-#endif
-					ib->data[i] = v;
-					mx = v > mx ? v : mx;
-				}
+				mx = idx16_convert(hp, indices, count, ib->data, 0);
+				ib->idx16 = true;
 			} else
 				for (uint32_t i = 0; i < count; ++i) {
 					uint32_t v = IDX(i);
@@ -3887,6 +4029,37 @@ static void native_uniforms_gpu(uint32_t U, uint32_t regs, volatile uint32_t *ds
 	if ((U >> 24) == ((U + words * 4u - 1u) >> 24) && gow_guest_range_valid(U, words * 4u)) {
 		const uint8_t *p = G(U);
 		uint32_t i = 0;
+#if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
+		/* 128-bit stores, the words' bytes swapped in the same permute that aligns them (~1900 blocks a frame in
+		 * fights, ~2 MB: 4-4.7 ms of the console's Render thread with 64-bit stores). The first 300 read back */
+		static uint32_t vchecks;
+		static bool vbad;
+		if (!vbad && !((uintptr_t)o & 15u) && words >= 4u) {
+			typedef __vector unsigned char V8;
+			const V8 sw = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+			const V8 al = vec_perm(vec_lvsl(0, p), vec_lvsl(0, p), sw);
+			__vector unsigned char *ov = (__vector unsigned char *)(uintptr_t)o;
+			for (; i + 4u <= words; i += 4u) {
+				const uint8_t *q = p + 4u * i;
+				__builtin_prefetch(q + 128);
+				ov[i / 4u] = vec_perm(vec_ld(0, q), vec_ld(15, q), al);
+			}
+			if (vchecks < 300u) {
+				uint32_t bad = 0;
+				for (uint32_t k = 0; k < i; ++k) {
+					uint32_t w;
+					memcpy(&w, p + 4u * k, 4);
+					bad += o[k] != GOW_LE32(w);
+				}
+				if (bad) {
+					vbad = true;
+					i = 0;
+					xsdk_log_write("gow: uniform copy check: %u words differ: 64-bit stores from now on", (unsigned)bad);
+				} else if (++vchecks == 300u)
+					xsdk_log_write("gow: uniform copy check: 300 VMX copies alike: no more checks");
+			}
+		}
+#endif
 		if (!((uintptr_t)o & 7u)) {
 			volatile uint64_t *o8 = (volatile uint64_t *)(uintptr_t)o;
 			for (; i + 2u <= words; i += 2u) {
@@ -4030,7 +4203,22 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	uint32_t ikey[4] = {indices, count, index_type, 0x49445821u};
 	GxmGpuBuf *ib = gxm_gpu_buffer_find(ikey);
 	bool ring_stale = ib && ib->ring && ib->checked != frame; /* (as gpu_mesh's) */
-	if (!ib || ring_stale || buf_due(ib, frame)) {
+	const uint8_t *ihp = u32 || (indices & 3u) || count * 2u > 16384u ? 0
+		: (const uint8_t *)gow_guest_host_ptr(indices, count * 2u);
+	if (ring_stale && ihp && ib->stable < 4u) {
+		/* (as gpu_mesh's: a strip rewritten each frame straight into the ring, hashed in the same pass) */
+		uint32_t old_hash = ib->hash, old_stable = ib->stable;
+		ib = gxm_gpu_buffer_alloc_frame(ikey, count * 4u, 0);
+		if (!ib)
+			NATIVE_FAIL(7);
+		uint32_t h = 2166136261u;
+		ib->user = idx16_convert(ihp, indices, count, ib->data, &h);
+		ib->idx16 = true;
+		ib->hash = h;
+		ib->stable = h == old_hash ? old_stable + 1u : 0u;
+		ib->dynamic = true;
+		gxm_gpu_buffer_written(ib);
+	} else if (!ib || ring_stale || buf_due(ib, frame)) {
 		uint32_t h = guest_hash(indices, count * (u32 ? 4u : 2u), 2166136261u);
 		struct { uint32_t a, n; } ia = {indices, count * (u32 ? 4u : 2u)};
 		bool missed = ib && !ib->ring && ib->hash == h && full_check_changed(ib, frame, idx_hash_all, &ia);
@@ -4043,11 +4231,16 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 			if (!ib)
 				NATIVE_FAIL(7);
 			uint32_t mx = 0;
-			for (uint32_t i = 0; i < count; ++i) {
-				uint32_t v = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
-				ib->data[i] = v;
-				mx = v > mx ? v : mx;
-			}
+			const uint8_t *hp = u32 || (indices & 1u) ? 0 : (const uint8_t *)gow_guest_host_ptr(indices, count * 2u);
+			if (hp) {
+				mx = idx16_convert(hp, indices, count, ib->data, 0);
+				ib->idx16 = true;
+			} else
+				for (uint32_t i = 0; i < count; ++i) {
+					uint32_t v = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+					ib->data[i] = v;
+					mx = v > mx ? v : mx;
+				}
 			ib->user = mx;
 			gxm_gpu_buffer_written(ib);
 		}

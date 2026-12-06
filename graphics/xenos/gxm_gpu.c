@@ -1799,6 +1799,7 @@ static GxmGpuBuf *buffer_alloc_locked(const uint32_t key[4], uint32_t bytes, uin
 	}
 	memcpy(victim->key, key, sizeof victim->key);
 	victim->ring = rp != 0;
+	victim->idx16 = false;
 	victim->data = rp ? rp : g_pool + off / 4u;
 	victim->gpu = rp ? rgpu : g_pool_gpu + off;
 	victim->bytes = bytes;
@@ -1884,18 +1885,20 @@ void gxm_gpu_draw_mesh(const GxmGpuMesh *m)
 	xsdk_gpu_set_vertex_constants(GXM_MESH_VERT_UNIFORM_0_0, c, regs);
 	xsdk_gpu_set_vertices(0, m->vertices->gpu, m->vertices->bytes);
 	uint32_t n = m->index_count, ia = m->indices->gpu;
+	bool i32 = !m->indices->idx16;
+	uint32_t isz = i32 ? 4u : 2u;
 	switch (m->prim) {
 	case 0:
 		for (uint32_t off = 0; off + 3u <= n;) {
 			uint32_t k = n - off > 65535u / 3u * 3u ? 65535u / 3u * 3u : (n - off) / 3u * 3u;
-			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, ia + off * 4u, k, true);
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, ia + off * isz, k, i32);
 			off += k;
 		}
 		break;
 	case 3:
 		for (uint32_t off = 0; off + 2u < n;) {
 			uint32_t k = n - off > 65534u ? 65534u : n - off;
-			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_STRIP, ia + off * 4u, k, true);
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_STRIP, ia + off * isz, k, i32);
 			if (off + k >= n)
 				break;
 			off += k - 2u; /* even: the strip's winding goes on as it was */
@@ -1903,7 +1906,7 @@ void gxm_gpu_draw_mesh(const GxmGpuMesh *m)
 		break;
 	case 4:
 		if (n <= 65535u)
-			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_FAN, ia, n, true);
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_FAN, ia, n, i32);
 		break;
 	default:
 		break;
@@ -2320,18 +2323,20 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 	for (uint32_t k = 0; k < n->nstreams; ++k)
 		xsdk_gpu_set_vertices(k, n->streams[k]->gpu, n->streams[k]->bytes);
 	uint32_t cnt = n->index_count, ia = n->indices->gpu;
+	bool i32 = !n->indices->idx16;
+	uint32_t isz = i32 ? 4u : 2u;
 	switch (n->prim) {
 	case 0:
 		for (uint32_t off = 0; off + 3u <= cnt;) {
 			uint32_t k = cnt - off > 65535u / 3u * 3u ? 65535u / 3u * 3u : (cnt - off) / 3u * 3u;
-			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, ia + off * 4u, k, true);
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, ia + off * isz, k, i32);
 			off += k;
 		}
 		break;
 	case 3:
 		for (uint32_t off = 0; off + 2u < cnt;) {
 			uint32_t k = cnt - off > 65534u ? 65534u : cnt - off;
-			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_STRIP, ia + off * 4u, k, true);
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_STRIP, ia + off * isz, k, i32);
 			if (off + k >= cnt)
 				break;
 			off += k - 2u;
@@ -2339,7 +2344,7 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 		break;
 	case 4:
 		if (cnt <= 65535u)
-			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_FAN, ia, cnt, true);
+			xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_FAN, ia, cnt, i32);
 		break;
 	default:
 		break;
