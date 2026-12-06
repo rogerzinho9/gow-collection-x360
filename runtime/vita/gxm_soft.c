@@ -770,6 +770,215 @@ void gxm_soft_forget_range(uint32_t lo, uint32_t hi)
 }
 
 /* for graphics/xenos/gxm_gpu.c: the same decoding, into its upload buffer */
+static void decode_slow(const uint32_t tex[4], uint32_t palette, uint32_t *rgba)
+{
+	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
+	for (uint32_t y = 0; y < h; ++y)
+		for (uint32_t x = 0; x < w; ++x)
+			rgba[y * w + x] = texel(tex, palette, x, y);
+}
+
+static inline uint32_t le16h(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+static inline uint32_t le32h(const uint8_t *p) { return le16h(p) | le16h(p + 2) << 16; }
+
+/* texel()'s decoding a texture at a time: the texel's place split into a part for its column and one for its row
+ * (swizzle_index and tile_index are sums of the two), the bytes read from host memory, a palette made once, a DXT
+ * block decoded once for its 16 texels. texel() a texel at a time took the console ~30 ms for a 256x256 texture, and a
+ * new enemy or effect brought several at once: the hitches in fights. false: not a case it takes (texel() does it). */
+static bool decode_fast(const uint32_t tex[4], uint32_t palette, uint32_t *rgba)
+{
+	uint32_t data = tex[0], format = tex[1], w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
+	uint32_t stride = tex[3] & 0xFFFFu, flags = tex[3] >> 16;
+	uint32_t base = format & 0xFF000000u, swizzle = (format >> 12) & 0xFu;
+	bool swizzled = (flags & 8u) != 0, tiled = (flags & 1u) != 0 || swizzled;
+	uint32_t aligned_w = (w + 7u) & ~7u;
+	bool dxt = base == 0x85000000u || base == 0x86000000u || base == 0x87000000u;
+	uint32_t bpp2; /* bytes a texel, times 2 (P4: 1) */
+	switch (base) {
+	case 0x0C000000u: bpp2 = 8u; break;
+	case 0x95000000u: bpp2 = 2u; break;
+	case 0x94000000u: bpp2 = 1u; break;
+	case 0x05000000u: case 0x01000000u: bpp2 = 4u; break;
+	case 0x00000000u: bpp2 = 2u; break;
+	default: if (!dxt) return false; bpp2 = 0u; break;
+	}
+	static uint32_t *sx, *sy;
+	static uint32_t cap;
+	uint32_t need = w > h ? w : h;
+	if (need > cap) {
+		free(sx);
+		free(sy);
+		sx = malloc(need * 4u);
+		sy = malloc(need * 4u);
+		cap = sx && sy ? need : 0u;
+		if (!cap)
+			return false;
+	}
+	if (dxt) {
+		uint32_t bytes = base == 0x85000000u ? 8u : 16u, bw = (w + 3u) / 4u, bh = (h + 3u) / 4u;
+		/* the last block has the largest index (each coordinate's part of it grows with the coordinate) */
+		uint32_t last = swizzled ? swizzle_index(bw - 1u, bh - 1u, bw, bh) : bh * bw - 1u;
+		uint32_t size = (last + 1u) * bytes;
+		if ((data >> 24) != ((data + size - 1u) >> 24) || !gow_guest_range_valid(data, size))
+			return false;
+		const uint8_t *src = G(data);
+		for (uint32_t by = 0; by < bh; ++by)
+			for (uint32_t bx = 0; bx < bw; ++bx) {
+				const uint8_t *blk = src + (size_t)(swizzled ? swizzle_index(bx, by, bw, bh) : by * bw + bx) * bytes;
+				const uint8_t *cb = base == 0x85000000u ? blk : blk + 8u;
+				uint32_t c0 = le16h(cb), c1 = le16h(cb + 2), bits = le32h(cb + 4);
+				uint32_t r0 = (c0 >> 11) * 255u / 31u, g0 = ((c0 >> 5) & 63u) * 255u / 63u, b0 = (c0 & 31u) * 255u / 31u;
+				uint32_t r1 = (c1 >> 11) * 255u / 31u, g1 = ((c1 >> 5) & 63u) * 255u / 63u, b1 = (c1 & 31u) * 255u / 31u;
+				uint32_t pal[4];
+				pal[0] = r0 | g0 << 8 | b0 << 16 | 0xFF000000u;
+				pal[1] = r1 | g1 << 8 | b1 << 16 | 0xFF000000u;
+				bool alpha1 = base == 0x85000000u;
+				if (c0 > c1 || !alpha1) {
+					pal[2] = (2u * r0 + r1) / 3u | ((2u * g0 + g1) / 3u) << 8 | ((2u * b0 + b1) / 3u) << 16 | 0xFF000000u;
+					pal[3] = (r0 + 2u * r1) / 3u | ((g0 + 2u * g1) / 3u) << 8 | ((b0 + 2u * b1) / 3u) << 16 | 0xFF000000u;
+				} else {
+					pal[2] = (r0 + r1) / 2u | ((g0 + g1) / 2u) << 8 | ((b0 + b1) / 2u) << 16 | 0xFF000000u;
+					pal[3] = 0u;
+				}
+				uint64_t ab = 0;
+				uint32_t a0 = 0, a1 = 0, apal[8];
+				if (base == 0x86000000u) {
+					ab = (uint64_t)le32h(blk) | (uint64_t)le32h(blk + 4) << 32;
+				} else if (base == 0x87000000u) {
+					a0 = blk[0];
+					a1 = blk[1];
+					ab = ((uint64_t)le32h(blk) | (uint64_t)le32h(blk + 4) << 32) >> 16;
+					apal[0] = a0;
+					apal[1] = a1;
+					for (uint32_t ai = 2; ai < 8u; ++ai)
+						apal[ai] = a0 > a1 ? ((8u - ai) * a0 + (ai - 1u) * a1) / 7u :
+							ai < 6u ? ((6u - ai) * a0 + (ai - 1u) * a1) / 5u : ai == 6u ? 0u : 255u;
+				}
+				for (uint32_t k = 0; k < 16u; ++k) {
+					uint32_t x = bx * 4u + (k & 3u), y = by * 4u + (k >> 2);
+					if (x >= w || y >= h)
+						continue;
+					uint32_t col = pal[(bits >> (2u * k)) & 3u];
+					if (base == 0x86000000u)
+						col = (col & 0x00FFFFFFu) | (uint32_t)((ab >> (4u * k)) & 15u) * 17u << 24;
+					else if (base == 0x87000000u)
+						col = (col & 0x00FFFFFFu) | apal[(uint32_t)(ab >> (3u * k)) & 7u] << 24;
+					rgba[y * w + x] = col;
+				}
+			}
+		return true;
+	}
+	/* each column's and each row's part of the texel's place, in texels (linear: in bytes) */
+	uint32_t maxoff;
+	if (swizzled) {
+		uint32_t pw = pow2_up(w), ph = pow2_up(h), m = pw < ph ? pw : ph;
+		for (uint32_t x = 0; x < w; ++x) {
+			uint32_t i = 0;
+			for (uint32_t bit = 0; (1u << bit) < m; ++bit)
+				i |= ((x >> bit) & 1u) << (2 * bit + 1);
+			sx[x] = (pw > ph ? (x / m) * m * m : 0u) + i;
+		}
+		for (uint32_t y = 0; y < h; ++y) {
+			uint32_t i = 0;
+			for (uint32_t bit = 0; (1u << bit) < m; ++bit)
+				i |= ((y >> bit) & 1u) << (2 * bit);
+			sy[y] = (pw > ph ? 0u : (y / m) * m * m) + i;
+		}
+		maxoff = 0;
+		for (uint32_t x = 0; x < w; ++x)
+			maxoff = sx[x] > maxoff ? sx[x] : maxoff;
+		uint32_t my = 0;
+		for (uint32_t y = 0; y < h; ++y)
+			my = sy[y] > my ? sy[y] : my;
+		maxoff += my;
+	} else if (tiled) {
+		uint32_t tiles_x = (aligned_w + 31u) / 32u;
+		for (uint32_t x = 0; x < w; ++x)
+			sx[x] = (x / 32u) * 1024u + x % 32u;
+		for (uint32_t y = 0; y < h; ++y)
+			sy[y] = (y / 32u) * tiles_x * 1024u + (y % 32u) * 32u;
+		maxoff = sx[w - 1u] + sy[h - 1u];
+	} else {
+		/* linear: texel() reads bytes at y * row + x * bpp (P4: t = y * row2 + x nibbles) */
+		uint32_t row;
+		if (base == 0x94000000u)
+			row = stride ? stride * 2u : aligned_w; /* in nibbles */
+		else
+			row = stride ? stride : aligned_w * bpp2 / 2u;
+		for (uint32_t x = 0; x < w; ++x)
+			sx[x] = base == 0x94000000u ? x : x * bpp2 / 2u;
+		for (uint32_t y = 0; y < h; ++y)
+			sy[y] = y * row;
+		maxoff = sx[w - 1u] + sy[h - 1u];
+	}
+	/* bytes the texture reaches: tiled offsets are in texels */
+	uint32_t size;
+	if (tiled)
+		size = base == 0x94000000u ? maxoff / 2u + 1u : (maxoff + 1u) * bpp2 / 2u;
+	else
+		size = base == 0x94000000u ? maxoff / 2u + 1u : maxoff + bpp2 / 2u;
+	if (!size || (data >> 24) != ((data + size - 1u) >> 24) || !gow_guest_range_valid(data, size))
+		return false;
+	const uint8_t *src = G(data);
+	if (base == 0x95000000u || base == 0x94000000u) {
+		uint32_t pal[256];
+		uint32_t n = base == 0x95000000u ? 256u : 16u;
+		if (palette) {
+			if ((palette >> 24) != ((palette + n * 4u - 1u) >> 24) || !gow_guest_range_valid(palette, n * 4u))
+				return false;
+			const uint8_t *p = G(palette);
+			for (uint32_t i = 0; i < n; ++i)
+				pal[i] = rgba_from(p[4u * i], p[4u * i + 1u], p[4u * i + 2u], p[4u * i + 3u], swizzle);
+		} else {
+			for (uint32_t i = 0; i < n; ++i)
+				pal[i] = i * 0x01010101u;
+		}
+		for (uint32_t y = 0; y < h; ++y) {
+			uint32_t *out = rgba + y * w, ry = sy[y];
+			if (base == 0x95000000u) {
+				for (uint32_t x = 0; x < w; ++x)
+					out[x] = pal[src[sx[x] + ry]];
+			} else {
+				for (uint32_t x = 0; x < w; ++x) {
+					uint32_t t = sx[x] + ry;
+					uint8_t b = src[t / 2u];
+					out[x] = pal[(t & 1u) ? b >> 4 : b & 15u];
+				}
+			}
+		}
+		return true;
+	}
+	uint32_t mul = tiled ? bpp2 / 2u : 1u; /* tiled places are in texels */
+	for (uint32_t y = 0; y < h; ++y) {
+		uint32_t *out = rgba + y * w, ry = sy[y];
+		for (uint32_t x = 0; x < w; ++x) {
+			const uint8_t *q = src + (size_t)(sx[x] + ry) * mul;
+			switch (base) {
+			case 0x0C000000u:
+				out[x] = rgba_from(q[0], q[1], q[2], q[3], swizzle);
+				break;
+			case 0x05000000u: {
+				uint32_t v = le16h(q);
+				uint32_t r = (v >> 11) * 255u / 31u, g = ((v >> 5) & 63u) * 255u / 63u, b = (v & 31u) * 255u / 31u;
+				out[x] = (swizzle & 1u) ? (b | g << 8 | r << 16 | 0xFF000000u) : (r | g << 8 | b << 16 | 0xFF000000u);
+				break;
+			}
+			case 0x01000000u: {
+				uint32_t v = le16h(q);
+				out[x] = rgba_from((v & 15u) * 17u, ((v >> 4) & 15u) * 17u, ((v >> 8) & 15u) * 17u, (v >> 12) * 17u, swizzle);
+				break;
+			}
+			default: { /* U8 */
+				uint32_t v = q[0];
+				out[x] = swizzle == 0x1 ? 0x00FFFFFFu | v << 24 : v * 0x00010101u | 0xFF000000u;
+				break;
+			}
+			}
+		}
+	}
+	return true;
+}
+
 bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *rgba)
 {
 	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
@@ -789,9 +998,32 @@ bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *
 			return true;
 		}
 	}
-	for (uint32_t y = 0; y < h; ++y)
-		for (uint32_t x = 0; x < w; ++x)
-			rgba[y * w + x] = texel(tex, palette, x, y);
+	/* the fast decode, checked against texel() on the first textures (any texel different: texel() from then on) */
+	static int fast_state; /* 0 checking, 1 trusted, -1 off */
+	static unsigned fast_checked;
+	if (fast_state >= 0 && w <= 4096u && h <= 4096u) {
+		if (fast_state == 1)
+			return decode_fast(tex, palette, rgba) || (decode_slow(tex, palette, rgba), true);
+		if (decode_fast(tex, palette, rgba)) {
+			uint32_t bad = 0, at = 0;
+			for (uint32_t y = 0; y < h; ++y)
+				for (uint32_t x = 0; x < w; ++x)
+					if (rgba[y * w + x] != texel(tex, palette, x, y) && !bad++)
+						at = y * w + x;
+			if (bad) {
+				fast_state = -1;
+				xsdk_log_write("gow: texture decode check: format %08X %ux%u flags %X: %u texels differ (first at %u): "
+					"the slow decode from now on", (unsigned)tex[1], (unsigned)w, (unsigned)h, (unsigned)(tex[3] >> 16),
+					(unsigned)bad, (unsigned)at);
+				decode_slow(tex, palette, rgba);
+			} else if (++fast_checked >= 24u) {
+				fast_state = 1;
+				xsdk_log_write("gow: texture decode check: %u textures alike: the fast decode from now on", fast_checked);
+			}
+			return true;
+		}
+	}
+	decode_slow(tex, palette, rgba);
 	return true;
 }
 
@@ -2197,6 +2429,86 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 		return true;
 	}
 	return false;
+}
+
+/* ---- diagnostics: the small 2D pieces of the HUD (to find the Vita's touch prompts) ----
+ * With uidump.txt beside the XEX: each new small draw (under 96 indices, a box under 96 pixels) is said once in the
+ * log (indices, box, colour, uv, texture) and its texture written as ui_<hash>_<w>x<h>.tga (straight RGBA). */
+static void ui_dump(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count, const float *mp,
+	const float ucol[4])
+{
+	static int on = -1;
+	static uint32_t seen[1024][2];
+	static unsigned nseen, files;
+	if (on < 0) {
+		FILE *f = fopen("uidump.txt", "rb");
+		on = f != 0;
+		if (f)
+			fclose(f);
+		if (on)
+			xsdk_log_write("vita: GXM: uidump.txt found: the HUD's small pieces said in the log and written out");
+	}
+	if (!on || count > 4096u || nseen >= 1024u)
+		return;
+	GxmSoftState *s = d->s;
+	bool u32 = index_type == 0x01000000u;
+	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f, lu = 1e9f, lv = 1e9f, hu = -1e9f, hv = -1e9f;
+	for (uint32_t i = 0; i < count; ++i) {
+		Vtx t;
+		uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+		if (!vertex(d, vp, ix, mp, ucol, &t))
+			return;
+		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
+		lu = fminf(lu, t.u); hu = fmaxf(hu, t.u); lv = fminf(lv, t.v); hv = fmaxf(hv, t.v);
+		/* a large draw: on only while its first vertices stay in the bottom-left corner */
+		if (count > 96u && i == 11u && !(lx >= 0.f && hx < (float)d->s->target_width * 0.3f &&
+			ly > (float)d->s->target_height * 0.6f))
+			return;
+	}
+	/* small pieces anywhere; in the bottom-left corner (the Vita's touch prompts) any size and count */
+	bool corner = lx >= 0.f && hx < (float)s->target_width * 0.3f && ly > (float)s->target_height * 0.6f &&
+		hy <= (float)s->target_height;
+	if (!corner && !(count <= 96u && hx - lx < 96.f && hy - ly < 96.f && hx - lx > 3.f && hy - ly > 3.f))
+		return;
+	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
+	uint32_t hash = d->fp.textured ? gxm_soft_texture_hash(s->textures[0], s->texture_palette[0]) : 0u;
+	for (unsigned k = 0; k < nseen; ++k)
+		if (seen[k][0] == hash && seen[k][1] == count)
+			return;
+	seen[nseen][0] = hash;
+	seen[nseen][1] = count;
+	++nseen;
+	xsdk_log_write("vita: GXM: ui piece%s %u indices, %.0fx%.0f at %.0f,%.0f, colour %.2f %.2f %.2f %.2f, model %d skinned %d, "
+		"texture %08x %ux%u uv %.3f,%.3f-%.3f,%.3f", corner ? " (corner)" : "", (unsigned)count, hx - lx, hy - ly, lx, ly, ucol[0], ucol[1], ucol[2],
+		ucol[3], d->vp.model, d->vp.skinned, (unsigned)hash, (unsigned)tw, (unsigned)th, lu, lv, hu, hv);
+	if (!hash || tw <= 8u || th <= 8u || tw > 512u || th > 512u || files >= 200u)
+		return;
+	bool written = false;
+	for (unsigned k = 0; k + 1u < nseen; ++k)
+		written |= seen[k][0] == hash;
+	if (written)
+		return;
+	uint32_t *rgba = malloc((size_t)tw * th * 4u);
+	if (!rgba)
+		return;
+	if (gxm_soft_decode_texture(s->textures[0], s->texture_palette[0], rgba)) {
+		char name[64];
+		snprintf(name, sizeof name, "ui_%08x_%ux%u.tga", (unsigned)hash, (unsigned)tw, (unsigned)th);
+		FILE *f = fopen(name, "wb");
+		if (f) {
+			uint8_t head[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, (uint8_t)tw, (uint8_t)(tw >> 8), (uint8_t)th,
+				(uint8_t)(th >> 8), 32, 0x28};
+			fwrite(head, 1, sizeof head, f);
+			for (uint32_t i = 0; i < tw * th; ++i) {
+				uint32_t p = rgba[i];
+				uint8_t px[4] = {(uint8_t)(p >> 16), (uint8_t)(p >> 8), (uint8_t)p, (uint8_t)(p >> 24)};
+				fwrite(px, 1, 4, f);
+			}
+			fclose(f);
+			++files;
+		}
+	}
+	free(rgba);
 }
 
 /* the triangles of a draw, for the rows of d->band; the vertices are already transformed (the cache), so the threads
@@ -3848,7 +4160,45 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 			hp[i] = host_ok ? G(first) : 0;
 		}
 		const uint32_t ow = out_stride / 4u;
-		for (uint32_t v = 0; v < need && !direct; ++v) {
+		/* the common case on its own: every attribute straight from host memory and a whole number of 8-byte pairs a
+		 * vertex, the row put together in words and stored two words at a time (the general loop below, a memcpy of a
+		 * size known only at run time per attribute and a 4-byte store per word, took ~8 ms a frame in GoW II's fights) */
+		bool fast_done = false;
+		if (!direct && host_ok && !(ow & 1u) && ow <= 32u && !((uintptr_t)o & 7u)) {
+			uint32_t row0w[32], roww[32], strd[16];
+			memcpy(row0w, row0, out_stride);
+			for (uint32_t i = 0; i < na; ++i)
+				strd[i] = sstride[at[i].stream];
+			volatile uint64_t *o8 = (volatile uint64_t *)(uintptr_t)o;
+			for (uint32_t v = 0; v < need; ++v) {
+				for (uint32_t w = 0; w < ow; ++w)
+					roww[w] = row0w[w];
+				uint8_t *rb = (uint8_t *)roww;
+				for (uint32_t i = 0; i < na; ++i) {
+					const uint8_t *q = hp[i] + (size_t)v * strd[i];
+					uint8_t *dd = rb + at[i].slot;
+					switch (nbs[i]) {
+					case 4: memcpy(dd, q, 4); break;
+					case 8: memcpy(dd, q, 8); break;
+					case 12: memcpy(dd, q, 12); break;
+					case 16: memcpy(dd, q, 16); break;
+					case 2: memcpy(dd, q, 2); break;
+					case 6: memcpy(dd, q, 6); break;
+					default: memcpy(dd, q, nbs[i]); break;
+					}
+				}
+				for (uint32_t w = 0; w < ow; w += 2u) {
+#if defined(__BIG_ENDIAN__)
+					o8[w / 2u] = (uint64_t)GOW_LE32(roww[w]) << 32 | GOW_LE32(roww[w + 1u]);
+#else
+					o8[w / 2u] = (uint64_t)GOW_LE32(roww[w + 1u]) << 32 | GOW_LE32(roww[w]);
+#endif
+				}
+				o8 += ow / 2u;
+			}
+			fast_done = true;
+		}
+		for (uint32_t v = 0; v < need && !direct && !fast_done; ++v) {
 			memcpy(tmp, row0, out_stride);
 			if (host_ok) {
 				for (uint32_t i = 0; i < na; ++i)
@@ -3939,7 +4289,7 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 }
 #endif
 
-void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count)
+static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count)
 {
 #ifdef GOW_GPU
 	TSTART(0);
@@ -4224,6 +4574,7 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 #endif
 	if (replace_button_icon(&d, vp, index_type, indices, count, mp, ucol))
 		return;
+	ui_dump(&d, vp, index_type, indices, count, mp, ucol);
 #ifdef GOW_GXM_TRACE
 	{
 		/* triangles by vertex program, per frame: where the work is */
@@ -4561,4 +4912,36 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 	}
 #endif
 #undef IDX
+}
+
+/* ---- hitches: a draw that held the Render thread over 8 ms, said with what took its time (shaders loaded or patched
+ * for a layout, textures decoded and uploaded, vertices converted); the first 60, then one in 20 ---- */
+#ifdef GOW_GPU
+void gxm_gpu_hitch_counters(uint64_t out[11]);
+#endif
+void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count)
+{
+#ifdef GOW_GPU
+	uint64_t c0[11], t0 = tns(), rb0 = g_rb_bytes;
+	gxm_gpu_hitch_counters(c0);
+#endif
+	gxm_soft_draw_body(s, primitive, index_type, indices, count);
+#ifdef GOW_GPU
+	uint64_t dt = tns() - t0;
+	if (dt > 8000000u) {
+		static unsigned n;
+		if (n++ < 60u || n % 20u == 0u) {
+			uint64_t c1[11];
+			gxm_gpu_hitch_counters(c1);
+			uint64_t rb = g_rb_bytes >= rb0 ? g_rb_bytes - rb0 : 0u;
+			xsdk_log_write("gow: hitch: a draw took %.1f ms (frame %u, %u indices, vp %08X tex %08X %ux%u): shaders %.1f ms (%u), "
+				"textures %.1f ms (%u: decode %.1f, HD %.1f, mips %.1f, upload %.1f), GPU waits %.1f ms, pool %.1f ms, lock %.1f ms, vertices converted %u KB", (double)dt / 1e6, (unsigned)gxm_gpu_frame(), (unsigned)count,
+				s->vertex_program ? (unsigned)RD32(s->vertex_program) : 0u, (unsigned)s->textures[0][0],
+				(unsigned)(s->textures[0][2] & 0xFFFFu), (unsigned)(s->textures[0][2] >> 16), (double)(c1[0] - c0[0]) / 1e6,
+				(unsigned)(c1[1] - c0[1]), (double)(c1[2] - c0[2]) / 1e6, (unsigned)(c1[3] - c0[3]), (double)(c1[4] - c0[4]) / 1e6,
+				(double)(c1[5] - c0[5]) / 1e6, (double)(c1[6] - c0[6]) / 1e6, (double)(c1[7] - c0[7]) / 1e6,
+				(double)(c1[8] - c0[8]) / 1e6, (double)(c1[9] - c0[9]) / 1e6, (double)(c1[10] - c0[10]) / 1e6, (unsigned)(rb / 1024u));
+		}
+	}
+#endif
 }
