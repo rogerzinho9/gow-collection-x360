@@ -325,6 +325,43 @@ static uint32_t evict_older_than(uint32_t age)
 	return n;
 }
 
+/* a slice of the textures and buffers each frame: when the pool is getting full, those not drawn for two seconds let
+ * go a few at a time, so that it seldom fills in play (filling made one long stall of 100-200 ms) */
+static void pool_trim_step(void)
+{
+	static uint32_t cursor, free_bytes, counted;
+	if (g_frame - counted >= 8u || !counted) {
+		uint64_t f = 0;
+		for (int i = 0; i < g_free_n; ++i)
+			f += g_free[i].size;
+		free_bytes = (uint32_t)f;
+		counted = g_frame;
+	}
+	if (free_bytes >= g_pool_bytes / 4u || g_frame < 60u)
+		return;
+	enum { SLICE = 256 };
+	const uint32_t age = 60u, ntex = TEX_SETS * TEX_WAYS, nall = ntex + BUF_SETS * BUF_WAYS;
+	for (int k = 0; k < SLICE; ++k, cursor = (cursor + 1u) % nall) {
+		if (cursor < ntex) {
+			GpuTex *t = &g_tex[cursor / TEX_WAYS][cursor % TEX_WAYS];
+			if (t->live && t->used + age <= g_frame) {
+				pool_release(t->off, t->size);
+				t->live = false;
+				free_bytes += t->size;
+			}
+		} else {
+			uint32_t j = cursor - ntex;
+			GxmGpuBuf *b = &g_buf[j / BUF_WAYS][j % BUF_WAYS];
+			if (b->live && b->used + age <= g_frame) {
+				uint32_t sz = (b->bytes + PAGE - 1u) & ~(PAGE - 1u);
+				pool_release(b->gpu - g_pool_gpu, sz);
+				b->live = false;
+				free_bytes += sz;
+			}
+		}
+	}
+}
+
 /* pool memory, making room as textures do; false: none even after waiting for the GPU */
 static bool pool_get_slow(uint32_t bytes, uint32_t *off);
 static bool pool_get(uint32_t bytes, uint32_t *off)
@@ -341,11 +378,13 @@ static bool pool_get_slow(uint32_t bytes, uint32_t *off)
 	bool got = false;
 	if (!got) {
 		/* first what hasn't been drawn for ~3 seconds, all at once; then the same for a second */
-		uint32_t n = evict_older_than(90u);
-		got = pool_alloc(bytes, off);
-		if (!got)
-			n += evict_older_than(30u);
-		got = got || pool_alloc(bytes, off);
+		/* (one pass each: letting go one at a time scanned every texture for each, 100-200 ms in a fight) */
+		static const uint32_t ages[] = {90u, 30u, 10u, REUSE_FRAMES + 1u};
+		uint32_t n = 0;
+		for (unsigned a = 0; a < sizeof ages / sizeof ages[0] && !got; ++a) {
+			n += evict_older_than(ages[a]);
+			got = pool_alloc(bytes, off);
+		}
 		static unsigned said;
 		if (n && said++ < 20u)
 			xsdk_log_write("gow: GPU: pool full for %u bytes: %u textures and buffers not drawn lately let go (%s)",
@@ -991,7 +1030,7 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 	}
 	/* 48 MB first: 32 filled in fights (each time a stall of 100-400 ms). 64 with the rest once left the console short,
 	 * before the game's memory got RAM only when touched (~200 MB stay free in play now) */
-	static const uint32_t pools[] = {48u << 20, 40u << 20, 32u << 20, 24u << 20, 16u << 20};
+	static const uint32_t pools[] = {64u << 20, 56u << 20, 48u << 20, 40u << 20, 32u << 20, 24u << 20, 16u << 20};
 	for (unsigned i = 0; i < sizeof pools / sizeof pools[0] && !g_pool; ++i) {
 		g_pool = xsdk_gpu_alloc(pools[i]);
 		g_pool_bytes = g_pool ? pools[i] : 0;
@@ -1616,6 +1655,7 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 	g_ns_present += now_ns() - p0;
 	g_cur = 0;
 	state_reset();
+	pool_trim_step();
 	++g_frame;
 	{
 		static uint64_t last;

@@ -39,9 +39,9 @@ def BONES(name, game, constraint):
 # the skinned skeleton's world and skin matrices (both games, three copies): native (VMX), checked against the original
 # first; where it can't (rows not aligned, no VMX) the original runs on
 def SKIN(name, variant, constraint):
-    return ("{ static __thread int in_hook; if (!in_hook) { int m = gow_skin_mode(); if (m == 0) { in_hook = 1; "
+    return ("{ static __thread int in_hook; if (!in_hook) { int m = gow_skin_mode(%d); if (m == 0) { in_hook = 1; "
             "gow_skin_verify(c, %d, %s, %s); in_hook = 0; return; } if (m == 1 && gow_skin(c, %d, %s)) return; } }"
-            % (variant, name, constraint, variant, constraint))
+            % (variant, variant, name, constraint, variant, constraint))
 HOOKS = {
     "gow1_81141af4": DO_FRAME, "gow1_8114c1a8": SKIP_DECODE,
     "gow1_8110e65c": MATMUL, "gow2_8113d2b4": MATMUL,
@@ -53,9 +53,11 @@ HOOKS = {
     "gow2_811095a8": SKIN("gow2_811095a8", 0, "gow2_81107e8c"),
     "gow1_810d761a": SKIN("gow1_810d761a", 1, "gow1_810d5f3c"),
     "gow1_810d80e2": SKIN("gow1_810d80e2", 2, "gow1_810d5f3c"),
+    "gow2_811090a0": SKIN("gow2_811090a0", 3, "gow2_81107e8c"),
+    "gow1_810d7112": SKIN("gow1_810d7112", 4, "gow1_810d5f3c"),
     "fn_820066cc": NULL_STR,  # (libc, both games)
 }
-DECLS = "extern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\nextern int gow_strip_mode(void);\nextern void gow_strip_build(Cpu *c);\nextern void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c));\nvoid gow1_810b31ce(Cpu *c);\nvoid gow2_810e2eac(Cpu *c);\nextern int gow_bones_mode(void);\nextern void gow_bones(Cpu *c, int game, void (*constraint)(Cpu *c));\nextern void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow1_810d69ee(Cpu *c);\nvoid gow1_810d5f3c(Cpu *c);\nvoid gow2_8110897c(Cpu *c);\nvoid gow2_81107e8c(Cpu *c);\nextern int gow_skin_mode(void);\nextern int gow_skin(Cpu *c, int v, void (*constraint)(Cpu *c));\nextern void gow_skin_verify(Cpu *c, int v, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow2_811095a8(Cpu *c);\nvoid gow1_810d761a(Cpu *c);\nvoid gow1_810d80e2(Cpu *c);\n"
+DECLS = "extern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\nextern int gow_strip_mode(void);\nextern void gow_strip_build(Cpu *c);\nextern void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c));\nvoid gow1_810b31ce(Cpu *c);\nvoid gow2_810e2eac(Cpu *c);\nextern int gow_bones_mode(void);\nextern void gow_bones(Cpu *c, int game, void (*constraint)(Cpu *c));\nextern void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow1_810d69ee(Cpu *c);\nvoid gow1_810d5f3c(Cpu *c);\nvoid gow2_8110897c(Cpu *c);\nvoid gow2_81107e8c(Cpu *c);\nextern int gow_skin_mode(int v);\nextern int gow_skin(Cpu *c, int v, void (*constraint)(Cpu *c));\nextern void gow_skin_verify(Cpu *c, int v, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow2_811095a8(Cpu *c);\nvoid gow1_810d761a(Cpu *c);\nvoid gow1_810d80e2(Cpu *c);\nvoid gow2_811090a0(Cpu *c);\nvoid gow1_810d7112(Cpu *c);\n"
 HEAD = re.compile(r"^((?:__attribute__\(\(\w+\(\"\w+\"\)\)\) )?void (\w+)\(Cpu \*c\) \{\n)", re.M)
 
 
