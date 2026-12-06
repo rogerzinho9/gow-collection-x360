@@ -3083,7 +3083,22 @@ static uint32_t guest_hash(uint32_t a, uint32_t n, uint32_t h)
 		/* the words as they lie (no byte swap: only equality matters), four chains at once: one multiply after
 		 * another, each waiting for the last, was most of the draw path's checks (~6 ms a frame in fights) */
 		uint32_t m = step / 4u, nw = n / 4u, i = 0, h0 = h, h1 = h ^ 0x9E3779B9u, h2 = h ^ 0x85EBCA6Bu, h3 = h ^ 0xC2B2AE35u;
+		/* (the same words in the same order, a cache line at a time with the line 512 bytes ahead fetched: the
+		 * buffers the game rewrites each frame are hashed whole at every draw, ~2-4 ms a frame in fights, most of it
+		 * waiting on memory) */
+		if (m == 1u)
+			for (; i + 32u <= nw; i += 32u) {
+				__builtin_prefetch(w + i + 128u);
+				for (uint32_t k = i; k < i + 32u; k += 4u) {
+					h0 = (h0 ^ w[k]) * 16777619u;
+					h1 = (h1 ^ w[k + 1u]) * 16777619u;
+					h2 = (h2 ^ w[k + 2u]) * 16777619u;
+					h3 = (h3 ^ w[k + 3u]) * 16777619u;
+				}
+			}
 		for (; i + 3u * m < nw; i += 4u * m) {
+			if (m > 1u)
+				__builtin_prefetch(w + i + 16u * m);
 			h0 = (h0 ^ w[i]) * 16777619u;
 			h1 = (h1 ^ w[i + m]) * 16777619u;
 			h2 = (h2 ^ w[i + 2u * m]) * 16777619u;

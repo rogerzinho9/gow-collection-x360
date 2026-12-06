@@ -5,10 +5,18 @@
  * sounds) is decoded (third_party/libatrac9), resampled to the system's rate and added, through its patches' volume
  * matrices, into the master bus, which sceNgsVoiceGetStateData hands the game to send to sceAudioOutOutput. Voices
  * move through their four buffers (loops, next buffer) and call the game back as on the Vita (buffer swapped or
- * looped, end of data, voice finished). The buses' own effects (reverb, compressor, filters, envelopes) are not
- * applied. */
+ * looped, end of data, voice finished).
+ *
+ * The mix follows the game's routing: each voice's grain goes through its own modules (envelope, with its release
+ * after a key off; distortion's dry gain; equalizer and filter biquads), then through each patch out of it, with that
+ * patch's matrix, into the bus the patch names (reverb, compressor, master). The buses run once a grain, each after
+ * every bus feeding it: the compressor compresses, the side chain passes through, the reverb bus runs a room from the game's I3DL2
+ * parameters, the master goes through a look-ahead limiter. Until 2026-12 every patch of a voice went straight to the
+ * master: reverb sends played as a second dry copy (sounds jumping by up to 6 dB from area to area), the envelopes'
+ * fades were skipped and a key off cut a sound dead. The stages follow nativ's NGS (runtime/audio/ngs.c). */
 #include "vita_runtime.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <string.h>
 
@@ -47,6 +55,18 @@ typedef struct {
 	int pl_channels;
 	bool pl_adpcm;
 	int32_t hist[2][2];
+	/* the modules after the player (voice_stages): those the game bypassed, the envelope's place (point, ms into the
+	 * segment, level) and its release after a key off, each biquad's delays per channel (the equalizer's four, the
+	 * filter's) */
+	uint8_t bypass[NGS_MODULES];
+	bool releasing, released_out;
+	int env_pt;
+	float env_ms, env_level, rel_from, rel_ms;
+	float bq[5][2][2];
+	/* a bus (master, reverb, compressor, side chain): what reaches it this grain, a reverb's room, the limiter */
+	float *acc;
+	struct Reverb *rv;
+	float lim_red;
 } Voice;
 
 typedef struct {
@@ -62,10 +82,12 @@ static unsigned g_rack_count;
 static uint32_t g_defs[8];
 #define MAX_PATCHES 1024
 static struct {
-	uint32_t h, src; /* the patch block (setup, then the matrix at +0x14), its source voice */
+	uint32_t h, src, dst, input; /* the patch block (setup, then the matrix at +0x14), its source and destination */
 } g_patches[MAX_PATCHES];
+static uint32_t g_routing_gen; /* bumped when patches or voices change: the routes are rebuilt (routes_build) */
 static uint32_t g_granularity = 512;
-static float g_mix[2 * 1024]; /* the master bus, the last grain */
+static float g_mix[2 * 1024]; /* the master bus, the last grain, limited */
+#define NGS_RATE 48000.f
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint32_t zalloc(uint32_t size)
@@ -168,7 +190,10 @@ static void h_rack_init(Cpu *c)
 		for (uint32_t k = 0; k < 8; ++k)
 			if (g_defs[k] && g_defs[k] == RD32(desc))
 				v->kind = k;
+		if (v->kind <= 3u)
+			v->acc = calloc(2 * 1024, sizeof(float));
 	}
+	g_routing_gen++;
 	pthread_mutex_unlock(&g_lock);
 	WR32(out, handle);
 	RET(NGS_OK);
@@ -299,6 +324,10 @@ static void h_voice_play(Cpu *c)
 	if (v) {
 		v->playing = true;
 		v->paused = v->key_off = false;
+		v->releasing = v->released_out = false;
+		v->env_pt = 0;
+		v->env_ms = v->env_level = 0.f;
+		memset(v->bq, 0, sizeof v->bq);
 		at9_start(v);
 		player_start(v);
 		/* each kind of voice the game plays, once: what its modules hold */
@@ -401,18 +430,27 @@ static void h_voice_stop(Cpu *c)
 	pthread_mutex_lock(&g_lock);
 	Voice *v = voice(A0);
 	if (v)
-		v->playing = v->paused = v->key_off = false;
+		v->playing = v->paused = v->key_off = v->releasing = false;
 	pthread_mutex_unlock(&g_lock);
 	RET(NGS_OK);
 }
 
 /* the game keeps the voice taken until its finished callback comes (gow2 0x8116ad00..0x8116ad7a, callback 0x8116ced0);
  * without it every sound stopped this way kept its voice, until none was left (SCREAM's "Could not allocate voice") */
+static int stage_module(const Voice *v, uint32_t id);
+#define ENV_ID 0x5CE3u
 static void h_voice_key_off(Cpu *c)
 {
 	pthread_mutex_lock(&g_lock);
 	Voice *v = voice(A0);
-	if (v)
+	/* with an envelope the voice plays on through its release and finishes when that has run out (voice_stages) */
+	if (v && v->playing && !v->paused && v->kind >= 4u && stage_module(v, ENV_ID) >= 0) {
+		if (!v->releasing) {
+			v->releasing = true;
+			v->rel_ms = 0.f;
+			v->rel_from = v->env_level;
+		}
+	} else if (v)
 		v->key_off = true;
 	pthread_mutex_unlock(&g_lock);
 	RET(v ? NGS_OK : NGS_ERROR_INVALID_ARG);
@@ -455,14 +493,7 @@ static void h_voice_state(Cpu *c)
 	if (v && v->kind == 0u && p) {
 		uint32_t n = A3 / 4u < g_granularity ? A3 / 4u : g_granularity;
 		for (uint32_t i = 0; i < n * 2u; ++i) {
-			/* a soft limiter above 0.75 (the game's compressor bus isn't applied: loud fights clipped) */
-			float x = g_mix[i], ax = x < 0.f ? -x : x;
-			if (ax > 0.75f) {
-				float over = ax - 0.75f;
-				ax = 0.75f + over / (1.f + over * 4.f);
-				x = x < 0.f ? -ax : ax;
-			}
-			float f = x * 32767.f;
+			float f = g_mix[i] * 32767.f; /* (limited in h_system_update) */
 			int32_t s16 = f > 32767.f ? 32767 : f < -32768.f ? -32768 : (int32_t)f;
 			WR16(A2 + i * 2u, (uint16_t)s16);
 		}
@@ -490,7 +521,7 @@ static void h_voice_info(Cpu *c)
 		return;
 	}
 	/* available 1, active 2, paused 0x20, key off 0x40: with any of 0x70 the game kills the voice instead of a key off */
-	WR32(A1, v->playing ? 2u | (v->paused ? 0x20u : 0u) | (v->key_off ? 0x40u : 0u) : 1u);
+	WR32(A1, v->playing ? 2u | (v->paused ? 0x20u : 0u) | (v->key_off || v->releasing ? 0x40u : 0u) : 1u);
 	WR32(A1 + 4, NGS_MODULES);
 	WR32(A1 + 8, 1);
 	WR32(A1 + 12, 1);
@@ -510,6 +541,8 @@ static void h_rack_release(Cpu *c)
 		for (uint32_t k = fv; k < fv + n && k < g_voice_count; ++k) {
 			if (g_voices[k].at9)
 				Atrac9ReleaseHandle(g_voices[k].at9);
+			free(g_voices[k].acc);
+			free(g_voices[k].rv);
 			gow_guest_free(g_voices[k].handle, 0x20);
 			gow_guest_free(g_voices[k].params, NGS_MODULES * NGS_PARAM_BYTES);
 		}
@@ -522,6 +555,7 @@ static void h_rack_release(Cpu *c)
 		}
 		memmove(&g_racks[i], &g_racks[i + 1], (g_rack_count - i - 1u) * sizeof g_racks[0]);
 		--g_rack_count;
+		g_routing_gen++;
 		break;
 	}
 	pthread_mutex_unlock(&g_lock);
@@ -535,6 +569,7 @@ static void h_patch_remove(Cpu *c)
 	for (unsigned i = 0; i < MAX_PATCHES; ++i)
 		if (g_patches[i].h == A0)
 			g_patches[i].h = 0;
+	g_routing_gen++;
 	pthread_mutex_unlock(&g_lock);
 	gow_guest_free(A0, 0x28);
 	RET(NGS_OK);
@@ -558,8 +593,11 @@ static void h_patch_create(Cpu *c)
 		if (!g_patches[i].h) {
 			g_patches[i].h = h;
 			g_patches[i].src = RD32(A0);
+			g_patches[i].dst = RD32(A0 + 0xC);
+			g_patches[i].input = RD32(A0 + 0x10);
 			break;
 		}
+	g_routing_gen++;
 	pthread_mutex_unlock(&g_lock);
 	WR32(A1, h);
 	RET(NGS_OK);
@@ -667,8 +705,8 @@ static bool at9_decode(Voice *v, uint32_t p, uint32_t module)
 	return false;
 }
 
-/* one grain of an ATRAC9 voice, through its patches into the master bus */
-static void at9_render(Voice *v)
+/* one grain of an ATRAC9 voice into out (stereo) */
+static void at9_render(Voice *v, float *out)
 {
 	uint32_t module = 0, p = at9_params(v, &module);
 	if (!p || !v->at9_config)
@@ -682,22 +720,6 @@ static void at9_render(Voice *v)
 	if (!(scalar > 0.01f && scalar < 16.f))
 		scalar = 1.f;
 	uint32_t step = (uint32_t)(freq * scalar / 48000.f * 65536.f);
-	/* the patches out of this voice: their matrices, summed (left out to L, R; right out to L, R) */
-	float ml = 0, mr = 0, cl = 0, cr = 0;
-	for (unsigned i = 0; i < MAX_PATCHES; ++i)
-		if (g_patches[i].h && g_patches[i].src == v->handle) {
-			float m[4];
-			for (int k = 0; k < 4; ++k) {
-				uint32_t w = RD32(g_patches[i].h + 0x14 + 4u * (uint32_t)k);
-				memcpy(&m[k], &w, 4);
-				if (!(m[k] >= -4.f && m[k] <= 4.f))
-					m[k] = 0.f;
-			}
-			ml += m[0];
-			mr += m[1];
-			cl += m[2];
-			cr += m[3];
-		}
 	for (uint32_t i = 0; i < g_granularity; ++i) {
 		while (v->pcm_pos >= v->pcm_n) {
 			if (!at9_decode(v, p, module)) {
@@ -708,8 +730,8 @@ static void at9_render(Voice *v)
 		}
 		const int16_t *s = v->pcm + v->pcm_pos * v->at9_channels;
 		float l = (float)s[0] * (1.f / 32768.f), r = v->at9_channels > 1 ? (float)s[1] * (1.f / 32768.f) : l;
-		g_mix[2u * i] += l * ml + r * cl;
-		g_mix[2u * i + 1u] += l * mr + r * cr;
+		out[2u * i] = l;
+		out[2u * i + 1u] = r;
 		v->phase += step;
 		v->pcm_pos += (int)(v->phase >> 16);
 		v->phase &= 0xFFFFu;
@@ -791,28 +813,13 @@ static bool player_decode(Voice *v, uint32_t p, uint32_t module)
 	return false;
 }
 
-/* the patches out of a voice, their matrices summed: left out to L, R; right out to L, R */
-static void voice_gains(const Voice *v, float g[4])
-{
-	g[0] = g[1] = g[2] = g[3] = 0.f;
-	for (unsigned i = 0; i < MAX_PATCHES; ++i)
-		if (g_patches[i].h && g_patches[i].src == v->handle)
-			for (int k = 0; k < 4; ++k) {
-				float m;
-				uint32_t w = RD32(g_patches[i].h + 0x14 + 4u * (uint32_t)k);
-				memcpy(&m, &w, 4);
-				if (m >= -4.f && m <= 4.f)
-					g[k] += m;
-			}
-}
-
-/* one grain of a PCM player voice */
-static void player_render(Voice *v)
+/* one grain of a PCM player voice into out (stereo) */
+static void player_render(Voice *v, float *out)
 {
 	uint32_t module = 0, p = player_params(v, &module);
 	if (!p)
 		return;
-	float freq, scalar, g[4];
+	float freq, scalar;
 	uint32_t fb = RD32(p + 56), sb = RD32(p + 60);
 	memcpy(&freq, &fb, 4);
 	memcpy(&scalar, &sb, 4);
@@ -821,7 +828,6 @@ static void player_render(Voice *v)
 	if (!(scalar > 0.01f && scalar < 16.f))
 		scalar = 1.f;
 	uint32_t step = (uint32_t)(freq * scalar / 48000.f * 65536.f);
-	voice_gains(v, g);
 	int ch = v->pl_channels;
 	for (uint32_t i = 0; i < g_granularity; ++i) {
 		while (v->pcm_pos >= v->pcm_n) {
@@ -833,8 +839,8 @@ static void player_render(Voice *v)
 		}
 		const int16_t *smp = v->pcm + v->pcm_pos * ch;
 		float l = (float)smp[0] * (1.f / 32768.f), r = ch > 1 ? (float)smp[1] * (1.f / 32768.f) : l;
-		g_mix[2u * i] += l * g[0] + r * g[2];
-		g_mix[2u * i + 1u] += l * g[1] + r * g[3];
+		out[2u * i] = l;
+		out[2u * i + 1u] = r;
 		v->phase += step;
 		v->pcm_pos += (int)(v->phase >> 16);
 		v->phase &= 0xFFFFu;
@@ -843,26 +849,586 @@ static void player_render(Voice *v)
 	v->total_samples += (int32_t)g_granularity;
 }
 
-/* sceNgsSystemUpdate(system): one grain of every playing voice, then their callbacks */
+/* ---- the voices' modules after the player (layouts as Vita3K's headers give them):
+ *   envelope {desc; 4 x {u32 ms to the next point, f32 amplitude, u32 curve (0 linear, 1 curved)}; u32 release ms;
+ *             u32 points; u32 loop start; s32 loop end (-1 none)}
+ *   distortion {desc; f32 a, b, clip, gate, wet gain, dry gain}
+ *   equalizer {desc; 4 x {u32 mode, f32 frequency, f32 resonance, f32 gain}}, filter {desc; one of them} */
+#define DIST_ID 0x5CE2u
+#define EQ_ID 0x5CECu
+#define FILT_ID 0x5CE4u
+#define REVERB_ID 0x5CE7u
+
+static float rdf(uint32_t a)
+{
+	uint32_t w = RD32(a);
+	float f;
+	memcpy(&f, &w, 4);
+	return f;
+}
+
+/* the module carrying parameter block `id` (its low half), not bypassed; -1 if none */
+static int stage_module(const Voice *v, uint32_t id)
+{
+	for (uint32_t m = 1; m < NGS_MODULES; ++m)
+		if ((RD32(v->params + m * NGS_PARAM_BYTES) & 0xFFFFu) == id && !v->bypass[m])
+			return (int)m;
+	return -1;
+}
+
+/* sceNgsVoiceBypassModule(voice, module, flag) */
+static void h_voice_bypass(Cpu *c)
+{
+	pthread_mutex_lock(&g_lock);
+	Voice *v = voice(A0);
+	if (v && A1 < NGS_MODULES)
+		v->bypass[A1] = A2 != 0u;
+	pthread_mutex_unlock(&g_lock);
+	RET(v ? NGS_OK : NGS_ERROR_INVALID_ARG);
+}
+
+static float curve(float t, uint32_t type)
+{
+	return type == 1u ? 0.5f - 0.5f * cosf(3.14159265f * t) : t; /* curved: an S ease */
+}
+
+/* the envelope's level after `ms` more milliseconds; its release once keyed off */
+static float env_advance(Voice *v, uint32_t pp, float ms)
+{
+	uint32_t n = RD32(pp + 8 + 52);
+	n = n < 1u ? 1u : n > 4u ? 4u : n;
+	int32_t loop_start = (int32_t)RD32(pp + 8 + 56), loop_end = (int32_t)RD32(pp + 8 + 60);
+#define EP_MS(i) RD32(pp + 8u + 12u * (uint32_t)(i))
+#define EP_AMP(i) rdf(pp + 8u + 12u * (uint32_t)(i) + 4u)
+#define EP_CURVE(i) RD32(pp + 8u + 12u * (uint32_t)(i) + 8u)
+	if (v->releasing) {
+		float rel = (float)RD32(pp + 8 + 48);
+		v->rel_ms += ms;
+		if (!(rel > 0.f) || v->rel_ms >= rel) {
+			v->released_out = true;
+			return v->env_level = 0.f;
+		}
+		return v->env_level = v->rel_from * (1.f - curve(v->rel_ms / rel, EP_CURVE(n - 1u)));
+	}
+	v->env_ms += ms;
+	for (int guard = 0; guard < 8; ++guard) {
+		int i = v->env_pt;
+		if (i >= (int)n - 1) { /* the last point: hold, or loop back */
+			if (loop_end >= 0 && loop_start >= 0 && loop_start < loop_end && loop_end < (int)n) {
+				v->env_pt = loop_start;
+				continue;
+			}
+			return v->env_level = EP_AMP(n - 1u);
+		}
+		float seg = (float)EP_MS(i);
+		if (v->env_ms < seg)
+			return v->env_level = EP_AMP(i) + (EP_AMP(i + 1) - EP_AMP(i)) * curve(v->env_ms / seg, EP_CURVE(i));
+		v->env_ms -= seg;
+		v->env_pt = i + 1;
+		if (loop_end >= 0 && v->env_pt > loop_end && loop_start >= 0 && loop_start < loop_end)
+			v->env_pt = loop_start;
+	}
+	return v->env_level = EP_AMP(v->env_pt < (int)n ? v->env_pt : (int)n - 1);
+#undef EP_MS
+#undef EP_AMP
+#undef EP_CURVE
+}
+
+typedef struct {
+	float b0, b1, b2, a1, a2;
+	bool on;
+} Biquad;
+
+/* SceNgsParamFilterMode to RBJ cookbook coefficients; resonance as Q, gain (peak, shelves) in dB. A low-pass at or
+ * above 0.45 of the rate, or a mode it can't be, is off. */
+static Biquad biquad_of(uint32_t mode, float freq, float res, float gain_db)
+{
+	Biquad q = {0};
+	const float fs = NGS_RATE;
+	if (!mode || !(freq > 0.f) || freq >= 0.49f * fs)
+		return q;
+	if ((mode == 1u || mode == 12u || mode == 9u) && freq >= 0.45f * fs)
+		return q;
+	float Q = res > 0.1f ? (res < 30.f ? res : 30.f) : 0.1f, w0 = 2.f * 3.14159265f * freq / fs, cw = cosf(w0),
+	      sw = sinf(w0), al = sw / (2.f * Q);
+	float A = powf(10.f, (gain_db > -60.f && gain_db < 60.f ? gain_db : 0.f) / 40.f);
+	float b0, b1, b2, a0, a1, a2;
+	switch (mode) {
+	case 1: case 12: b0 = (1 - cw) / 2; b1 = 1 - cw; b2 = b0; a0 = 1 + al; a1 = -2 * cw; a2 = 1 - al; break;
+	case 2: b0 = (1 + cw) / 2; b1 = -(1 + cw); b2 = b0; a0 = 1 + al; a1 = -2 * cw; a2 = 1 - al; break;
+	case 3: b0 = Q * al; b1 = 0; b2 = -Q * al; a0 = 1 + al; a1 = -2 * cw; a2 = 1 - al; break;
+	case 4: b0 = al; b1 = 0; b2 = -al; a0 = 1 + al; a1 = -2 * cw; a2 = 1 - al; break;
+	case 5: b0 = 1; b1 = -2 * cw; b2 = 1; a0 = 1 + al; a1 = -2 * cw; a2 = 1 - al; break;
+	case 6: b0 = 1 + al * A; b1 = -2 * cw; b2 = 1 - al * A; a0 = 1 + al / A; a1 = -2 * cw; a2 = 1 - al / A; break;
+	case 7: case 8: { /* high shelf, low shelf */
+		float sq = 2 * sqrtf(A) * al, sg = mode == 7u ? 1.f : -1.f;
+		b0 = A * ((A + 1) + sg * (A - 1) * cw + sq);
+		b1 = -2 * sg * A * ((A - 1) + sg * (A + 1) * cw);
+		b2 = A * ((A + 1) + sg * (A - 1) * cw - sq);
+		a0 = (A + 1) - sg * (A - 1) * cw + sq;
+		a1 = 2 * sg * ((A - 1) - sg * (A + 1) * cw);
+		a2 = (A + 1) - sg * (A - 1) * cw - sq;
+		break;
+	}
+	case 9: case 10: { /* one-pole low-pass, high-pass */
+		float k = expf(-w0);
+		a0 = 1; a1 = -k; a2 = 0; b2 = 0;
+		if (mode == 9u) { b0 = 1 - k; b1 = 0; } else { b0 = (1 + k) / 2; b1 = -(1 + k) / 2; }
+		break;
+	}
+	case 11: b0 = 1 - al; b1 = -2 * cw; b2 = 1 + al; a0 = 1 + al; a1 = -2 * cw; a2 = 1 - al; break;
+	default: return q;
+	}
+	q.b0 = b0 / a0; q.b1 = b1 / a0; q.b2 = b2 / a0; q.a1 = a1 / a0; q.a2 = a2 / a0;
+	q.on = true;
+	return q;
+}
+
+static void biquad_run(const Biquad *q, float st[2][2], float *buf, uint32_t gn)
+{
+	for (int ch = 0; ch < 2; ++ch) {
+		float z1 = st[ch][0], z2 = st[ch][1];
+		for (uint32_t f = 0; f < gn; ++f) { /* transposed direct form II */
+			float x = buf[2 * f + ch], y = q->b0 * x + z1;
+			z1 = q->b1 * x - q->a1 * y + z2;
+			z2 = q->b2 * x - q->a2 * y;
+			buf[2 * f + ch] = y;
+		}
+		st[ch][0] = fabsf(z1) < 1e-20f ? 0.f : z1; /* (no denormal tails) */
+		st[ch][1] = fabsf(z2) < 1e-20f ? 0.f : z2;
+	}
+}
+
+static void filter_stage(Voice *v, uint32_t f, int k, float *buf, uint32_t gn)
+{
+	Biquad q = biquad_of(RD32(f), rdf(f + 4), rdf(f + 8), rdf(f + 12));
+	if (q.on)
+		biquad_run(&q, v->bq[k], buf, gn);
+	else
+		memset(v->bq[k], 0, sizeof v->bq[k]);
+}
+
+static void voice_stages(Voice *v, float *buf, uint32_t gn)
+{
+	int m = stage_module(v, ENV_ID);
+	if (m >= 0) {
+		/* the level every 8 samples, a ramp between */
+		uint32_t pp = v->params + (uint32_t)m * NGS_PARAM_BYTES;
+		const float step = 8000.f / NGS_RATE;
+		float g0 = v->env_level;
+		for (uint32_t f = 0; f < gn; f += 8) {
+			float g1 = env_advance(v, pp, step), d = (g1 - g0) * 0.125f;
+			for (uint32_t k = f; k < f + 8 && k < gn; ++k) {
+				g0 += d;
+				buf[2 * k] *= g0;
+				buf[2 * k + 1] *= g0;
+			}
+			g0 = g1;
+			if (v->released_out) {
+				for (uint32_t k = f + 8; k < gn; ++k)
+					buf[2 * k] = buf[2 * k + 1] = 0.f;
+				break;
+			}
+		}
+	} else if (v->releasing)
+		v->released_out = true; /* no envelope: the release is instant */
+	if ((m = stage_module(v, DIST_ID)) >= 0) {
+		/* the distortion isn't modelled: its dry gain passes, or its wet gain when that is the louder */
+		uint32_t p = v->params + (uint32_t)m * NGS_PARAM_BYTES;
+		float wet = rdf(p + 8 + 16), dry = rdf(p + 8 + 20);
+		float g = wet == wet && wet > dry ? wet : dry;
+		if (g == g && g >= 0.f && g < 4.f && g != 1.f)
+			for (uint32_t k = 0; k < 2 * gn; ++k)
+				buf[k] *= g;
+	}
+	if ((m = stage_module(v, EQ_ID)) >= 0)
+		for (int k = 0; k < 4; ++k)
+			filter_stage(v, v->params + (uint32_t)m * NGS_PARAM_BYTES + 8u + 16u * (uint32_t)k, k, buf, gn);
+	if ((m = stage_module(v, FILT_ID)) >= 0)
+		filter_stage(v, v->params + (uint32_t)m * NGS_PARAM_BYTES + 8u, 4, buf, gn);
+}
+
+/* ---- the reverb bus: a Freeverb-style room (four damped feedback combs into two allpasses per channel, the right
+ * channel's delays offset) with early reflections, set from the game's SceNgsReverbParams (I3DL2: levels in mB, times
+ * in s): the dry send at DryMB, the late reverb at Room + Reverb normalised to its input's energy, RT60 Decay_time */
+#define RV_COMBS 4
+#define RV_ER_LEN 16384
+#define RV_ER_TAPS 12
+static const int rv_comb_len[RV_COMBS] = {1215, 1293, 1390, 1476}, rv_ap_len[2] = {605, 480}, rv_spread = 23;
+typedef struct Reverb {
+	float comb[2][RV_COMBS][1500], filt[2][RV_COMBS];
+	int ci[2][RV_COMBS];
+	float ap[2][2][640];
+	int ai[2][2];
+	float er[2][RV_ER_LEN];
+	int ei;
+	float erap[2][2][160];
+	int erai[2][2];
+} Reverb;
+typedef struct {
+	float dry, wet_in, damp, fb[RV_COMBS], er_gain;
+	int er_delay;
+} ReverbSet;
+static const int rv_er_tap[2][RV_ER_TAPS] = {{0, 89, 197, 263, 379, 461, 587, 683, 811, 947, 1103, 1289},
+	{41, 131, 229, 317, 421, 523, 641, 757, 877, 1009, 1171, 1361}};
+static const signed char rv_er_sign[2][RV_ER_TAPS] = {{1, -1, 1, 1, -1, 1, -1, -1, 1, -1, 1, -1},
+	{-1, 1, 1, -1, 1, -1, -1, 1, -1, 1, 1, -1}};
+static const int rv_er_ap[2][2] = {{142, 107}, {151, 113}};
+static float rv_er_g[2][RV_ER_TAPS];
+
+static float mb_gain(float mb)
+{
+	if (!(mb > -10000.f))
+		return 0.f;
+	return powf(10.f, (mb > 2000.f ? 2000.f : mb) / 2000.f);
+}
+
+static int reverb_module(const Voice *v)
+{
+	for (uint32_t m = 0; m < NGS_MODULES; ++m)
+		if ((RD32(v->params + m * NGS_PARAM_BYTES) & 0xFFFFu) == REVERB_ID)
+			return (int)m;
+	return -1;
+}
+
+static void reverb_settings(const Voice *v, ReverbSet *s)
+{
+	float dry_mb = -1204.1f, level_mb = -2000.f, rt60 = 1.1f, hf_ratio = 1.f, er_mb = -10000.f, er_delay = 0.f;
+	int m = reverb_module(v);
+	if (m >= 0) {
+		uint32_t p = v->params + (uint32_t)m * NGS_PARAM_BYTES;
+		float room = rdf(p + 8), decay = rdf(p + 16), ratio = rdf(p + 20), refl = rdf(p + 24), refl_delay = rdf(p + 28),
+		      reverb = rdf(p + 32), dry = rdf(p + 72);
+		if (room == room && reverb == reverb)
+			level_mb = room + reverb;
+		if (refl > 0.f) /* (no louder than the room, no later than 40 ms: no slapback) */
+			refl = 0.f;
+		if (room == room && refl == refl)
+			er_mb = room + refl;
+		if (refl_delay >= 0.f && refl_delay <= 0.3f)
+			er_delay = refl_delay < 0.04f ? refl_delay : 0.04f;
+		if (decay > 0.1f && decay < 20.f)
+			rt60 = decay;
+		if (ratio > 0.f && ratio < 10.f)
+			hf_ratio = ratio;
+		if (dry == dry && dry <= 2000.f)
+			dry_mb = dry;
+		/* each preset the game sets, once */
+		static uint32_t seen[16];
+		uint32_t sig = RD32(p + 8) * 31u ^ RD32(p + 32) * 7u ^ RD32(p + 72) ^ RD32(p + 16) * 3u;
+		int k = 0;
+		while (k < 16 && seen[k] && seen[k] != (sig ? sig : 1u))
+			++k;
+		if (k < 16 && !seen[k]) {
+			seen[k] = sig ? sig : 1u;
+			xsdk_log_write("vita: NGS: reverb room %.0f mB, reverb %.0f, reflections %.0f, decay %.2f s, dry %.0f mB",
+				(double)room, (double)reverb, (double)refl, (double)decay, (double)dry);
+		}
+	}
+	s->dry = mb_gain(dry_mb);
+	s->wet_in = mb_gain(level_mb);
+	s->er_gain = mb_gain(er_mb);
+	if (s->er_gain > 1.f)
+		s->er_gain = 1.f;
+	s->er_delay = (int)(er_delay * NGS_RATE);
+	s->damp = hf_ratio < 1.f ? 1.f - hf_ratio : 0.f;
+	if (s->damp > 0.9f)
+		s->damp = 0.9f;
+	float e = 0.f;
+	for (int k = 0; k < RV_COMBS; ++k) {
+		s->fb[k] = powf(10.f, -3.f * (float)rv_comb_len[k] / (rt60 * NGS_RATE)); /* -60 dB after rt60 */
+		e += 1.f / (1.f - s->fb[k] * s->fb[k]);
+	}
+	s->wet_in /= sqrtf(e); /* the comb bank's energy gain divided out */
+	const float ap = 7.f / 3.f, energy = s->wet_in * s->wet_in * e * ap * ap;
+	if (energy > 1.f) /* the tail never carries more energy than its input */
+		s->wet_in /= sqrtf(energy);
+}
+
+static void reverb_run(Reverb *r, const ReverbSet *s, const float *in, float *out, uint32_t gn)
+{
+	const float damp = s->damp, dry = s->dry, win = s->wet_in;
+	if (!rv_er_g[0][0])
+		for (int ch = 0; ch < 2; ++ch) { /* the taps' gains: fading 1.5 dB a tap, unit energy */
+			float e = 0.f;
+			for (int t = 0; t < RV_ER_TAPS; ++t) {
+				rv_er_g[ch][t] = rv_er_sign[ch][t] * powf(10.f, -0.075f * (float)t);
+				e += rv_er_g[ch][t] * rv_er_g[ch][t];
+			}
+			for (int t = 0; t < RV_ER_TAPS; ++t)
+				rv_er_g[ch][t] /= sqrtf(e);
+		}
+	for (uint32_t f = 0; f < gn; ++f) {
+		float x = (in[2 * f] + in[2 * f + 1]) * 0.5f * win, er[2] = {0.f, 0.f};
+		if (s->er_gain > 0.f) {
+			for (int ch = 0; ch < 2; ++ch) {
+				r->er[ch][r->ei] = in[2 * f + ch];
+				float acc = 0.f;
+				for (int t = 0; t < RV_ER_TAPS; ++t) {
+					int d = s->er_delay + rv_er_tap[ch][t];
+					acc += rv_er_g[ch][t] * r->er[ch][(r->ei - d) & (RV_ER_LEN - 1)];
+				}
+				for (int k = 0; k < 2; ++k) {
+					float *b = r->erap[ch][k];
+					int i = r->erai[ch][k];
+					float dl = b[i], w = acc + 0.6f * dl;
+					acc = dl - 0.6f * w;
+					b[i] = w;
+					r->erai[ch][k] = i + 1 < rv_er_ap[ch][k] ? i + 1 : 0;
+				}
+				er[ch] = acc * s->er_gain;
+			}
+			r->ei = (r->ei + 1) & (RV_ER_LEN - 1);
+		}
+		for (int ch = 0; ch < 2; ++ch) {
+			float acc = 0.f;
+			for (int k = 0; k < RV_COMBS; ++k) {
+				int len = rv_comb_len[k] + (ch ? rv_spread : 0), i = r->ci[ch][k];
+				float *b = r->comb[ch][k], y = b[i];
+				r->filt[ch][k] = y * (1.f - damp) + r->filt[ch][k] * damp;
+				b[i] = x + r->filt[ch][k] * s->fb[k];
+				r->ci[ch][k] = i + 1 < len ? i + 1 : 0;
+				acc += y;
+			}
+			for (int k = 0; k < 2; ++k) {
+				int len = rv_ap_len[k] + (ch ? rv_spread : 0), i = r->ai[ch][k];
+				float *b = r->ap[ch][k], y = b[i], o = y - acc;
+				b[i] = acc + y * 0.5f;
+				r->ai[ch][k] = i + 1 < len ? i + 1 : 0;
+				acc = o;
+			}
+			out[2 * f + ch] = acc + in[2 * f + ch] * dry + er[ch];
+		}
+	}
+	for (int ch = 0; ch < 2; ++ch) /* (no denormals in the feedback) */
+		for (int k = 0; k < RV_COMBS; ++k)
+			if (fabsf(r->filt[ch][k]) < 1e-20f)
+				r->filt[ch][k] = 0.f;
+}
+
+/* ---- the routes: every patch whose destination is a bus, by voice index, rebuilt when patches or voices change.
+ * A side chain's key input (input > 0) only steers its (unmodelled) gain: no audio through it. */
+typedef struct {
+	uint32_t h;
+	uint16_t src, dst;
+} Route;
+static Route g_routes[MAX_PATCHES];
+static unsigned g_route_n;
+static uint32_t g_routes_built = ~0u;
+
+static void routes_build(void)
+{
+	g_route_n = 0;
+	for (unsigned i = 0; i < MAX_PATCHES; ++i) {
+		if (!g_patches[i].h)
+			continue;
+		Voice *s = voice(g_patches[i].src), *d = voice(g_patches[i].dst);
+		if (!s || !d || s == d || !d->acc || (d->kind == 3u && g_patches[i].input > 0u))
+			continue;
+		g_routes[g_route_n++] = (Route){g_patches[i].h, (uint16_t)(s - g_voices), (uint16_t)(d - g_voices)};
+	}
+	g_routes_built = g_routing_gen;
+	/* what the game wires, once per new kind of link */
+	static uint32_t seen[32];
+	for (unsigned r = 0; r < g_route_n; ++r) {
+		uint32_t key = 1u + g_voices[g_routes[r].src].kind * 16u + g_voices[g_routes[r].dst].kind;
+		int k = 0;
+		while (k < 32 && seen[k] && seen[k] != key)
+			++k;
+		if (k < 32 && !seen[k]) {
+			seen[k] = key;
+			xsdk_log_write("vita: NGS: route kind %u -> kind %u", (unsigned)g_voices[g_routes[r].src].kind,
+				(unsigned)g_voices[g_routes[r].dst].kind);
+		}
+	}
+}
+
+/* a voice's grain through every route out of it, with the patch's matrix (left out to L, R; right out to L, R) */
+static void route(const Voice *v, const float *out, uint32_t gn)
+{
+	uint16_t vi = (uint16_t)(v - g_voices);
+	for (unsigned r = 0; r < g_route_n; ++r) {
+		if (g_routes[r].src != vi)
+			continue;
+		float m[4];
+		for (uint32_t k = 0; k < 4; ++k) {
+			m[k] = rdf(g_routes[r].h + 0x14 + 4u * k);
+			if (!(m[k] >= -4.f && m[k] <= 4.f))
+				m[k] = 0.f;
+		}
+		if (m[0] == 0.f && m[1] == 0.f && m[2] == 0.f && m[3] == 0.f)
+			continue;
+		float *acc = g_voices[g_routes[r].dst].acc;
+		for (uint32_t f = 0; f < gn; ++f) {
+			float l = out[2 * f], rr = out[2 * f + 1];
+			acc[2 * f] += l * m[0] + rr * m[2];
+			acc[2 * f + 1] += l * m[1] + rr * m[3];
+		}
+	}
+}
+
+/* the master's limiter before the s16 output: peaks over -1 dBFS turned down instead of clipped. The gain follows what
+ * the next 1 ms of the grain needs (look-ahead inside it), falls fast, recovers over 80 ms; what is still over the
+ * ceiling bends into it softly */
+static uint32_t g_lim_frames, g_lim_total;
+static float g_peak;
+static void master_limit(Voice *v, float *acc, uint32_t gn)
+{
+	const float ceil = 0.891f;
+	const int la = 48;
+	const float att = 1.f - expf(-4.f / (float)la), rel = 1.f - expf(-1.f / (0.08f * NGS_RATE));
+	static float need[1024];
+	for (uint32_t k = 0; k < gn; ++k) {
+		float p = fmaxf(fabsf(acc[2 * k]), fabsf(acc[2 * k + 1]));
+		need[k] = p > ceil ? ceil / p : 1.f;
+		if (p > g_peak)
+			g_peak = p;
+	}
+	float g = 1.f - v->lim_red;
+	for (uint32_t k = 0; k < gn; ++k) {
+		float t = need[k];
+		for (uint32_t j = k + 1; j < gn && j < k + (uint32_t)la; ++j)
+			if (need[j] < t)
+				t = need[j];
+		g += (t < g ? att : rel) * (t - g);
+		g_lim_frames += g < 0.944f;
+		for (int ch = 0; ch < 2; ++ch) {
+			float y = acc[2 * k + ch] * g, m = fabsf(y);
+			if (m > ceil)
+				y = copysignf(ceil + (1.f - ceil) * tanhf((m - ceil) / (1.f - ceil)), y);
+			acc[2 * k + ch] = y;
+		}
+	}
+	g_lim_total += gn;
+	v->lim_red = 1.f - g;
+}
+
+/* the compressor bus (the game sets none of its parameters: the console's defaults unknown): above -6 dBFS 3:1, its
+ * level followed from the louder channel's peak with a 10 ms attack and a 250 ms release, the gain moved every 8
+ * samples. Passed through, everything the game sends there summed raw: fights with many enemies peaked 4 dB over full
+ * scale and the master's limiter took them down hard while the quiet parts stayed as they were */
+static void compress(Voice *v, float *acc, uint32_t gn)
+{
+	const float thr = 0.5f, slope = 1.f - 1.f / 3.f;
+	const float att = 1.f - expf(-8.f / (0.010f * NGS_RATE)), rel = 1.f - expf(-8.f / (0.250f * NGS_RATE));
+	float env = v->lim_red, g0 = env > thr ? powf(thr / env, slope) : 1.f;
+	for (uint32_t f = 0; f < gn; f += 8) {
+		float p = 0.f;
+		for (uint32_t k = f; k < f + 8 && k < gn; ++k)
+			p = fmaxf(p, fmaxf(fabsf(acc[2 * k]), fabsf(acc[2 * k + 1])));
+		env += (p > env ? att : rel) * (p - env);
+		float g1 = env > thr ? powf(thr / env, slope) : 1.f, d = (g1 - g0) * 0.125f;
+		for (uint32_t k = f; k < f + 8 && k < gn; ++k) {
+			g0 += d;
+			acc[2 * k] *= g0;
+			acc[2 * k + 1] *= g0;
+		}
+		g0 = g1;
+	}
+	v->lim_red = env < 1e-6f ? 0.f : env;
+}
+
+/* sceNgsSystemUpdate(system): one grain of every playing voice through its modules and routes, the buses in order,
+ * then the callbacks */
 static void h_system_update(Cpu *c)
 {
 	pthread_mutex_lock(&g_lock);
+	uint32_t gn = g_granularity;
+	static float tmp[2 * 1024], rvout[2 * 1024];
 	memset(g_mix, 0, sizeof g_mix);
 	g_cb_n = 0;
+	if (g_routes_built != g_routing_gen)
+		routes_build();
+	for (unsigned i = 0; i < g_voice_count; ++i)
+		if (g_voices[i].acc)
+			memset(g_voices[i].acc, 0, sizeof(float) * 2u * gn);
 	for (unsigned i = 0; i < g_voice_count; ++i) {
 		Voice *v = &g_voices[i];
 		if (v->key_off) {
-			v->playing = v->paused = v->key_off = false;
+			v->playing = v->paused = v->key_off = v->releasing = false;
 			queue_cb(v->fcb, v, 0, 0, 0, 0, v->fcb_user);
 			continue;
 		}
 		if (!v->playing || v->paused)
 			continue;
 		v->updates++;
+		if (v->kind <= 3u)
+			continue;
+		memset(tmp, 0, sizeof(float) * 2u * gn);
 		if (at9_params(v, 0))
-			at9_render(v);
+			at9_render(v, tmp);
 		else if (player_params(v, 0))
-			player_render(v);
+			player_render(v, tmp);
+		else
+			continue;
+		voice_stages(v, tmp, gn);
+		route(v, tmp, gn);
+		if (v->released_out) { /* keyed off and its release has run out: finished */
+			if (v->playing)
+				queue_cb(v->fcb, v, 0, 0, 0, 0, v->fcb_user);
+			v->playing = v->releasing = v->released_out = false;
+		}
+	}
+	/* the buses, each once and after every bus feeding it (a loop between buses is cut in array order) */
+	unsigned bus[64], nb = 0;
+	bool done[64] = {0};
+	for (unsigned i = 0; i < g_voice_count && nb < 64; ++i)
+		if (g_voices[i].acc && g_voices[i].kind != 0u)
+			bus[nb++] = i;
+	for (unsigned left = nb, cycle = 0; left > 0;) {
+		bool progressed = false;
+		for (unsigned b = 0; b < nb; ++b) {
+			if (done[b])
+				continue;
+			bool wait = false;
+			for (unsigned r = 0; r < g_route_n && !wait && !cycle; ++r)
+				if (g_routes[r].dst == bus[b])
+					for (unsigned a = 0; a < nb; ++a)
+						if (!done[a] && a != b && bus[a] == g_routes[r].src)
+							wait = true;
+			if (wait)
+				continue;
+			Voice *v = &g_voices[bus[b]];
+			int rm = v->kind == 1u ? reverb_module(v) : -1;
+			if (v->kind == 1u && !(rm >= 0 && v->bypass[rm]) && (rm >= 0 || !v->bypass[1])) {
+				if (!v->rv)
+					v->rv = calloc(1, sizeof *v->rv);
+				if (v->rv) {
+					ReverbSet rs;
+					reverb_settings(v, &rs);
+					reverb_run(v->rv, &rs, v->acc, rvout, gn);
+					route(v, rvout, gn);
+				}
+			} else {
+				if (v->rv) /* (bypassed: its tail cleared, nothing stale when it comes back) */
+					memset(v->rv, 0, sizeof *v->rv);
+				if (v->kind == 2u)
+					compress(v, v->acc, gn);
+				route(v, v->acc, gn);
+			}
+			done[b] = true;
+			left--;
+			progressed = true;
+		}
+		if (!progressed)
+			cycle = 1;
+	}
+	for (unsigned i = 0; i < g_voice_count; ++i) {
+		Voice *v = &g_voices[i];
+		if (v->kind != 0u || !v->acc)
+			continue;
+		master_limit(v, v->acc, gn);
+		for (uint32_t k = 0; k < 2u * gn; ++k)
+			g_mix[k] += v->acc[k];
+	}
+	/* the mix's loudness now and then: the peak before the limiter, the share of it the limiter turned down */
+	static uint32_t upd, said;
+	if (++upd % 1000u == 0u && said < 60u && g_lim_total) {
+		said++;
+		xsdk_log_write("vita: NGS: master peak %.2f, limited %u%% of the time, %u routes", (double)g_peak,
+			(unsigned)(g_lim_frames * 100ull / g_lim_total), g_route_n);
+		g_peak = 0.f;
+		g_lim_frames = g_lim_total = 0;
 	}
 	unsigned n = g_cb_n;
 	static Callback cbs[256];
@@ -1158,7 +1724,7 @@ const GowHleEntry gow_hle_ngs[] = {
 	{"sceNgsVoiceResume", h_voice_resume},
 	{"sceNgsVoiceGetStateData", h_voice_state},
 	{"sceNgsVoiceGetInfo", h_voice_info},
-	{"sceNgsVoiceBypassModule", h_ok},
+	{"sceNgsVoiceBypassModule", h_voice_bypass},
 	{"sceNgsVoiceSetModuleCallback", h_set_module_cb},
 	{"sceNgsVoiceSetFinishedCallback", h_set_finished_cb},
 	{"sceNgsAT9GetSectionDetails", h_at9_section},
