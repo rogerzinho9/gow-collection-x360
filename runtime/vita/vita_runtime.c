@@ -1412,12 +1412,12 @@ static void prof_register(void);
 } while (0)
 
 /* ---- the sampling profiler ----
- * Every recompiled function writes its guest address to gow_prof_at when it starts and after each call it makes returns
+ * Every recompiled function writes its guest address to its hardware thread's gow_prof_hw word when it starts and after each call it makes returns
  * (tools/prof_marks.py). A thread on hardware thread 5 (core 2's second thread, beside sound) reads the main and Render
  * threads' words about 1000 times a second and counts them by function; every 10 seconds the log gets each thread's
  * functions that took the most samples ("gow: profile main: 12.3% 81012345 ..."; the names are gow1_/gow2_/fn_ and the
  * address). The game's threads only store; the reads are the sampler's. */
-__thread uint32_t gow_prof_at;
+uint32_t gow_prof_hw[8 * 32] __attribute__((aligned(128)));
 #define PROF_SLOTS 8192u
 typedef struct {
 	uint32_t at[PROF_SLOTS], n[PROF_SLOTS], total, other;
@@ -1507,7 +1507,7 @@ static void prof_register(void)
 	int which = !strcmp(name, "main") ? 0 : !strcmp(name, "Render") ? 1 : -1;
 	if (which < 0)
 		return;
-	g_prof_word[which] = &gow_prof_at;
+	g_prof_word[which] = &gow_prof_hw[gow_prof_slot()];
 	static volatile uint32_t started;
 	if (__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL) == 0u) {
 		HANDLE t;
@@ -1619,7 +1619,7 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 	pthread_mutex_unlock(&g_resolve_lock);
 resolved:;
 	COUNT_MAIN_CALL(h);
-	gow_prof_at = 0xF0000000u | h; /* (the profiler: inside this system call, until the caller's next mark) */
+	GOW_PROF(0xF0000000u | h); /* (the profiler: inside this system call, until the caller's next mark) */
 	/* the count kept by each thread and added to the shared one 64 at a time (written on every call, its line went
 	 * between the cores each time); k is approximate across threads, as it was */
 	static __thread uint32_t pending;
