@@ -65,6 +65,55 @@ HOOKS = {
     "fn_820066cc": NULL_STR,  # (libc, both games)
 }
 DECLS = "extern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\nextern int gow_strip_mode(void);\nextern void gow_strip_build(Cpu *c);\nextern void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c));\nvoid gow1_810b31ce(Cpu *c);\nvoid gow2_810e2eac(Cpu *c);\nextern int gow_bones_mode(void);\nextern void gow_bones(Cpu *c, int game, void (*constraint)(Cpu *c));\nextern void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow1_810d69ee(Cpu *c);\nvoid gow1_810d5f3c(Cpu *c);\nvoid gow2_8110897c(Cpu *c);\nvoid gow2_81107e8c(Cpu *c);\nextern int gow_skin_mode(int v);\nextern int gow_skin(Cpu *c, int v, void (*constraint)(Cpu *c));\nextern void gow_skin_verify(Cpu *c, int v, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow2_811095a8(Cpu *c);\nvoid gow1_810d761a(Cpu *c);\nvoid gow1_810d80e2(Cpu *c);\nvoid gow2_811090a0(Cpu *c);\nvoid gow1_810d7112(Cpu *c);\nvoid gow2_8110a070(Cpu *c);\nextern int gow_strip2_mode(void);\nextern int gow_strip2(Cpu *c, int game);\nextern void gow_strip2_verify(Cpu *c, int game, void (*orig)(Cpu *c));\nvoid gow1_810b354e(Cpu *c);\nvoid gow2_810e329c(Cpu *c);\n"
+
+# ---- loops inside functions, native ----
+# The shadow volume builders (gow1_811b6ef4 / gow2_811e3a00 and gow1_811b7924 / gow2_811e4430, the same instructions in
+# both games; one shadow a character, so more work with every enemy on screen) each transform two vertex arrays by a
+# 4x4 matrix kept in NEON registers. The loop's every lane crossed between integer and float registers. At the loop's
+# head, gow_xform_loop (runtime/vita/vita_runtime.c) runs all its remaining iterations in VMX and the code goes on
+# after the loop, the registers and the stack word as the loop leaves them; it declines (0) and the loop runs as before
+# when it can't. A loop is taken only when its instructions are exactly one of these two (and its registers are locals).
+XFORM_A = """vldr s0, [r1]|vldr s1, [r1, #4]|vldr s2, [r1, #8]|vldr s3, [r1, #0xc]|vmul.f32 q1, q10, d0[0]|add r0, sp, #0x28|
+vmla.f32 q1, q9, d0[1]|adds r7, #1|vmla.f32 q1, q8, d1[0]|adds r1, #0x10|vmla.f32 q1, q3, d1[1]|cmp r7, sb|
+vstmia r0, {d2, d3}|vldr s0, [sp, #0x28]|vldr s1, [sp, #0x2c]|vstr s0, [lr]|vstr s1, [lr, #4]|vldr s0, [sp, #0x30]|
+vldr s1, [sp, #0x34]|vstr s0, [lr, #8]|vstr s1, [lr, #0xc]|add.w lr, lr, #0x10""".replace("\n", "").split("|")
+XFORM_B = [x.replace("q1, q10", "q9, q8").replace("q1, q9", "q9, q3").replace("q1, q8", "q9, q2")
+           .replace("q1, q3", "q9, q1").replace("{d2, d3}", "{d18, d19}").replace("#0x28", "#0x18")
+           .replace("#0x2c", "#0x1c").replace("#0x30", "#0x20").replace("#0x34", "#0x24") for x in XFORM_A]
+# (columns multiplying x, y, z, w; the result's two d registers; its stack slot)
+XFORM_REGS = {"A": ("VD20, VD21, VD18, VD19, VD16, VD17, VD6, VD7", "VD2", "VD3", "0x28u"),
+              "B": ("VD16, VD17, VD6, VD7, VD4, VD5, VD2, VD3", "VD18", "VD19", "0x18u")}
+XFORM_DECL = ("typedef struct { uint32_t r1, lr, r7; uint64_t d0, d1, a0, a1; } GowXform;\n"
+              "extern int gow_xform_loop(GowXform *o, uint32_t r1, uint32_t lr, uint32_t r7, uint32_t n, uint32_t stk, "
+              "uint64_t c0, uint64_t c1, uint64_t c2, uint64_t c3, uint64_t c4, uint64_t c5, uint64_t c6, uint64_t c7);\n")
+LABEL = re.compile(r"^L_([0-9a-f]+): /\* (.*?) \*/\n", re.M)
+
+
+def loop_hooks(text):
+    labels = list(LABEL.finditer(text))
+    edits = []
+    for i, m in enumerate(labels):
+        if m.group(2) != "vldr s0, [r1]" or i + 24 > len(labels):
+            continue
+        ops = [labels[i + k].group(2) for k in range(22)]
+        kind = "A" if ops == XFORM_A else "B" if ops == XFORM_B else None
+        if not kind or labels[i + 22].group(2) != "blt #0x%s" % m.group(1):
+            continue
+        body = text[m.end():labels[i + 23].start()]
+        cols, a0, a1, stk = XFORM_REGS[kind]
+        if "VS_PUT(VD0, 0, RD32N(gr1))" not in body or (a0 + " = VS_PUT") not in body:
+            continue  # (registers not in locals here)
+        code = ("\t{ GowXform xo; if (gow_xform_loop(&xo, gr1, gr14, gr7, gr9, gr13 + %s, %s)) { gr0 = gr13 + %s; "
+                "gr1 = xo.r1; gr14 = xo.lr; gr7 = xo.r7; VD0 = xo.d0; VD1 = xo.d1; %s = xo.a0; %s = xo.a1; "
+                "goto L_%s; } }\n" % (stk, cols, stk, a0, a1, labels[i + 23].group(1)))
+        edits.append((m.end(), code))
+    for at, code in reversed(edits):
+        text = text[:at] + code + text[at:]
+    if edits:  # (declared before the first function that uses it)
+        head = [h.start() for h in HEAD.finditer(text) if h.start() < edits[0][0]][-1]
+        text = text[:head] + XFORM_DECL + text[head:]
+    return text, len(edits)
+
 HEAD = re.compile(r"^((?:__attribute__\(\(\w+\(\"\w+\"\)\)\) )?void (\w+)\(Cpu \*c\) \{\n)", re.M)
 
 
@@ -74,7 +123,7 @@ def apply(text):
         if not code:
             return m.group(0)
         return DECLS + m.group(1) + "\t" + code + "\n"
-    return HEAD.sub(one, text)
+    return loop_hooks(HEAD.sub(one, text))[0]
 
 
 if __name__ == "__main__":
