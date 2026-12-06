@@ -1005,6 +1005,9 @@ bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *
 		if (fast_state == 1)
 			return decode_fast(tex, palette, rgba) || (decode_slow(tex, palette, rgba), true);
 		if (decode_fast(tex, palette, rgba)) {
+			/* only small ones are checked: texel() on a 512x512 one stalled ~250 ms as a level began */
+			if (w * h > 128u * 128u)
+				return true;
 			uint32_t bad = 0, at = 0;
 			for (uint32_t y = 0; y < h; ++y)
 				for (uint32_t x = 0; x < w; ++x)
@@ -3068,8 +3071,23 @@ static uint32_t guest_hash(uint32_t a, uint32_t n, uint32_t h)
 		return h ^ 0x5EEDu;
 	/* every word of a small buffer (UI and particles are rewritten each frame); a sample of a large one */
 	uint32_t step = n <= 16384u || g_hash_all ? 4u : 64u;
-	for (uint32_t off = 0; off + 4u <= n; off += step)
-		h = (h ^ RD32(a + off)) * 16777619u;
+	const uint32_t *w = (a & 3u) ? 0 : (const uint32_t *)gow_guest_host_ptr(a, n);
+	if (w) {
+		/* the words as they lie (no byte swap: only equality matters), four chains at once: one multiply after
+		 * another, each waiting for the last, was most of the draw path's checks (~6 ms a frame in fights) */
+		uint32_t m = step / 4u, nw = n / 4u, i = 0, h0 = h, h1 = h ^ 0x9E3779B9u, h2 = h ^ 0x85EBCA6Bu, h3 = h ^ 0xC2B2AE35u;
+		for (; i + 3u * m < nw; i += 4u * m) {
+			h0 = (h0 ^ w[i]) * 16777619u;
+			h1 = (h1 ^ w[i + m]) * 16777619u;
+			h2 = (h2 ^ w[i + 2u * m]) * 16777619u;
+			h3 = (h3 ^ w[i + 3u * m]) * 16777619u;
+		}
+		for (; i < nw; i += m)
+			h0 = (h0 ^ w[i]) * 16777619u;
+		h = (h0 ^ (h1 << 7 | h1 >> 25) ^ (h2 << 13 | h2 >> 19) ^ (h3 << 19 | h3 >> 13)) * 16777619u;
+	} else
+		for (uint32_t off = 0; off + 4u <= n; off += step)
+			h = (h ^ RD32(a + off)) * 16777619u;
 	h = (h ^ (n >= 4u ? RD32(a + n - 4u) : RD8(a))) * 16777619u;
 	return h;
 }
@@ -3434,11 +3452,24 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 			if (!ib)
 				return false;
 			uint32_t mx = 0;
-			for (uint32_t i = 0; i < count; ++i) {
-				uint32_t v = IDX(i);
-				ib->data[i] = v;
-				mx = v > mx ? v : mx;
-			}
+			const uint8_t *hp = (const uint8_t *)gow_guest_host_ptr(indices, count * (u32 ? 4u : 2u));
+			if (hp && !u32 && !(indices & 1u)) {
+				/* (16-bit, the usual: straight from host memory, no per-index type test) */
+				const uint16_t *q = (const uint16_t *)hp;
+				for (uint32_t i = 0; i < count; ++i) {
+					uint32_t v = __builtin_bswap16(q[i]);
+#if !(defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+					v = q[i];
+#endif
+					ib->data[i] = v;
+					mx = v > mx ? v : mx;
+				}
+			} else
+				for (uint32_t i = 0; i < count; ++i) {
+					uint32_t v = IDX(i);
+					ib->data[i] = v;
+					mx = v > mx ? v : mx;
+				}
 			ib->user = mx;
 			gxm_gpu_buffer_written(ib);
 			TEND(2);

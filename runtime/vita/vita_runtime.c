@@ -676,12 +676,15 @@ void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)
  * many), enable words, bone descriptors (16 bytes: +0 flags, +4 first bone, +8 parent, +0xc distance), bone count,
  * changed bits), r1 world matrices out, r2 skin matrices out, r3 the root's matrix, s0 the distance. */
 typedef struct {
-	uint32_t head_at, enable_at, desc_at, count_at, bits_at, frame, lr;
+	uint32_t head_at, enable_at, desc_at, count_at, bits_at, frame, lr, skin;
 } SkinLayout;
-static const SkinLayout g_skin_layout[3] = {
-	{0x64, 0x58, 0x5c, 0x60, 0x68, 100u + 0x1d4u, 0x81109d79u}, /* gow2_811095a8 */
-	{0x60, 0x54, 0x58, 0x5c, 0x64, 100u + 0x1d4u, 0x810d7debu}, /* gow1_810d761a */
-	{0x60, 0, 0x58, 0x5c, 0x64, 100u + 0x1ccu, 0x810d88a1u},    /* gow1_810d80e2 */
+static const SkinLayout g_skin_layout[5] = {
+	{0x64, 0x58, 0x5c, 0x60, 0x68, 100u + 0x1d4u, 0x81109d79u, 1}, /* gow2_811095a8 */
+	{0x60, 0x54, 0x58, 0x5c, 0x64, 100u + 0x1d4u, 0x810d7debu, 1}, /* gow1_810d761a */
+	{0x60, 0, 0x58, 0x5c, 0x64, 100u + 0x1ccu, 0x810d88a1u, 1},    /* gow1_810d80e2 */
+	/* the same walk for world matrices only (no skin: r1 world matrices out, r2 the root's matrix) */
+	{0, 0, 0x5c, 0x60, 0x68, 100u + 0xf4u, 0x811094d1u, 0},        /* gow2_811090a0 */
+	{0, 0, 0x58, 0x5c, 0x64, 100u + 0xf4u, 0x810d7543u, 0},        /* gow1_810d7112 */
 };
 
 /* the constraint, as the original calls it from its frame (rows at +8, the flags as its fifth argument); false: stop */
@@ -711,9 +714,10 @@ static bool skin_run(Cpu *c, int v, void (*constraint)(Cpu *c))
 {
 #if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
 	const SkinLayout *L = &g_skin_layout[v];
-	uint32_t obj = c->r[0], out0 = c->r[1], out1 = c->r[2], root = c->r[3], sp = c->r[13];
+	uint32_t obj = c->r[0], out0 = c->r[1], out1 = L->skin ? c->r[2] : 0, root = L->skin ? c->r[3] : c->r[2], sp = c->r[13];
 	float reach = c->vfp.f[VFP_SI(0)];
-	uint32_t head = RD32(obj + L->head_at), bind = head + RD32(head + 0xcu), nbind = RD32(head + 0x10u);
+	uint32_t head = L->skin ? RD32(obj + L->head_at) : 0, bind = L->skin ? head + RD32(head + 0xcu) : 0;
+	uint32_t nbind = L->skin ? RD32(head + 0x10u) : 0;
 	uint32_t local = RD32(obj + 0x50u), desc = RD32(obj + L->desc_at), bits = obj + L->bits_at;
 	uint32_t enable = L->enable_at ? RD32(obj + L->enable_at) : 0;
 	if ((out0 | out1 | root | local | bind) & 15u)
@@ -732,17 +736,19 @@ static bool skin_run(Cpu *c, int v, void (*constraint)(Cpu *c))
 	vec_add(vec_add(vec_add(vec_madd(M0, SSPL(l_, s0), negz), vec_madd(M1, SSPL(l_, s1), negz)), \
 		vec_madd(M2, SSPL(l_, s2), negz)), vec_madd(M3, SSPL(l_, s3), negz)); })
 	/* the skin's bit mask, 32 bits a word just before its matrices: the next bone in it */
-	uint32_t mask = bind - 0x20u, w = 0, rest = RD32(mask), sel;
+	uint32_t mask = bind - 0x20u, w = 0, rest = L->skin ? RD32(mask) : 0, sel = 0xFFFFFFFFu;
 #define SNEXT() do { while (!rest) rest = RD32(mask + 4u * ++w); uint32_t lo_ = rest & (0u - rest); rest ^= lo_; \
 	sel = 32u * w + (uint32_t)__builtin_ctz(lo_); } while (0)
-	SNEXT();
+	if (L->skin)
+		SNEXT();
 	__vector float M0 = SLD(root), M1 = SLD(root + 16u), M2 = SLD(root + 32u), M3 = SLD(root + 48u);
 	SST(M0, out0);
 	SST(M1, out0 + 16u);
 	SST(M2, out0 + 32u);
 	SST(M3, out0 + 48u);
 	uint32_t k = 0;
-	if (sel == 0) {
+	if (!L->skin) {
+	} else if (sel == 0) {
 		SST(SROW(M0, M1, M2, M3, bind), out1);
 		SST(SROW(M0, M1, M2, M3, bind + 16u), out1 + 16u);
 		SST(SROW(M0, M1, M2, M3, bind + 32u), out1 + 32u);
@@ -818,7 +824,8 @@ static bool skin_run(Cpu *c, int v, void (*constraint)(Cpu *c))
 		SST(R3, wrow + 48u);
 		uint32_t bw = bits + 4u * ((uint32_t)i >> 5);
 		WR32(bw, RD32(bw) | 1u << ((uint32_t)i & 31u));
-		if ((uint32_t)i == sel) {
+		if (!L->skin) {
+		} else if ((uint32_t)i == sel) {
 			uint32_t brow = bind + 64u * k;
 			SST(SROW(R0, R1, R2, R3, brow), srow);
 			SST(SROW(R0, R1, R2, R3, brow + 16u), srow + 16u);
@@ -848,13 +855,13 @@ static bool skin_run(Cpu *c, int v, void (*constraint)(Cpu *c))
 }
 
 #define SKIN_CHECKS 300u
-static uint32_t g_skin_checks, g_skin_diffs;
+static uint32_t g_skin_checks[5], g_skin_diffs[5];
 
-int gow_skin_mode(void)
+int gow_skin_mode(int v)
 {
-	if (__atomic_load_n(&g_skin_diffs, __ATOMIC_RELAXED))
+	if (__atomic_load_n(&g_skin_diffs[v], __ATOMIC_RELAXED))
 		return 2;
-	return __atomic_load_n(&g_skin_checks, __ATOMIC_RELAXED) < SKIN_CHECKS ? 0 : 1;
+	return __atomic_load_n(&g_skin_checks[v], __ATOMIC_RELAXED) < SKIN_CHECKS ? 0 : 1;
 }
 
 int gow_skin(Cpu *c, int v, void (*constraint)(Cpu *c))
@@ -866,7 +873,7 @@ int gow_skin(Cpu *c, int v, void (*constraint)(Cpu *c))
 void gow_skin_verify(Cpu *c, int v, void (*orig)(Cpu *c), void (*constraint)(Cpu *c))
 {
 	const SkinLayout *L = &g_skin_layout[v];
-	uint32_t obj = c->r[0], out0 = c->r[1], out1 = c->r[2];
+	uint32_t obj = c->r[0], out0 = c->r[1], out1 = L->skin ? c->r[2] : out0;
 	uint32_t count = RD16(obj + L->count_at), bits = obj + L->bits_at, nbits = (count + 31u) / 32u;
 	uint32_t wbytes = 64u * (count ? count : 1u), all = 2u * wbytes + 4u * nbits;
 	uint8_t *before = malloc(2u * all + 64u), *mine = before ? before + all : 0;
@@ -908,13 +915,13 @@ void gow_skin_verify(Cpu *c, int v, void (*orig)(Cpu *c), void (*constraint)(Cpu
 	free(vfp);
 	if (!done)
 		return;
-	uint32_t n = __atomic_add_fetch(&g_skin_checks, 1u, __ATOMIC_RELAXED);
+	uint32_t n = __atomic_add_fetch(&g_skin_checks[v], 1u, __ATOMIC_RELAXED);
 	if (bad) {
-		__atomic_add_fetch(&g_skin_diffs, 1u, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&g_skin_diffs[v], 1u, __ATOMIC_RELAXED);
 		xsdk_log_write("gow: skin matrices check (%d): %u bytes differ (first at +%u of %u, %u bones); the original from now on",
 			v, bad, first_bad, (unsigned)all, (unsigned)count);
 	} else if (n == SKIN_CHECKS) {
-		xsdk_log_write("gow: skin matrices check: %u calls alike: native from now on", SKIN_CHECKS);
+		xsdk_log_write("gow: skin matrices check (%d): %u calls alike: native from now on", v, SKIN_CHECKS);
 	}
 }
 
