@@ -2410,15 +2410,21 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 				hx - lx, hy - ly, lx, ly, d->fp.textured);
 		}
 	}
+	/* in the PS TV's mode (gow_hle_pstv) the symbols come in their DualShock colours on a dark disc: the cross blue
+	 * (0.6 0.6 1), the triangle green (0 0.6 0.33), ... */
+	float cmax = fmaxf(ucol[0], fmaxf(ucol[1], ucol[2])), cmin = fminf(ucol[0], fminf(ucol[1], ucol[2]));
+	bool coloured = cmax > 0.5f && cmax - cmin > 0.25f;
 	/* a symbol on its own (no disc under it: the power-up menu's triangle): the Xbox button in its place */
-	if (white && !g_icon.held && (count <= 32u || count == 288u) && button_of_symbol(count) >= 0 &&
+	/* a disc held from another draw (a grey 90-index mesh elsewhere on the screen) does not cover a symbol away from it */
+	bool in_disc = g_icon.held && g_icon.target == s->target && lx >= g_icon.x0 - 2.f && hx <= g_icon.x1 + 2.f &&
+		ly >= g_icon.y0 - 2.f && hy <= g_icon.y1 + 2.f;
+	if ((white || coloured) && !in_disc && (count <= 36u || count == 288u) && button_of_symbol(count) >= 0 &&
 		((hx - lx < 24.f && hy - ly < 24.f) || (count == 288u && hx - lx < 96.f && hy - ly < 96.f))) {
 		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, r = fmaxf(hx - lx, hy - ly) * 0.6f;
 		draw_xbox_button(s, cx - r, cy - r, cx + r, cy + r, button_of_symbol(count), ucol[3]);
 		return true;
 	}
-	if (white && g_icon.held && g_icon.target == s->target && lx >= g_icon.x0 - 2.f && hx <= g_icon.x1 + 2.f &&
-		ly >= g_icon.y0 - 2.f && hy <= g_icon.y1 + 2.f) {
+	if ((white || coloured) && in_disc) {
 		int button = button_of_symbol(count);
 		g_icon.held = false;
 		if (button < 0) {

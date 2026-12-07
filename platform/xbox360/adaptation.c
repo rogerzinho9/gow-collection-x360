@@ -89,24 +89,36 @@ bool gow_xbox360_frame(GowXbox360 *platform, const char *game_title)
 		back_was = back;
 	}
 
-	/* the PS2's four shoulder buttons, as the user asked (2026-12-06): LB is L1 (block), RB R1 (grab, interact), LT
-	 * L2 (magic) and RT R2 (chests, doors, levers). The Vita has the L2 / R2 actions on its touch panels: LT touches
-	 * the rear panel only, RT the front screen only; LS + RS both panels (Rage of the Gods). LT and RT also sent L
-	 * and R before, so LT blocked and RT grabbed too; a file old_triggers.txt beside the XEX brings that back */
-	static int old_triggers = -1;
-	if (old_triggers < 0) {
-		FILE *f = fopen("old_triggers.txt", "rb");
-		old_triggers = f != 0;
-		if (f)
-			fclose(f);
-		xsdk_log_write("gow: triggers: %s", old_triggers ? "LT = L + rear panel, RT = R + front (old_triggers.txt)"
-			: "LT = rear panel, RT = front screen (LB / RB are L / R)");
-	}
 	bool lt = have && input.gamepad.left_trigger > 64, rt = have && input.gamepad.right_trigger > 64;
-	bool rage = (b & INPUT_GAMEPAD_LEFT_THUMB) && (b & INPUT_GAMEPAD_RIGHT_THUMB);
-	if (old_triggers && lt) vb |= 0x0100u;
-	if (old_triggers && rt) vb |= 0x0200u;
-	gow_hle_touch_set(rt || rage, lt || rage);
+	bool ls = (b & INPUT_GAMEPAD_LEFT_THUMB) != 0, rs = (b & INPUT_GAMEPAD_RIGHT_THUMB) != 0;
+	if (gow_hle_pstv()) {
+		/* the PS2's layout, which the game itself has on a PS TV (gow_hle_pstv): LB L1 block, RB R1 grab / interact,
+		 * LT L2 magic, RT R2 chests / doors / levers, LS L3 and RS R3 (both: Rage of the Gods) */
+		vb &= ~0x0300u;
+		if (b & INPUT_GAMEPAD_LEFT_SHOULDER) vb |= 0x0400u;
+		if (b & INPUT_GAMEPAD_RIGHT_SHOULDER) vb |= 0x0800u;
+		if (lt) vb |= 0x0100u;
+		if (rt) vb |= 0x0200u;
+		if (ls) vb |= 0x0002u;
+		if (rs) vb |= 0x0004u;
+		gow_hle_touch_set(false, false);
+	} else {
+		/* the Vita's (handheld.txt): LB / RB are L / R; LT touches the rear panel (magic), RT the front screen
+		 * (chests, doors), LS + RS both (Rage); old_triggers.txt makes LT and RT send L and R too */
+		static int old_triggers = -1;
+		if (old_triggers < 0) {
+			FILE *f = fopen("old_triggers.txt", "rb");
+			old_triggers = f != 0;
+			if (f)
+				fclose(f);
+			xsdk_log_write("gow: triggers: %s", old_triggers ? "LT = L + rear panel, RT = R + front (old_triggers.txt)"
+				: "LT = rear panel, RT = front screen (LB / RB are L / R)");
+		}
+		bool rage = ls && rs;
+		if (old_triggers && lt) vb |= 0x0100u;
+		if (old_triggers && rt) vb |= 0x0200u;
+		gow_hle_touch_set(rt || rage, lt || rage);
+	}
 	gow_hle_ctrl_set_buttons(vb);
 	if (have) {
 		int lx, ly, rx, ry;

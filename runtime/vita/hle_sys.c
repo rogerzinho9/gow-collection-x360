@@ -257,6 +257,27 @@ void gow_hle_ctrl_set_sticks(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry)
 		__ATOMIC_RELAXED);
 }
 
+/* The PS TV's mode (the default since 2026-12-07; handheld.txt beside the XEX for the Vita's): the game asks
+ * sceKernelIsPSVitaTV and, on a PS TV, takes a DualShock's four shoulder buttons and L3 / R3 for what the Vita does by
+ * touch (L2 magic, R2 chests / doors / levers, L3 + R3 Rage), prompts them as buttons, and shows the PS TV's texts
+ * (the ones the Android port's translations replace). The pad's bits then: L1 0x400, R1 0x800, L2 0x100, R2 0x200,
+ * L3 0x2, R3 0x4 (the Android port's runtime/vitart/hle_sys.cpp). */
+bool gow_hle_pstv(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		FILE *f = fopen("handheld.txt", "rb");
+		on = f == 0;
+		if (f)
+			fclose(f);
+		xsdk_log_write("vita: %s", on ? "PS TV mode: L1 L2 R1 R2 L3 R3 as a DualShock's, no touch (handheld.txt: the Vita's)"
+			: "handheld mode (handheld.txt): L / R and the touch panels");
+	}
+	return on != 0;
+}
+
+static void h_is_pstv(Cpu *c) { RET(gow_hle_pstv() ? 1u : 0u); }
+
 static void h_ctrl_peek(Cpu *c)
 {
 	uint32_t data = A1, n = A2 ? A2 : 1u;
@@ -272,12 +293,13 @@ static void h_ctrl_peek(Cpu *c)
 		WR64(d, now_us());
 		/* L and R also as the extended modes' L1 / R1 bits and the pressure bytes (lt, rt, l1, r1 at +20): the
 		 * pause screen's tabs did not move with L / R alone */
-		uint32_t bx = buttons | (buttons & 0x100u ? 0x400u : 0u) | (buttons & 0x200u ? 0x800u : 0u);
+		bool tv = gow_hle_pstv();
+		uint32_t bx = tv ? buttons : buttons | (buttons & 0x100u ? 0x400u : 0u) | (buttons & 0x200u ? 0x800u : 0u);
 		WR32(d + 8, bx);
-		WR8(d + 20, buttons & 0x100u ? 255u : 0u);
-		WR8(d + 21, buttons & 0x200u ? 255u : 0u);
-		WR8(d + 22, buttons & 0x100u ? 255u : 0u);
-		WR8(d + 23, buttons & 0x200u ? 255u : 0u);
+		WR8(d + 20, bx & 0x100u ? 255u : 0u);
+		WR8(d + 21, bx & 0x200u ? 255u : 0u);
+		WR8(d + 22, bx & 0x400u ? 255u : 0u);
+		WR8(d + 23, bx & 0x800u ? 255u : 0u);
 		WR8(d + 12, (uint8_t)sticks);
 		WR8(d + 13, (uint8_t)(sticks >> 8));
 		WR8(d + 14, (uint8_t)(sticks >> 16));
@@ -816,6 +838,7 @@ const GowHleEntry gow_hle_sys[] = {
 	{"sceSysmoduleIsLoaded", h_sysmodule_is_loaded},
 	{"sceAppMgrLoadExec", h_load_exec},
 	{"sceAppMgrIsGameProgram", h_one},
+	{"sceKernelIsPSVitaTV", h_is_pstv},
 	{"sceRtcGetCurrentTick", h_rtc_current_tick},
 	{"sceRtcGetTickResolution", h_rtc_tick_resolution},
 	{"sceRtcGetTime64_t", h_rtc_get_time64},
