@@ -504,10 +504,9 @@ uint64_t gow_hle_display_behind_us(void)
 /* The games' simulation step. Their frame function measures the last frame and moves the world on by that time, from
  * 1/60 to 4/60 s: on a frame the console draws in 110 ms everything jumps 4/60 s at once. The engine has a fixed step
  * too (a flag off, then 60 / rate vblanks a frame). Three ways, chosen once by a file beside the XEX:
- *  - balanced (the default since 2026-12-07): the fixed step, 1/30 s a frame while the game keeps up, 1/20 s while
- *    it runs at about 20 fps or less (the frame time averaged over ~20 frames, with a wide gap between the two thresholds
- *    so it doesn't flip each frame). One slow frame doesn't make the next jump; under 20 fps the game slows a little
- *    instead of racing. The user, playing the game's own step (real time): "the game is very fast at moments; limit
+ *  - balanced (the default since 2026-12-07): the fixed step, 1/30 or 1/20 s a frame, mixed so that the game keeps
+ *    to the real time, smoothed (step_vblanks). One slow frame doesn't make the next jump; under 20 fps the game
+ *    slows a little instead of racing. The user, playing the game's own step (real time): "the game is very fast at moments; limit
  *    the combat's speed, balanced, light and fluid like the PS2 version": frames of 33 then 110 ms made the world
  *    lurch by up to 4/60 s.
  *  - fixed_step.txt: 1/30 s a frame always (slow motion below 30 fps: the default until 2026-12-06).
@@ -531,23 +530,25 @@ static int step_mode(void)
 		mode = file_here("fixed_step.txt") ? STEP_FIXED : file_here("real_step.txt") ? STEP_REAL : STEP_BALANCED;
 		xsdk_log_write("vita: simulation step: %s", mode == STEP_FIXED ? "fixed, 1/30 s a frame shown (fixed_step.txt)"
 			: mode == STEP_REAL ? "the game's own (real time, real_step.txt)"
-			: "balanced: 1/30 s a frame, 1/20 s while the game runs at 20 fps or less");
+			: "balanced: real time, smoothed, in steps of 1/30 and 1/20 s");
 	}
 	return mode;
 }
 
-/* vblanks of game time for this frame: n (the vblanks the game waits for) or, balanced, from the average frame's
- * work: the time from the end of the last vblank wait to this one (the wait left out: the engine may wait 60 / rate
- * vblanks, so at 1/20 s a frame never takes under 50 ms, and the frame time alone would never come back down) */
-static uint64_t g_wait_end;
-
+/* vblanks of game time for this frame: n (the vblanks the game waits for) or, balanced, 2 or 3 (1/30 or 1/20 s), mixed
+ * so that the game's time follows the real time, smoothed: frames of 40 ms on average make 2, 3, 2, 3, 2, ... (the world
+ * moves at its own speed, as on the PS2), and one slow frame moves the average a little, not the world by 66 ms. Under
+ * 20 fps every step is 1/20 s: the game slows gently instead of racing. A single choice between 1/30 and 1/20 (the
+ * build of 2026-12-06 evening) changed the speed by half at once whenever it flipped: the user still saw the game "very
+ * fast at moments". */
 static uint32_t step_vblanks(uint32_t n)
 {
 	static pthread_t who;
 	static bool have_who;
-	static float avg_ms = 33.3f;
-	static uint32_t steps = 2u, said_steps = 2u;
-	static unsigned said;
+	static uint64_t last;
+	static float avg_ms = 33.3f, owed_ms;
+	static uint32_t steps = 2u;
+	static unsigned frames;
 	if (step_mode() != STEP_BALANCED || n < 2u || n > 3u)
 		return n;
 	pthread_t self = pthread_self();
@@ -557,22 +558,23 @@ static uint32_t step_vblanks(uint32_t n)
 	}
 	if (!pthread_equal(who, self))
 		return steps;
-	uint64_t now = gow_hle_now_us(), last = __atomic_load_n(&g_wait_end, __ATOMIC_RELAXED);
+	uint64_t now = gow_hle_now_us();
 	if (last && now > last) {
 		float ms = (float)(now - last) * 0.001f;
 		if (ms > 150.f)
 			ms = 150.f; /* a load or a hitch counts as one slow frame, not ten */
-		avg_ms += (ms - avg_ms) * 0.05f;
-		if (steps == 2u && avg_ms > 48.f)
-			steps = 3u;
-		else if (steps == 3u && avg_ms < 36.f)
-			steps = 2u;
-		if (steps != said_steps && said < 40u) {
-			++said;
-			said_steps = steps;
-			xsdk_log_write("vita: simulation step: 1/%u s (frames of %.1f ms on average)", 60u / steps, avg_ms);
-		}
+		avg_ms += (ms - avg_ms) * 0.08f;
 	}
+	last = now;
+	float target = avg_ms < 33.34f ? 33.34f : avg_ms > 50.f ? 50.f : avg_ms;
+	owed_ms += target;
+	steps = owed_ms >= 41.67f ? 3u : 2u; /* the nearer of 2 and 3 vblanks to what the game owes */
+	owed_ms -= (float)steps * 16.667f;
+	if (owed_ms > 25.f || owed_ms < -25.f)
+		owed_ms = 0.f;
+	if (++frames % 1800u == 0u)
+		xsdk_log_write("vita: simulation step: frames of %.1f ms on average, the game moved %.0f%% of real time",
+			avg_ms, 100.f * target / avg_ms);
 	return steps;
 }
 
@@ -604,22 +606,25 @@ static void fixed_step(uint32_t n)
 static void save_watch(void)
 {
 	static const uint32_t at[6] = {0x812EC498u, 0x812D7930u, 0x812EC6B8u, 0x812ECD58u, 0x812ECD5Cu, 0x812ECD60u};
-	static uint32_t was[6] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+	static uint32_t was[9] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
 	static unsigned said;
-	if (said >= 400u || strcmp(gow_vita_program(), "gow2"))
+	if (said >= 600u || strcmp(gow_vita_program(), "gow2"))
 		return;
-	uint32_t v[6];
-	bool changed = false;
-	for (int i = 0; i < 6; ++i) {
+	uint32_t v[9];
+	for (int i = 0; i < 6; ++i)
 		v[i] = RD32(at[i]);
-		changed |= v[i] != was[i];
-	}
-	if (!changed)
+	/* the game object's save request (the front end saves when +0x398 is set: 8106c794), +0x390 the card message */
+	uint32_t game = RD32(0x812CB1B8u);
+	bool ok = game >= 0x81000000u && game < 0x98000000u;
+	v[6] = ok ? RD32(game + 0x390u) : 0u;
+	v[7] = ok ? RD32(game + 0x394u) : 0u;
+	v[8] = ok ? RD32(game + 0x398u) : 0u;
+	if (!memcmp(v, was, sizeof v))
 		return;
 	memcpy(was, v, sizeof was);
 	++said;
-	xsdk_log_write("vita: save watch: front end %u, card %u, loaded %u, load state %u status %u code 0x%08X", v[0], v[1],
-		v[2], v[3], v[4], v[5]);
+	xsdk_log_write("vita: save watch: front end %u, card %d, loaded %u, load state %u status %u code 0x%08X; request %u kind %u "
+		"message 0x%X", v[0], (int)v[1], v[2], v[3], v[4], v[5], v[8], v[7], v[6]);
 }
 
 static void wait_vblanks(uint32_t n)
@@ -651,7 +656,6 @@ static void wait_vblanks(uint32_t n)
 		}
 	}
 	__atomic_add_fetch(&g_vblank_count, n, __ATOMIC_RELAXED);
-	__atomic_store_n(&g_wait_end, gow_hle_now_us(), __ATOMIC_RELAXED);
 }
 
 static void h_display_wait_vblank(Cpu *c)
