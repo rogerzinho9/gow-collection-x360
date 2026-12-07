@@ -4,6 +4,13 @@ GoW II, msgs_en.txt of GoW I) replaced by a translation in the game's message fo
 UTF-8), as the Android port's translations (games/gow/traducoes/<code>/fontes/<game>.txt there) are written.
 
     make_translation.py <gow1|gow2> <original .psarc> <translation .txt> <out .psarc> [labels .tsv]
+    make_translation.py system <original System.psarc> <out System.psarc>
+
+system: the collection's health warning (Screen_Bootup3D_US.tga, the screen before the studio's logo) in Brazilian
+Portuguese, drawn here in the original's size and style (Liberation Sans Bold, or DejaVu Sans Bold).
+
+The port reads the copies from pt-BR/ beside the XEX when that language is chosen (runtime/vita/hle_io.c):
+pt-BR/System.psarc, pt-BR/exec/gow1_psp2_SCEA.psarc, pt-BR/exec/gow2_psp2_SCEA.psarc.
 
 GoW I's menus are not in its messages but in fixed labels of its FLP menus (FLP_Shell, the main menu, in
 wad/_VitaTV/r_shella; FLP_HUD, the pause menu, in r_perma): the Android port's table of them (rotulos_gow1.tsv there:
@@ -13,8 +20,9 @@ The port shows the PS TV's texts (runtime/vita/hle_sys.c, gow_hle_pstv). The cop
 added at its end: the table of block sizes grows by the WAD's blocks, every offset moves by as much, and the WAD's
 entry points at the new blocks; nothing else changes. Your own game's data: the output never goes in the repository.
 
-Letters the game's HUD font has no glyph for are written as the nearest it has (as the Android port does): its
-accented capitals are the Vita's button icons there, and it has no ã / õ.
+Letters the game's HUD font has no glyph for are written as the nearest it has: its accented capitals are the Vita's
+button icons there (written as the accented small capitals), and it has no ã / õ (written as ä / ö, which the pt-BR
+font of tools/make_font_ptbr.py draws with a tilde).
 """
 import re
 import struct
@@ -28,11 +36,14 @@ LABEL_WAD = {'FLP_Shell': 'wad/_VitaTV/r_shella.wad_psp2', 'FLP_HUD': TEXT_WAD}
 NOBODY = {'gow1': (24,), 'gow2': (0, 2, 3, 24)}  # record tags with no body (their size field is a value)
 
 FONT_OK = set(chr(c) for c in range(0x20, 0x7f)) | set('¡©®°¿ÌÍÎÏÛÜßàáâäçèéêëìíîïñòóôöùúûü')
-FONT_FIX = {'À': 'A', 'Á': 'A', 'Â': 'A', 'Ä': 'A', 'Ã': 'A', 'Ç': 'C', 'È': 'E', 'É': 'E', 'Ê': 'E', 'Ë': 'E',
-            'Ñ': 'N', 'Ò': 'O', 'Ó': 'O', 'Ô': 'O', 'Ö': 'O', 'Õ': 'O', 'Ù': 'U', 'Ú': 'U', 'ã': 'ä', 'õ': 'ö',
+# the HUD font's lower case is small capitals, and its accented capitals are the controller's buttons: an accented
+# capital is written as its small capital (VOCÊ as VOCê), ã and õ as ä and ö (tools/make_font_ptbr.py draws those
+# two with a tilde in the font the port loads for pt-BR)
+FONT_FIX = {'À': 'à', 'Á': 'á', 'Â': 'â', 'Ä': 'ä', 'Ã': 'ä', 'Ç': 'ç', 'È': 'è', 'É': 'é', 'Ê': 'ê', 'Ë': 'ë',
+            'Ñ': 'ñ', 'Ò': 'ò', 'Ó': 'ó', 'Ô': 'ô', 'Ö': 'ö', 'Õ': 'ö', 'Ù': 'ù', 'Ú': 'ú', 'ã': 'ä', 'õ': 'ö',
             'œ': 'oe', 'Œ': 'OE', 'æ': 'ae', 'Æ': 'AE', '«': '"', '»': '"', '“': '"', '”': '"',
             '„': '"', '‘': "'", '’': "'", '‚': "'", '…': '...', '–': '-',
-            '—': '-', ' ': ' ', ' ': ' ', '﻿': ''}
+            '—': '-', '\u00a0': ' ', '\u2009': ' ', '\ufeff': ''}
 
 
 def font_fix(text):
@@ -49,6 +60,40 @@ def font_fix(text):
         out.append(to)
         changed += 1
     return ''.join(out), changed, missing
+
+
+def _plain(word):
+    """a word without its accents, lower case (ä is ã: the translations write it so)"""
+    return ''.join(c for c in unicodedata.normalize('NFKD', word.lower()) if not unicodedata.combining(c))
+
+
+def restore_caps(text, *others):
+    """accents back on words in capitals that lost them (the GoW II translation's VOCE MORREU): a word with capitals and
+    no accent gets the accents of the one accented spelling the texts have of it (você), its accented letters in lower
+    case (the font's accented capitals are buttons: make_translation writes VOCÊ as VOCê anyway). A word the texts
+    also spell without accents (e / é) is left as it is."""
+    words = re.findall(r"[^\W\d_]+", '\n'.join((text,) + others))
+    spellings = {}
+    for w in words:
+        if w.lower() == w:
+            spellings.setdefault(_plain(w), set()).add(w.replace('ä', 'ã').replace('ö', 'õ'))
+    fixed = [0]
+
+    def one(m):
+        w = m.group(0)
+        if w.lower() == w or _plain(w) != w.lower():
+            return w
+        forms = spellings.get(_plain(w), set())
+        if len(forms) != 1:
+            return w
+        form = forms.pop()
+        forms.add(form)
+        if form == w.lower() or len(form) != len(w):
+            return w
+        fixed[0] += 1
+        return ''.join(f if f != c.lower() else c for c, f in zip(w, form))
+    out = re.sub(r"[^\W\d_]+", one, text)
+    return out, fixed[0]
 
 
 def msgs_need(body):
@@ -166,7 +211,63 @@ def wad_write(recs):
     return bytes(w)
 
 
+WARNING_TGA = '/System/Screen_Bootup3D_US.tga'
+WARNING_TITLE = 'AVISO:'
+WARNING_LINES = ('SE VOCÊ TEM HISTÓRICO DE EPILEPSIA OU',
+                 'CONVULSÕES, CONSULTE UM MÉDICO ANTES',
+                 'DE JOGAR. CERTOS PADRÕES DE LUZ PODEM',
+                 'PROVOCAR CONVULSÕES MESMO EM QUEM',
+                 'NUNCA AS TEVE. JOGUE EM UM AMBIENTE',
+                 'BEM ILUMINADO E FAÇA PAUSAS.')
+
+
+def warning_tga(orig):
+    """the warning screen in pt-BR, a TGA as the original's (its 18-byte head and its footer kept)"""
+    import os
+    from PIL import Image, ImageDraw, ImageFont
+    w, h = struct.unpack_from('<HH', orig, 12)
+    bpp, desc = orig[16], orig[17]
+    assert orig[2] == 2 and bpp == 24 and orig[0] == 0, 'an uncompressed 24-bit TGA expected'
+
+    def font(size):
+        for f in ('/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+                  '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'):
+            if os.path.exists(f):
+                return ImageFont.truetype(f, size)
+        sys.exit('no Liberation Sans Bold or DejaVu Sans Bold font')
+    s = 4  # drawn at 4x, then reduced: smooth edges
+    img = Image.new('L', (w * s, h * s), 0)
+    d = ImageDraw.Draw(img)
+    t = font(round(h * 0.118 * s))
+    tw = d.textlength(WARNING_TITLE, font=t)
+    d.text(((w * s - tw) / 2, h * 0.2 * s), WARNING_TITLE, font=t, fill=255)
+    b = font(round(h * 0.041 * s))
+    for i, line in enumerate(WARNING_LINES):
+        lw = d.textlength(line, font=b)
+        d.text(((w * s - lw) / 2, (h * 0.355 + i * 0.0667 * h) * s), line, font=b, fill=255)
+    img = img.resize((w, h), Image.LANCZOS)
+    px = img.tobytes()
+    rows = [px[y * w:(y + 1) * w] for y in range(h)]
+    if not desc & 0x20:
+        rows.reverse()  # stored from the bottom
+    body = b''.join(bytes(v for v in row for _ in range(3)) for row in rows)
+    return orig[:18] + body + orig[18 + w * h * 3:]
+
+
+def system(src, dst):
+    f, p = psarc_read(src)
+    names = psarc_file(f, p, 0).decode('latin1').split('\n')
+    i = names.index(WARNING_TGA) + 1
+    new = {i: warning_tga(psarc_file(f, p, i))}
+    psarc_write(f, p, dst, new)
+    g, q = psarc_read(dst)
+    assert psarc_file(g, q, i) == new[i]
+    print('%s written (%s in pt-BR, entry %d)' % (dst, WARNING_TGA, i))
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == 'system':
+        return system(sys.argv[2], sys.argv[3])
     if len(sys.argv) < 5:
         sys.exit(__doc__)
     game, src, txt, dst = sys.argv[1:5]
@@ -183,6 +284,11 @@ def main():
 
     by = wad(TEXT_WAD)
     text = open(txt, 'rb').read().decode('utf-8').lstrip('\ufeff')
+    import os
+    others = [open(os.path.join(os.path.dirname(txt), g + '.txt'), 'rb').read().decode('utf-8')
+              for g in ('gow1', 'gow2') if g != game and os.path.exists(os.path.join(os.path.dirname(txt), g + '.txt'))]
+    text, restored = restore_caps(text, *others)
+    print('%s: %d words in capitals given their accents back' % (game, restored))
     fixed, changed, missing = font_fix(text)
     print('%s: %d letters written as others the font has%s' % (game, changed,
           (' (no glyph: %s)' % ' '.join(sorted(missing))) if missing else ''))

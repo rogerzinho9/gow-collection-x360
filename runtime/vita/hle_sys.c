@@ -262,6 +262,84 @@ void gow_hle_ctrl_set_sticks(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry)
  * touch (L2 magic, R2 chests / doors / levers, L3 + R3 Rage), prompts them as buttons, and shows the PS TV's texts
  * (the ones the Android port's translations replace). The pad's bits then: L1 0x400, R1 0x800, L2 0x100, R2 0x200,
  * L3 0x2, R3 0x4 (the Android port's runtime/vitart/hle_sys.cpp). */
+/* ---- the games' language: English, or Brazilian Portuguese (the translated copies of the games' files in pt-BR/
+ * beside the XEX, tools/make_translation.py). Chosen on a screen before the collection starts (gow_lang_screen,
+ * graphics/xenos/gxm_gpu.c draws it), kept in language.txt, and handed to the other XEX in its launch data. ---- */
+static volatile int g_lang = -1;          /* 0 English, 1 pt-BR; -1 not chosen yet */
+static volatile int g_lang_sel = 1;       /* the screen's choice */
+static volatile bool g_lang_screen;
+
+int gow_lang(void) { return g_lang < 0 ? 0 : g_lang; }
+const char *gow_lang_code(void) { return gow_lang() ? "pt-BR" : "en"; }
+
+static int lang_of(const char *s)
+{
+	if (strstr(s, "pt-BR") || strstr(s, "pt-br") || strstr(s, "ptbr"))
+		return 1;
+	if (strstr(s, "en"))
+		return 0;
+	return -1;
+}
+
+void gow_lang_set(int lang)
+{
+	g_lang = lang ? 1 : 0;
+	FILE *f = fopen("language.txt", "wb");
+	if (f) {
+		fputs(gow_lang_code(), f);
+		fclose(f);
+	}
+	xsdk_log_write("vita: language: %s", g_lang ? "Português (Brasil): the files in pt-BR/ beside the XEX" : "English");
+}
+
+/* the launch data's choice (the other XEX's), else the screen: blocks until the player picks */
+void gow_lang_choose(const char *launch_data)
+{
+	int from_launch = launch_data && strstr(launch_data, "lang=") ? lang_of(strstr(launch_data, "lang=")) : -1;
+	if (from_launch >= 0) {
+		g_lang = from_launch;
+		xsdk_log_write("vita: language: %s (from the launch data)", gow_lang_code());
+		return;
+	}
+	char buf[16] = "";
+	FILE *f = fopen("language.txt", "rb");
+	if (f) {
+		size_t n = fread(buf, 1, sizeof buf - 1u, f);
+		buf[n] = 0;
+		fclose(f);
+		if (lang_of(buf) >= 0)
+			g_lang_sel = lang_of(buf);
+	}
+	g_lang_screen = true;
+	xsdk_log_write("vita: language screen (%s chosen before)", g_lang_sel ? "pt-BR" : "English");
+	while (g_lang_screen)
+		xsdk_thread_sleep(16);
+}
+
+bool gow_lang_screen(int *sel)
+{
+	if (sel)
+		*sel = g_lang_sel;
+	return g_lang_screen;
+}
+
+/* the pad on the language screen: left / right choose, A (or Start) confirms */
+void gow_lang_input(bool left, bool right, bool confirm)
+{
+	static bool was_l, was_r, was_c = true; /* a press held from before the screen doesn't confirm */
+	if (left && !was_l)
+		g_lang_sel = 0;
+	if (right && !was_r)
+		g_lang_sel = 1;
+	if (confirm && !was_c && g_lang_screen) {
+		gow_lang_set(g_lang_sel);
+		g_lang_screen = false;
+	}
+	was_l = left;
+	was_r = right;
+	was_c = confirm;
+}
+
 bool gow_hle_pstv(void)
 {
 	static int on = -1;

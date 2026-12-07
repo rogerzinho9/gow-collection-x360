@@ -74,6 +74,8 @@ void gxm_gpu_end_scene(void);
 /* a triangle list: nv vertices, ni indices into them */
 void gxm_gpu_draw(const GxmGpuDraw *draw, const GxmGpuVertex *vertices, uint32_t nv, const uint32_t *indices,
 	uint32_t ni);
+/* the language screen, presented on its own (the lock held): sel 0 English, 1 Brazilian Portuguese */
+bool gxm_gpu_language_screen(int sel);
 /* an Xbox button (0 A, 1 B, 2 X, 3 Y; -1 the game's grey disc) over the rectangle, in target pixels */
 void gxm_gpu_button(float x0, float y0, float x1, float y1, int button, float alpha, const GxmGpuDraw *state);
 /* the Xbox shoulder button (0 LB, 1 RB) over a Vita L / R key's box, in target pixels */

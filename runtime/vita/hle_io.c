@@ -90,6 +90,23 @@ static bool host_path_of(const char *p, char *out, size_t size)
 			out[i] = SEP;
 	if (!*rest && n && n < size)
 		out[n - 1] = 0; /* the root itself */
+	/* Brazilian Portuguese (gow_lang): the game's archives translated, in pt-BR/ beside the others when there */
+	size_t rl = strlen(rest);
+	if (root == g_app0 && gow_lang() && rl > 6 && !strcmp(rest + rl - 6, ".psarc")) {
+		char alt[320];
+		size_t m = (size_t)snprintf(alt, sizeof alt, "%s%cpt-BR%c%s", root, SEP, SEP, rest);
+		for (size_t i = strlen(root); i < m && i < sizeof alt; ++i)
+			if (alt[i] == '/' || alt[i] == '\\')
+				alt[i] = SEP;
+		FILE *f = m < sizeof alt && m < size ? fopen(alt, "rb") : 0;
+		if (f) {
+			fclose(f);
+			memcpy(out, alt, m + 1u);
+		}
+		static unsigned said;
+		if (said++ < 8u)
+			xsdk_log_write("vita: language pt-BR: %s %s", rest, f ? "from pt-BR/" : "(none in pt-BR/: the original)");
+	}
 	return true;
 }
 

@@ -125,6 +125,12 @@ void gow_xenos_renderer_frame(GowXenosRenderer *renderer, const char *game_title
 		return;
 	}
 	gxm_gpu_lock();
+	int sel = 0;
+#if defined(GOW_MENU)
+	if (gow_lang_screen(&sel) && gxm_gpu_language_screen(sel))
+		;
+	else
+#endif
 	if (!gxm_gpu_active())
 		renderer_frame(renderer, game_title);
 	gxm_gpu_unlock();

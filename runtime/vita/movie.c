@@ -10,6 +10,10 @@
  *
  * A movie without a conversion plays through Bink as before.
  *
+ * A thread of its own decodes a few frames ahead of the game (the render thread decoded them as it drew: the movies
+ * ran at 18 fps on the console) and packs each for the GPU as well (gow_movie_packed: luma, Cr and Cb in one texel,
+ * the chroma interpolated between its samples rather than repeated in 2x2 blocks).
+ *
  * The x86 test build makes the conversions: with GOW_MOVIE_DUMP set, each frame Bink decoded is written there as raw
  * YUV 4:2:0 (ffmpeg's yuv420p) and the program ends with the movie. */
 #include "vita_runtime.h"
@@ -20,17 +24,32 @@
 
 #include "../../memory/guest_memory.h"
 #include "xsdk/log.h"
+#include "xsdk/thread.h"
+#include <time.h>
 
 #define PL_MPEG_IMPLEMENTATION
 #include "../../third_party/pl_mpeg/pl_mpeg.h"
 
 static pthread_mutex_t g_mv = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER; /* the decoder: work to do, or done with the decoder */
 static plm_t *g_plm;
-static plm_frame_t *g_frame;  /* the last frame decoded */
-static int g_index = -1;      /* its number, from 0 */
+static int g_index = -1;      /* the number (from 0) of the last frame the decoder gave */
 static double g_fps;
 static volatile int g_active; /* a conversion is playing: Bink decodes no video */
 static volatile uint32_t g_hbink, g_want; /* the movie's HBINK, the frame Bink is at (its FrameNum, from 1) */
+static bool g_busy;           /* the decoding thread has the decoder (outside the lock) */
+static uint32_t g_serial;     /* movies opened: with a frame's number, its identity for the GPU's texture */
+
+/* decoded frames, a few ahead of the game's */
+enum { SLOTS = 4 };
+typedef struct {
+	int index; /* -1 empty, -2 being written by the decoding thread */
+	uint32_t w, h, serial;
+	uint8_t *y, *cr, *cb; /* the planes (chroma w/2 x h/2) */
+	uint32_t *argb;       /* packed: 0xFF, luma, Cr, Cb */
+} Slot;
+static Slot g_slot[SLOTS];
+static int g_shown = -1; /* the slot last given to the game: never rewritten while shown */
 
 /* HBINK (the Bink SDK's structure): Width, Height, Frames, FrameNum, ... */
 #define HBINK_FRAMES 8u
@@ -58,14 +77,154 @@ static bool conversion_path(const char *bk2, char *out, size_t size)
 
 static void stop_locked(void)
 {
+	while (g_busy)
+		pthread_cond_wait(&g_cv, &g_mv);
 	if (g_plm)
 		plm_destroy(g_plm);
 	g_plm = 0;
-	g_frame = 0;
 	g_index = -1;
 	g_active = 0;
 	g_hbink = 0;
 	g_want = 0;
+	for (int k = 0; k < SLOTS; ++k)
+		g_slot[k].index = -1;
+	g_shown = -1;
+}
+
+/* the frame's planes into a slot, and packed for the GPU */
+static bool slot_fill(Slot *s, const plm_frame_t *f, int index, uint32_t serial)
+{
+	uint32_t w = f->y.width, h = f->y.height, cw = f->cr.width, ch = f->cr.height;
+	if (!w || !h || cw * 2u < w || ch * 2u < h || w > 2048u)
+		return false;
+	if (s->w != w || s->h != h || !s->argb) {
+		free(s->y);
+		free(s->argb);
+		s->y = malloc((size_t)w * h * 3u / 2u + 64u);
+		s->argb = malloc((size_t)w * h * 4u);
+		if (!s->y || !s->argb) {
+			free(s->y);
+			free(s->argb);
+			s->y = 0;
+			s->argb = 0;
+			s->w = s->h = 0;
+			return false;
+		}
+		s->w = w;
+		s->h = h;
+		s->cr = s->y + (size_t)w * h;
+		s->cb = s->cr + (size_t)(w / 2u) * (h / 2u);
+	}
+	uint32_t hw = w / 2u, hh = h / 2u;
+	for (uint32_t r = 0; r < h; ++r)
+		memcpy(s->y + (size_t)r * w, f->y.data + (size_t)r * f->y.width, w);
+	for (uint32_t r = 0; r < hh; ++r) {
+		memcpy(s->cr + (size_t)r * hw, f->cr.data + (size_t)r * cw, hw);
+		memcpy(s->cb + (size_t)r * hw, f->cb.data + (size_t)r * cw, hw);
+	}
+	/* chroma between its samples (MPEG-1 puts them in the middle of each 2x2): 3/4 the nearest, 1/4 the next, both
+	 * ways */
+	uint16_t vr[1024], vb[1024];
+	for (uint32_t r = 0; r < h; ++r) {
+		uint32_t j = r / 2u, j2 = (r & 1u) ? (j + 1u < hh ? j + 1u : j) : (j ? j - 1u : 0u);
+		const uint8_t *r0 = s->cr + (size_t)j * hw, *r1 = s->cr + (size_t)j2 * hw;
+		const uint8_t *b0 = s->cb + (size_t)j * hw, *b1 = s->cb + (size_t)j2 * hw;
+		for (uint32_t i = 0; i < hw; ++i) {
+			vr[i] = (uint16_t)(3u * r0[i] + r1[i]);
+			vb[i] = (uint16_t)(3u * b0[i] + b1[i]);
+		}
+		const uint8_t *ly = s->y + (size_t)r * w;
+		uint32_t *o = s->argb + (size_t)r * w;
+		for (uint32_t i = 0; i < hw; ++i) {
+			uint32_t il = i ? i - 1u : 0u, ir = i + 1u < hw ? i + 1u : i;
+			uint32_t cr0 = (3u * vr[i] + vr[il] + 8u) >> 4, cb0 = (3u * vb[i] + vb[il] + 8u) >> 4;
+			uint32_t cr1 = (3u * vr[i] + vr[ir] + 8u) >> 4, cb1 = (3u * vb[i] + vb[ir] + 8u) >> 4;
+			o[2u * i] = 0xFF000000u | (uint32_t)ly[2u * i] << 16 | cr0 << 8 | cb0;
+			o[2u * i + 1u] = 0xFF000000u | (uint32_t)ly[2u * i + 1u] << 16 | cr1 << 8 | cb1;
+		}
+	}
+	s->serial = serial;
+	s->index = index;
+	return true;
+}
+
+/* a slot the decoder may write: empty, or a frame already behind the game's (never the one shown) */
+static Slot *free_slot_locked(int behind)
+{
+	Slot *best = 0;
+	for (int k = 0; k < SLOTS; ++k) {
+		Slot *s = &g_slot[k];
+		if (k == g_shown || s->index == -2)
+			continue;
+		if (s->index == -1)
+			return s;
+		if (s->index < behind && (!best || s->index < best->index))
+			best = s;
+	}
+	return best;
+}
+
+static Slot *slot_of_locked(int n)
+{
+	for (int k = 0; k < SLOTS; ++k)
+		if (g_slot[k].index == n)
+			return &g_slot[k];
+	return 0;
+}
+
+/* the decoding thread: keeps two frames ready past the one the game is at */
+static void *decoder_main(void *arg)
+{
+	(void)arg;
+	xsdk_thread_move(4); /* the particles' hardware thread: idle while a movie plays */
+	pthread_mutex_lock(&g_mv);
+	for (;;) {
+		int cur = (int)g_want - 1;
+		Slot *s = 0;
+		if (g_plm && g_active && g_index >= 0 && g_index < cur + 2 && g_index + 1 >= cur)
+			s = free_slot_locked(cur);
+		if (!s) {
+			struct timespec ts;
+			clock_gettime(CLOCK_REALTIME, &ts);
+			ts.tv_nsec += 4000000L;
+			if (ts.tv_nsec >= 1000000000L) {
+				ts.tv_sec++;
+				ts.tv_nsec -= 1000000000L;
+			}
+			pthread_cond_timedwait(&g_cv, &g_mv, &ts);
+			continue;
+		}
+		s->index = -2;
+		g_busy = true;
+		int index = g_index + 1;
+		uint32_t serial = g_serial;
+		pthread_mutex_unlock(&g_mv);
+		plm_frame_t *f = plm_decode_video(g_plm);
+		bool ok = f && slot_fill(s, f, index, serial);
+		pthread_mutex_lock(&g_mv);
+		g_busy = false;
+		if (f)
+			g_index = index;
+		if (!ok)
+			s->index = -1;
+		pthread_cond_broadcast(&g_cv);
+	}
+	return 0;
+}
+
+static void decoder_start(void)
+{
+	static bool started;
+	if (started)
+		return;
+	started = true;
+	pthread_t t;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&t, &attr, decoder_main, 0))
+		started = false;
+	pthread_attr_destroy(&attr);
 }
 
 #ifndef __PPC__
@@ -93,6 +252,8 @@ void gow_movie_open(const char *host_path)
 			plm_set_loop(g_plm, 0);
 			g_fps = plm_get_framerate(g_plm);
 			g_active = 1;
+			++g_serial;
+			decoder_start();
 			xsdk_log_write("vita: movie %s from its conversion (%ux%u, %.2f fps)", path, (unsigned)plm_get_width(g_plm),
 				(unsigned)plm_get_height(g_plm), g_fps);
 		}
@@ -126,36 +287,58 @@ void gow_movie_do_frame(Cpu *c)
 
 int gow_movie_skip_decode(void) { return g_active; }
 
-/* frame n (from 0) of the conversion: decoded on from the last one, or sought to when far from it */
-static plm_frame_t *frame_locked(int n)
+/* frame n (from 0) of the conversion: ready from the decoding thread, or decoded on from the last one, or sought to
+ * when far from it */
+static Slot *frame_locked(int n)
 {
 	if (n < 0)
 		n = 0;
-	if (g_frame && n == g_index)
-		return g_frame;
-	if (!g_frame || n < g_index || n > g_index + 15) {
-		double t = g_fps > 0 ? n / g_fps : 0;
-		g_frame = plm_seek_frame(g_plm, t, 1);
-		g_index = g_frame ? (int)(g_frame->time * g_fps + 0.5) : -1;
+	Slot *s = slot_of_locked(n);
+	if (s)
+		return s;
+	while (g_busy)
+		pthread_cond_wait(&g_cv, &g_mv);
+	if ((s = slot_of_locked(n)))
+		return s;
+	if (!g_plm)
+		return 0;
+	if (g_index < 0 || n < g_index || n > g_index + 15) {
+		plm_frame_t *f = plm_seek_frame(g_plm, g_fps > 0 ? n / g_fps : 0, 1);
+		if (!f)
+			return g_shown >= 0 ? &g_slot[g_shown] : 0;
+		g_index = (int)(f->time * g_fps + 0.5);
+		for (int k = 0; k < SLOTS; ++k)
+			if (k != g_shown)
+				g_slot[k].index = -1; /* frames of before the seek */
+		if (g_index >= n)
+			return (s = free_slot_locked(n)) && slot_fill(s, f, g_index, g_serial) ? s : 0;
 	}
-	while (g_frame ? g_index < n : g_index < 0) {
+	while (g_index < n) {
 		plm_frame_t *f = plm_decode_video(g_plm);
 		if (!f)
 			break; /* past its end: the last frame stays */
-		g_frame = f;
 		g_index++;
+		if (g_index >= n - 1 && (s = free_slot_locked(n)))
+			slot_fill(s, f, g_index, g_serial);
 	}
-	return g_frame;
+	if ((s = slot_of_locked(n)))
+		return s;
+	/* the movie's end: its last frame */
+	Slot *last = 0;
+	for (int k = 0; k < SLOTS; ++k)
+		if (g_slot[k].index >= 0 && (!last || g_slot[k].index > last->index))
+			last = &g_slot[k];
+	return last;
 }
 
-static void put_plane(const uint32_t t[4], const plm_plane_t *p)
+static void put_plane(const uint32_t t[4], const uint8_t *data, uint32_t pw, uint32_t ph)
 {
 	uint32_t w = t[2] & 0xFFFFu, h = t[2] >> 16, st = (t[3] & 0xFFFFu) ? (t[3] & 0xFFFFu) : (w + 7u) & ~7u;
 	if (!w || !h || !gow_guest_range_valid(t[0], st * h))
 		return;
-	uint32_t cw = w < p->width ? w : p->width, ch = h < p->height ? h : p->height;
+	uint32_t cw = w < pw ? w : pw, ch = h < ph ? h : ph;
 	for (uint32_t y = 0; y < ch; ++y)
-		memcpy(G(t[0] + y * st), p->data + (size_t)y * p->width, cw);
+		memcpy(G(t[0] + y * st), data + (size_t)y * pw, cw);
 }
 
 #ifndef __PPC__
@@ -234,12 +417,31 @@ void gow_movie_fill(const uint32_t *y, const uint32_t *cr, const uint32_t *cb)
 		return;
 	pthread_mutex_lock(&g_mv);
 	if (g_plm) {
-		plm_frame_t *f = frame_locked((int)g_want - 1);
+		Slot *f = frame_locked((int)g_want - 1);
 		if (f) {
-			put_plane(y, &f->y);
-			put_plane(cr, &f->cr);
-			put_plane(cb, &f->cb);
+			g_shown = (int)(f - g_slot);
+			put_plane(y, f->y, f->w, f->h);
+			put_plane(cr, f->cr, f->w / 2u, f->h / 2u);
+			put_plane(cb, f->cb, f->w / 2u, f->h / 2u);
 		}
+		pthread_cond_broadcast(&g_cv); /* the decoder: the game moved on */
 	}
 	pthread_mutex_unlock(&g_mv);
+}
+
+const uint32_t *gow_movie_packed(uint32_t *id, uint32_t *w, uint32_t *h)
+{
+	if (!g_active)
+		return 0;
+	pthread_mutex_lock(&g_mv);
+	const uint32_t *p = 0;
+	if (g_shown >= 0 && g_slot[g_shown].index >= 0) {
+		Slot *s = &g_slot[g_shown];
+		p = s->argb;
+		*id = s->serial * 0x9E3779B1u ^ (uint32_t)s->index;
+		*w = s->w;
+		*h = s->h;
+	}
+	pthread_mutex_unlock(&g_mv);
+	return p;
 }

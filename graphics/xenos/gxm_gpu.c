@@ -115,7 +115,8 @@ static volatile uint32_t *ring_alloc(uint32_t bytes, uint32_t *gpu_address)
 }
 
 /* ---- the shaders and fixed states ---- */
-static XsdkShader g_vs, g_ps, g_vs_mesh, g_ps_yuv, g_ps_fog;
+static XsdkShader g_vs, g_ps, g_vs_mesh, g_ps_yuv, g_ps_fog, g_ps_present;
+static bool g_have_present;
 static XsdkRasterState g_raster[3]; /* cull none, clockwise, counter-clockwise (on screen) */
 static XsdkSamplerState g_sampler[3]; /* wrap, clamp; point and clamped (the depth) */
 static XsdkDepthStencilState g_depth[2][8][2]; /* test, func, write */
@@ -123,6 +124,8 @@ static XsdkTexture g_white;
 static XsdkTexture g_buttons[5];
 static XsdkTexture g_controls_tex; /* the controls screen (tools/make_xbox_ui.py) */
 static bool g_have_controls;
+static XsdkTexture g_lang_tex; /* the language screen (tools/make_xbox_ui.py) */
+static bool g_have_lang;
 static XsdkTexture g_keys[2]; /* LB, RB */
 static bool g_have_keys;
 static XsdkTexture g_triggers[2]; /* LT, RT */
@@ -621,6 +624,55 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 	return &victim->tex;
 }
 
+/* ---- a converted movie's frames (runtime/vita/movie.c): packed by its decoding thread, uploaded as they come into
+ * textures of their own, three in turn (the GPU may still read the one before) ---- */
+extern const uint32_t *gow_movie_packed(uint32_t *id, uint32_t *w, uint32_t *h);
+extern int gow_movie_skip_decode(void);
+static struct {
+	XsdkTexture tex[3];
+	bool made;
+	uint32_t w, h, id[3];
+	int cur;
+} g_mvt;
+
+static const XsdkTexture *movie_texture(const uint32_t *argb, uint32_t id, uint32_t w, uint32_t h)
+{
+	if (g_mvt.made && (g_mvt.w != w || g_mvt.h != h)) {
+		gpu_wait_timed(xsdk_gpu_fence(), 1000);
+		for (int k = 0; k < 3; ++k)
+			xsdk_texture_free(&g_mvt.tex[k]);
+		g_mvt.made = false;
+	}
+	if (!g_mvt.made) {
+		for (int k = 0; k < 3; ++k)
+			if (!NT_SUCCESS(xsdk_texture_create(&g_mvt.tex[k], XSDK_FORMAT_A8R8G8B8, w, h, 1, true))) {
+				while (k--)
+					xsdk_texture_free(&g_mvt.tex[k]);
+				return 0;
+			}
+		g_mvt.made = true;
+		g_mvt.w = w;
+		g_mvt.h = h;
+		g_mvt.id[0] = g_mvt.id[1] = g_mvt.id[2] = ~0u;
+		xsdk_log_write("gow: GPU: movie frames: %ux%u textures, packed by the decoding thread", (unsigned)w, (unsigned)h);
+	}
+	if (g_mvt.id[g_mvt.cur] == id)
+		return &g_mvt.tex[g_mvt.cur];
+	uint64_t u0 = now_ns();
+	g_mvt.cur = (g_mvt.cur + 1) % 3;
+	XsdkTexture *t = &g_mvt.tex[g_mvt.cur];
+	xsdk_texture_upload(t, 0, argb, w * 4u);
+	xsdk_gpu_invalidate(t->address, t->size_bytes);
+	g_mvt.id[g_mvt.cur] = id;
+	uint64_t dt = now_ns() - u0;
+	g_hitch_tx[3] += dt;
+	g_ns_upload += dt;
+	g_hitch_upload_ns += dt;
+	++g_uploads;
+	++g_hitch_uploads;
+	return t;
+}
+
 /* ---- render targets: a GXM colour surface each, in eDRAM while drawn, resolved into a texture ---- */
 enum { MAX_RTS = 16 };
 typedef struct {
@@ -1020,6 +1072,9 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 	if (NT_SUCCESS(st))
 		st = xsdk_shader_load(&g_ps_fog, gxm_fog_frag.container, gxm_fog_frag.container_bytes);
 	if (NT_SUCCESS(st))
+		g_have_present = NT_SUCCESS(xsdk_shader_load(&g_ps_present, gxm_present_frag.container,
+			gxm_present_frag.container_bytes));
+	if (NT_SUCCESS(st))
 		st = xsdk_shader_load(&g_vs_mesh, gxm_mesh_vert.container, gxm_mesh_vert.container_bytes);
 	if (NT_SUCCESS(st))
 		st = xsdk_shader_set_vertex_layout(&g_vs_mesh, g_mesh_layout, 5, (const uint32_t[]){GXM_MESH_VERTEX_BYTES});
@@ -1106,6 +1161,9 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 		extern const unsigned gow_xbox_controls_w, gow_xbox_controls_h;
 		extern const uint32_t gow_xbox_controls[];
 		g_have_controls = make_texture(&g_controls_tex, gow_xbox_controls_w, gow_xbox_controls_h, gow_xbox_controls);
+		extern const unsigned gow_xbox_language_w, gow_xbox_language_h;
+		extern const uint32_t gow_xbox_language[];
+		g_have_lang = make_texture(&g_lang_tex, gow_xbox_language_w, gow_xbox_language_h, gow_xbox_language);
 		xsdk_log_write("gow: GPU: controls screen image %ux%u %s", gow_xbox_controls_w, gow_xbox_controls_h,
 			g_have_controls ? "ready" : "not made (no memory)");
 	}
@@ -1421,9 +1479,16 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 	*tex = t;
 	if (d->yuv) {
 		/* Bink: its own pixel shader; the three planes packed into one texture */
-		g_yuv_cr = d->yuv_tex[0];
-		g_yuv_cb = d->yuv_tex[1];
-		t = texture_of(d->tex, 0);
+		uint32_t mid = 0, mw = 0, mh = 0;
+		const uint32_t *argb = gow_movie_packed(&mid, &mw, &mh);
+		t = 0;
+		if (argb && mw == (d->tex[2] & 0xFFFFu) && mh == d->tex[2] >> 16)
+			t = movie_texture(argb, mid, mw, mh);
+		if (!t) {
+			g_yuv_cr = d->yuv_tex[0];
+			g_yuv_cb = d->yuv_tex[1];
+			t = texture_of(d->tex, 0);
+		}
 		g_yuv_cr = g_yuv_cb = 0;
 		g_yuv_k = 0;
 		*tex = t;
@@ -1565,6 +1630,61 @@ void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *
 	gxm_gpu_unlock();
 }
 
+/* the language screen (before the collection starts, hle_sys.c gow_lang_choose), presented on its own: the art
+ * filling the display, a frame around the flag chosen and the A button by "Confirm"; the lock held */
+bool gxm_gpu_language_screen(int sel)
+{
+	if (!g_ready || !g_have_lang)
+		return false;
+	extern const unsigned gow_xbox_language_w, gow_xbox_language_h;
+	extern const int gow_xbox_language_boxes[3][4];
+	uint32_t address;
+	if (!NT_SUCCESS(xsdk_present_begin(&address, 1000)))
+		return false;
+	edram_forget_all();
+	xsdk_gpu_set_target(g_display_w, g_display_h);
+	state_reset();
+	Rt display = {.aw = g_display_w, .ah = g_display_h};
+	g_cur = &display;
+	set_blend(false, 0, XSDK_WRITE_ALL);
+	set_depth(false, 0, false);
+	set_scissor(0, 0, g_display_w, g_display_h);
+	/* 16:9 in the display, centred */
+	float k = (float)g_display_w / (float)gow_xbox_language_w;
+	if ((float)gow_xbox_language_h * k > (float)g_display_h)
+		k = (float)g_display_h / (float)gow_xbox_language_h;
+	float ox = ((float)g_display_w - (float)gow_xbox_language_w * k) * 0.5f;
+	float oy = ((float)g_display_h - (float)gow_xbox_language_h * k) * 0.5f;
+	set_program(&g_lang_tex, 1, -1.f);
+	quad(ox, oy, ox + (float)gow_xbox_language_w * k, oy + (float)gow_xbox_language_h * k, 0.f, 0.f, 1.f, 1.f, 0.f,
+		0xFFFFFFFFu);
+	const int *b = gow_xbox_language_boxes[sel ? 1 : 0];
+	float x0 = ox + (float)b[0] * k, y0 = oy + (float)b[1] * k, x1 = ox + (float)b[2] * k, y1 = oy + (float)b[3] * k;
+	/* the frame: pulsing a little, white */
+	static unsigned tick;
+	++tick;
+	float t = (float)(tick % 60u) / 60.f, g = (t < 0.5f ? t : 1.f - t) * 2.f;
+	float m = 6.f + 3.f * g, w = 5.f;
+	set_program(&g_white, 1, -1.f);
+	quad(x0 - m, y0 - m, x1 + m, y0 - m + w, 0.f, 0.f, 1.f, 1.f, 0.f, 0xFFFFFFFFu);
+	quad(x0 - m, y1 + m - w, x1 + m, y1 + m, 0.f, 0.f, 1.f, 1.f, 0.f, 0xFFFFFFFFu);
+	quad(x0 - m, y0 - m, x0 - m + w, y1 + m, 0.f, 0.f, 1.f, 1.f, 0.f, 0xFFFFFFFFu);
+	quad(x1 + m - w, y0 - m, x1 + m, y1 + m, 0.f, 0.f, 1.f, 1.f, 0.f, 0xFFFFFFFFu);
+	if (g_have_buttons) {
+		const int *a = gow_xbox_language_boxes[2];
+		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE);
+		set_program(&g_buttons[0], 1, -1.f);
+		quad(ox + (float)a[0] * k, oy + (float)a[1] * k, ox + (float)a[2] * k, oy + (float)a[3] * k, 0.f, 0.f, 1.f,
+			1.f, 0.f, 0xFFFFFFFFu);
+	}
+	xsdk_gpu_set_resolve_clears(true, true);
+	xsdk_gpu_resolve(address, g_display_w, g_display_h, 0xFF000000u);
+	xsdk_present_end();
+	g_cur = 0;
+	state_reset();
+	return true;
+}
+
 /* the present itself, the lock held */
 /* ---- the frame's times, in the log: the game's CPU, the draw path, the GPU submission and the waits apart ---- */
 static struct {
@@ -1675,8 +1795,20 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 	set_blend(false, 0, XSDK_WRITE_ALL);
 	set_depth(false, 0, false);
 	set_scissor(0, 0, g_display_w, g_display_h);
-	set_program(&rt->tex, 1, -1.f);
 	uint32_t w = width && width <= rt->w ? width : rt->w, h = height && height <= rt->h ? height : rt->h;
+	/* a movie playing: enlarged bicubic and sharpened (shaders/gxm_present.frag); the game itself as it was */
+	extern unsigned gxm_gpu_debug; /* diagnostics: 0x40000000 movies enlarged as the game is */
+	if (g_have_present && gow_movie_skip_decode() && !(gxm_gpu_debug & 0x40000000u) && g_display_w > w) {
+		xsdk_gpu_set_shaders(&g_vs, &g_ps_present);
+		xsdk_built_shader_set_literals(&gxm_draw_vert);
+		xsdk_built_shader_set_literals(&gxm_present_frag);
+		xsdk_gpu_set_texture(GXM_PRESENT_FRAG_SAMPLER_0_0, &rt->tex, &g_sampler[1]);
+		float pc[8] = {(float)rt->aw, (float)rt->ah, 1.f / (float)rt->aw, 1.f / (float)rt->ah, 0.35f, 0.f, 0.f, 0.f};
+		xsdk_gpu_set_pixel_constants(GXM_PRESENT_FRAG_PUSH, pc, GXM_PRESENT_FRAG_PUSH_REGISTERS);
+		g_set.valid = false;
+	} else {
+		set_program(&rt->tex, 1, -1.f);
+	}
 	quad(0, 0, (float)g_display_w, (float)g_display_h, 0.f, 0.f, (float)w / (float)rt->aw, (float)h / (float)rt->ah,
 		0.f, 0xFFFFFFFFu);
 	times_update();

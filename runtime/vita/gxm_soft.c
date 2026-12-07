@@ -1049,6 +1049,11 @@ static struct {
 	uint32_t w, h, *rgba;
 } g_pack;
 
+#if defined(__PPC__) || defined(__powerpc__)
+#define SEP_CHAR '\\'
+#else
+#define SEP_CHAR '/'
+#endif
 static void pack_load(void)
 {
 	const char *program = gow_vita_program();
@@ -1059,8 +1064,17 @@ static void pack_load(void)
 	snprintf(g_pack.program, sizeof g_pack.program, "%s", program);
 	g_pack.loaded = true;
 	char name[48];
-	snprintf(name, sizeof name, "xbox_font_%s.bin", program);
-	FILE *f = fopen(name, "rb");
+	/* Brazilian Portuguese: the font with ã and õ (tools/make_font_ptbr.py) in pt-BR/ when there */
+	FILE *f = 0;
+	if (gow_lang()) {
+		snprintf(name, sizeof name, "pt-BR%cxbox_font_%s.bin", SEP_CHAR, program);
+		f = fopen(name, "rb");
+	}
+	if (!f) {
+		snprintf(name, sizeof name, "xbox_font_%s.bin", program);
+		f = fopen(name, "rb");
+	}
+	xsdk_log_write("vita: font: %s%s", name, f ? "" : " (none)");
 	if (!f)
 		return;
 	uint8_t head[20];
@@ -4565,36 +4579,6 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	inspect_cached(fgxp, &d.fp, true);
 	if (d.fp.yuv[0] && d.fp.yuv[1] && d.fp.yuv[2])
 		gow_movie_fill(s->textures[0], s->textures[1], s->textures[2]); /* a converted movie's frame (movie.c) */
-	if (d.fp.yuv[0] && d.fp.yuv[1] && d.fp.yuv[2]) {
-		/* diagnostics: each new Bink frame's planes, hashed (the x86 build and the console's compared frame by frame:
-		 * the movies' colours drift on the console) */
-		static uint32_t last_y, n;
-		uint32_t hs[3];
-		for (int k = 0; k < 3; ++k) {
-			const uint32_t *t = s->textures[k];
-			uint32_t w = t[2] & 0xFFFFu, h = t[2] >> 16, st = (t[3] & 0xFFFFu) ? (t[3] & 0xFFFFu) : (w + 7u) & ~7u;
-			uint32_t hh = 2166136261u;
-			if (w && h && gow_guest_range_valid(t[0], st * h))
-				for (uint32_t y = 0; y < h; ++y)
-					for (uint32_t x = 0; x < w; x += 4u)
-						hh = (hh ^ RD32(t[0] + y * st + x)) * 16777619u;
-			hs[k] = hh;
-		}
-		if (hs[0] != last_y && n < 400u) {
-			last_y = hs[0];
-			++n;
-			uint32_t cw = s->textures[1][2] & 0xFFFFu, ch = s->textures[1][2] >> 16;
-			uint32_t cst = (s->textures[1][3] & 0xFFFFu) ? (s->textures[1][3] & 0xFFFFu) : (cw + 7u) & ~7u;
-			uint32_t sum[2] = {0, 0};
-			for (int k = 1; k < 3; ++k)
-				for (uint32_t y = 0; y < ch; y += 8u)
-					for (uint32_t x = 0; x < cw; x += 8u)
-						sum[k - 1] += RD8(s->textures[k][0] + y * cst + x);
-			uint32_t cnt = ((ch + 7u) / 8u) * ((cw + 7u) / 8u);
-			xsdk_log_write("vita: Bink frame %u: Y %08X Cr %08X Cb %08X (Cr mean %u, Cb mean %u)", n, hs[0], hs[1], hs[2],
-				cnt ? sum[0] / cnt : 0u, cnt ? sum[1] / cnt : 0u);
-		}
-	}
 	{
 		/* each program pair once: what the rasterizer made of it */
 		/* (each new pair logged once: a hash set; the list searched from its start at every change of programs, ~1000

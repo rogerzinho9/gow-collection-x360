@@ -28,6 +28,8 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Cutscenes sem travar (vídeos convertidos para MPEG-1, `movies_x360/`) | ✅ | ✅ |
 | Gameplay | ✅ primeira fase testada | ✅ primeira fase testada |
 | Áudio (música, vozes, efeitos) | ✅ | ✅ |
+| Idioma: inglês ou português do Brasil (tela de escolha ao iniciar) | ✅ | ✅ |
+| Salvar o progresso | ❓ não testado | ❌ ainda não funciona |
 | Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
 | Gráficos no console | ✅ sem glitches; névoa correta | ✅ sem glitches; névoa correta |
 | Desempenho no console | ❓ gameplay ainda não medido | ⚠️ 17–19 fps no começo de Rodes; 10–13 fps em cenas com 700–800+ modelos |
@@ -53,6 +55,21 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 
 ### Corrigido recentemente
 
+- **Português do Brasil:** ao ligar, uma tela com as bandeiras dos EUA e do Brasil escolhe o idioma (direcional e A).
+  Em português, aviso de saúde, menus, legendas, tutoriais e textos dos dois jogos vêm da tradução da versão Android,
+  aplicada por ferramentas deste repositório (`tools/make_translation.py`, `tools/flp_labels.py`,
+  `tools/make_font_ptbr.py`) a cópias dos arquivos do jogo em `pt-BR/`. A fonte ganhou `ã` e `õ`, e as maiúsculas
+  acentuadas aparecem como versaletes acentuadas (`VOCê`), porque na fonte do jogo as maiúsculas acentuadas são ícones
+  de botão. A escolha fica em `language.txt` e passa para o `gow2.xex`.
+- **Controles como no PS2:** o port se apresenta ao jogo como um PS TV, que tem L2/R2/L3/R3 próprios e não usa os
+  painéis de toque: LB defender, RB agarrar/interagir, LT magia, RT abrir baús, portas e mecanismos, LS + RS Fúria
+  dos Deuses. Os ícones dos menus aparecem como botões do Xbox. `handheld.txt` ao lado do XEX volta ao modo do Vita.
+- **Cutscenes mais fluidas e nítidas:** o MPEG é decodificado numa thread própria, alguns quadros à frente, e enviado
+  à GPU já pronto (antes caía para ~18 fps no console). Durante os vídeos, a imagem é ampliada para a tela com filtro
+  bicúbico e um leve realce de nitidez, em vez do bilinear.
+- **Velocidade do jogo equilibrada:** o passo de simulação acompanha o tempo real em passos de 1/30 e 1/20 s
+  alternados e suavizados, sem saltos bruscos de velocidade em combate (`fixed_step.txt`: passo fixo de 1/30 s;
+  `real_step.txt`: o passo original do jogo).
 - **Queda do GoW II no console:** uma otimização de chamadas de função regravava valores antigos nos registradores
   depois de alguns saltos internos, e o interpretador de scripts lia um nome nulo. Agora ela vale só para chamadas
   normais; conferido com 1,7 bilhão de registradores verificados num build de teste no PC.
@@ -75,8 +92,10 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
   `gow: object lookup without a name` no log; falta confirmar no console e achar a causa.
 - Piscadas de alguns modelos só no X360 Mobile.
 - Mensagem `SndStreamBufferLocationTracker full` no log de áudio do GoW II.
-- O salvamento ainda não está implementado.
-- Botões PlayStation ainda aparecem em alguns tutoriais e QTEs (os que vêm da fonte do jogo).
+- **Salvar no GoW II** ainda não funciona: o log (`vita: save watch:`) acompanha o pedido de salvamento para achar
+  onde ele para.
+- No GoW II em português, o "Espartano" da escolha de dificuldade encosta no "(Normal)" ao lado quando selecionado (o
+  menu tem colunas fixas para o nome em inglês, mais curto).
 
 ## Instalação no console (RGH/JTAG)
 
@@ -92,6 +111,10 @@ God Of War Collection/
   shaders_x360.pack
   xbox_font_gow1.bin xbox_font_gow2.bin
   exec/            dados dos jogos (do Vita)
+  pt-BR/           a tradução (ver "Tradução"): System.psarc, exec/gow1_psp2_SCEA.psarc, exec/gow2_psp2_SCEA.psarc,
+                   xbox_font_gow1.bin, xbox_font_gow2.bin; sem ela, o português usa os arquivos em inglês
+  language.txt     (criado pelo jogo) o idioma escolhido: en ou pt-BR
+  handheld.txt     (opcional, vazio) controles do Vita (L/R e painéis de toque) em vez dos do PS TV / PS2
   movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
   old_cores.txt    (opcional, vazio) threads nos núcleos como antes, para comparar o desempenho
   no_lazy_memory.txt (opcional, vazio) volta a entregar de uma vez toda a memória que o jogo reserva
@@ -148,6 +171,21 @@ ou por correções) antes de compilar.
 Copie os dois XEX e os dados para uma pasta com o layout de "Instalação no console" acima: `default.xex`, `gow2.xex`, as
 imagens `*.img` e `System.psarc` da recompilação, `exec/` do jogo decriptado, `shaders_x360.pack`, as fontes
 `xbox_font_*.bin` e `movies_x360/` (ver Cutscenes).
+
+### Tradução (português do Brasil)
+
+Os textos vêm da tradução da versão Android (`games/gow/traducoes/pt-BR/fontes/` daquele projeto: `gow1.txt`,
+`gow2.txt`, `rotulos_gow1.tsv`). As ferramentas daqui gravam cópias traduzidas dos arquivos do jogo, que vão para
+`pt-BR/` no pendrive e nunca para o repositório:
+
+```sh
+F=.../traducoes/pt-BR/fontes; O=pt-BR
+tools/make_translation.py gow1 gow_decrypted/exec/gow1_psp2_SCEA.psarc $F/gow1.txt $O/exec/gow1_psp2_SCEA.psarc $F/rotulos_gow1.tsv
+tools/make_translation.py gow2 gow_decrypted/exec/gow2_psp2_SCEA.psarc $F/gow2.txt $O/exec/gow2_psp2_SCEA.psarc
+tools/make_translation.py system System.psarc $O/System.psarc      # o aviso de saúde
+tools/make_font_ptbr.py xbox_font_gow1.bin $O/xbox_font_gow1.bin   # ã e õ na fonte
+tools/make_font_ptbr.py xbox_font_gow2.bin $O/xbox_font_gow2.bin
+```
 
 ### Cutscenes
 

@@ -84,9 +84,12 @@ static void relaunch(const char *path)
 		candidates[1] = "game:\\default.xex";
 		candidates[2] = "game:\\gow_collection.xex";
 	}
+	/* the language chosen goes along (gow_lang_choose reads it there) */
+	char data[160];
+	snprintf(data, sizeof data, "%s;lang=%s", path, gow_lang_code());
 	for (int i = 0; i < 3 && candidates[i]; ++i) {
-		xsdk_log_write("gow: relaunching %s for %s", candidates[i], path);
-		xsdk_launch(candidates[i], path, strlen(path) + 1u);
+		xsdk_log_write("gow: relaunching %s for %s", candidates[i], data);
+		xsdk_launch(candidates[i], data, strlen(data) + 1u);
 	}
 	xsdk_log_write("gow: relaunch failed");
 }
@@ -104,6 +107,8 @@ static void *menu_thread(void *arg)
 	const uint32_t entries[] = {GOW_MENU_ENTRY, GOW_GOW1_ENTRY, GOW_GOW2_ENTRY};
 	const char *program = programs[game];
 	log_memory("at start");
+	/* English or Portuguese: the screen before the collection's start (or the choice the other XEX passed on) */
+	gow_lang_choose(launch);
 	uint32_t entry = entries[game];
 	xsdk_log_write("gow: launch data \"%s\": starting %s", launch, program);
 	/* GoW I runs in the collection's XEX, whose log (default.log) the menu's next start overwrites: the game's own

@@ -98,6 +98,13 @@ uint64_t gow_hle_main_wait_ns(void);
 /* touches on the front screen and the rear panel (hle_sys.c) */
 void gow_hle_touch_set(bool front, bool rear);
 bool gow_hle_pstv(void);
+/* the games' language (hle_sys.c): 0 English, 1 Brazilian Portuguese */
+int gow_lang(void);
+const char *gow_lang_code(void);
+void gow_lang_set(int lang);
+void gow_lang_choose(const char *launch_data);
+bool gow_lang_screen(int *sel);
+void gow_lang_input(bool left, bool right, bool confirm);
 void gow_hle_ctrl_set_sticks(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry);
 
 /* One line for the screen: what the guest is doing (set by the runtime, read by the renderer; any thread). */
@@ -113,6 +120,7 @@ void gow_movie_close(void);
 void gow_movie_do_frame(Cpu *c);
 int gow_movie_skip_decode(void);
 void gow_movie_fill(const uint32_t *y, const uint32_t *cr, const uint32_t *cb);
+const uint32_t *gow_movie_packed(uint32_t *id, uint32_t *w, uint32_t *h);
 uint32_t gow_hle_thread_mutex_id(void);
 /* around a blocking wait: a FIOS thread gives its turn back (the Vita runs FIOS's threads one at a time) */
 void gow_hle_block_begin(void);
