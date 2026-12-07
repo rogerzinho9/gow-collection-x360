@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""A translated copy of a game's .psarc: the PS TV's texts (wad/_VitaTV/r_perma.wad_psp2, the MSGS_TXT record of
+GoW II, msgs_en.txt of GoW I) replaced by a translation in the game's message format ('*N*' then the message's lines,
+UTF-8), as the Android port's translations (games/gow/traducoes/<code>/fontes/<game>.txt there) are written.
+
+    make_translation.py <gow1|gow2> <original .psarc> <translation .txt> <out .psarc> [labels .tsv]
+
+GoW I's menus are not in its messages but in fixed labels of its FLP menus (FLP_Shell, the main menu, in
+wad/_VitaTV/r_shella; FLP_HUD, the pause menu, in r_perma): the Android port's table of them (rotulos_gow1.tsv there:
+record, label index, text) is applied by tools/flp_labels.py when given.
+
+The port shows the PS TV's texts (runtime/vita/hle_sys.c, gow_hle_pstv). The copy is the original with the new WAD
+added at its end: the table of block sizes grows by the WAD's blocks, every offset moves by as much, and the WAD's
+entry points at the new blocks; nothing else changes. Your own game's data: the output never goes in the repository.
+
+Letters the game's HUD font has no glyph for are written as the nearest it has (as the Android port does): its
+accented capitals are the Vita's button icons there, and it has no ã / õ.
+"""
+import re
+import struct
+import sys
+import unicodedata
+import zlib
+
+TEXT_WAD = 'wad/_VitaTV/r_perma.wad_psp2'
+TEXT_REC = {'gow1': 'msgs_en.txt', 'gow2': 'MSGS_TXT'}
+LABEL_WAD = {'FLP_Shell': 'wad/_VitaTV/r_shella.wad_psp2', 'FLP_HUD': TEXT_WAD}
+NOBODY = {'gow1': (24,), 'gow2': (0, 2, 3, 24)}  # record tags with no body (their size field is a value)
+
+FONT_OK = set(chr(c) for c in range(0x20, 0x7f)) | set('¡©®°¿ÌÍÎÏÛÜßàáâäçèéêëìíîïñòóôöùúûü')
+FONT_FIX = {'À': 'A', 'Á': 'A', 'Â': 'A', 'Ä': 'A', 'Ã': 'A', 'Ç': 'C', 'È': 'E', 'É': 'E', 'Ê': 'E', 'Ë': 'E',
+            'Ñ': 'N', 'Ò': 'O', 'Ó': 'O', 'Ô': 'O', 'Ö': 'O', 'Õ': 'O', 'Ù': 'U', 'Ú': 'U', 'ã': 'ä', 'õ': 'ö',
+            'œ': 'oe', 'Œ': 'OE', 'æ': 'ae', 'Æ': 'AE', '«': '"', '»': '"', '“': '"', '”': '"',
+            '„': '"', '‘': "'", '’': "'", '‚': "'", '…': '...', '–': '-',
+            '—': '-', ' ': ' ', ' ': ' ', '﻿': ''}
+
+
+def font_fix(text):
+    out, changed, missing = [], 0, set()
+    for ch in text:
+        if ch in '\r\n\t' or ch in FONT_OK:
+            out.append(ch)
+            continue
+        to = FONT_FIX.get(ch)
+        if to is None:
+            base = ''.join(c for c in unicodedata.normalize('NFKD', ch) if not unicodedata.combining(c))
+            to = base if base and all(c in FONT_OK for c in base) else ''
+            missing.add(ch)
+        out.append(to)
+        changed += 1
+    return ''.join(out), changed, missing
+
+
+def msgs_need(body):
+    """(messages, lines) the game counts reading the text: '*N*' (or '*N*H' / '*N*T') opens a message"""
+    count = lines = 0
+    pending = False
+    for t in re.split(rb'[\r\n]+', body.split(b'\0')[0]):
+        if not t or t.startswith(b'//'):
+            continue
+        if t.startswith(b'*') and (t.endswith(b'*') or (len(t) > 2 and t[-2:-1] == b'*' and t[-1:] in b'HT')):
+            pending = True
+            continue
+        if pending:
+            count, pending = count + 1, False
+        lines += 1
+    return count, lines
+
+
+# ---- PSARC
+def psarc_read(path):
+    f = open(path, 'rb')
+    head = f.read(32)
+    magic, ver, comp, toc_len, ent_size, n, block, flags = struct.unpack('>4sI4sIIIII', head)
+    assert magic == b'PSAR' and comp == b'zlib', (magic, comp)
+    toc = f.read(toc_len - 32)
+    w = 2 if block <= 0x10000 else 3 if block <= 0x1000000 else 4
+    ents = []
+    for i in range(n):
+        e = toc[i * ent_size:(i + 1) * ent_size]
+        ents.append([e[:16], struct.unpack('>I', e[16:20])[0], int.from_bytes(e[20:25], 'big'),
+                     int.from_bytes(e[25:30], 'big'), e[30:]])
+    tab = toc[n * ent_size:]
+    zs = [int.from_bytes(tab[k:k + w], 'big') for k in range(0, len(tab) - w + 1, w)]
+    return f, dict(head=head, ver=ver, toc_len=toc_len, ent_size=ent_size, block=block, flags=flags, w=w, ents=ents,
+                   zs=zs)
+
+
+def psarc_file(f, p, i):
+    _, idx, size, off, _ = p['ents'][i]
+    out = bytearray()
+    f.seek(off)
+    while len(out) < size:
+        z = p['zs'][idx]
+        want = min(p['block'], size - len(out))
+        raw = f.read(z if z else p['block'])
+        if z and z != want:
+            raw = zlib.decompress(raw)
+        out += raw[:want]
+        idx += 1
+    return bytes(out)
+
+
+def psarc_write(f, p, path, new):
+    """the original with each entry of `new` {entry: data} pointing at its data, added at the end"""
+    block, w = p['block'], p['w']
+    blocks, where = [], {}
+    f.seek(0, 2)
+    end = f.tell()
+    for target, data in sorted(new.items()):
+        where[target] = (len(p['zs']) + len(blocks), len(data), end + sum(len(b) for _, b in blocks))
+        for o in range(0, len(data), block):
+            raw = data[o:o + block]
+            z = zlib.compress(raw, 9)
+            if len(z) < len(raw):
+                blocks.append((len(z), z))
+            else:
+                blocks.append((0 if len(raw) == block else len(raw), raw))
+    zs = p['zs'] + [z for z, _ in blocks]
+    n, es = len(p['ents']), p['ent_size']
+    toc_len = 32 + n * es + len(zs) * w
+    delta = toc_len - p['toc_len']
+    out = open(path, 'wb')
+    head = bytearray(p['head'])
+    struct.pack_into('>I', head, 12, toc_len)
+    out.write(head)
+    for i, (md5, idx, size, off, rest) in enumerate(p['ents']):
+        if i in where:
+            idx, size, off = where[i]
+        out.write(md5 + struct.pack('>I', idx) + size.to_bytes(5, 'big') + (off + delta).to_bytes(5, 'big') + rest)
+    out.write(b''.join(z.to_bytes(w, 'big') for z in zs))
+    f.seek(p['toc_len'])
+    while True:
+        chunk = f.read(16 << 20)
+        if not chunk:
+            break
+        out.write(chunk)
+    for _, b in blocks:
+        out.write(b)
+    out.close()
+
+
+# ---- WAD records: 32-byte heads (tag u16, flags u16, size u32, name 24), bodies padded to 16
+def wad_records(d, game):
+    o, out = 0, []
+    while o + 32 <= len(d):
+        tag, flags, size = struct.unpack_from('<HHI', d, o)
+        nobody = tag in NOBODY[game]
+        body = d[o + 32:o + 32 + (0 if nobody else size)]
+        out.append({'head': bytearray(d[o:o + 32]), 'tag': tag, 'name': d[o + 8:o + 32].split(b'\0')[0].decode('latin1'),
+                    'body': body, 'nobody': nobody})
+        o = (o + 32 + (0 if nobody else size) + 15) & ~15
+    return out
+
+
+def wad_write(recs):
+    w = bytearray()
+    for r in recs:
+        head = bytearray(r['head'])
+        if not r['nobody']:
+            struct.pack_into('<I', head, 4, len(r['body']))
+        w += head
+        if not r['nobody']:
+            w += r['body']
+            w += bytes((-len(w)) % 16)
+    return bytes(w)
+
+
+def main():
+    if len(sys.argv) < 5:
+        sys.exit(__doc__)
+    game, src, txt, dst = sys.argv[1:5]
+    table = sys.argv[5] if len(sys.argv) > 5 else None
+    f, p = psarc_read(src)
+    names = psarc_file(f, p, 0).decode('latin1').split('\n')
+    wads = {}  # entry -> its records, for the WADs changed
+
+    def wad(name):
+        i = names.index(name) + 1
+        if i not in wads:
+            wads[i] = wad_records(psarc_file(f, p, i), game)
+        return {r['name']: r for r in wads[i]}
+
+    by = wad(TEXT_WAD)
+    text = open(txt, 'rb').read().decode('utf-8').lstrip('\ufeff')
+    fixed, changed, missing = font_fix(text)
+    print('%s: %d letters written as others the font has%s' % (game, changed,
+          (' (no glyph: %s)' % ' '.join(sorted(missing))) if missing else ''))
+    body = re.sub(rb'\r?\n', b'\r\n', fixed.encode('utf-8').rstrip(b'\0'))
+    if not body.endswith(b'\r\n'):
+        body += b'\r\n'
+    body += b'\0\0'
+    by[TEXT_REC[game]]['body'] = body
+    count, lines = msgs_need(body)
+    if 'MSGS_COUNT' in by:  # GoW II sizes its tables by these two (their size field is the value)
+        for name, v in (('MSGS_COUNT', count), ('MSGS_LINES', lines)):
+            r = by[name]
+            old = struct.unpack_from('<I', r['head'], 4)[0]
+            struct.pack_into('<I', r['head'], 4, max(old, v))
+    print('%s: %d messages, %d lines; %s %d bytes' % (game, count, lines, TEXT_REC[game], len(body)))
+    if table:
+        import flp_labels
+        assert game == 'gow1', "the label table is GoW I's"
+        for rec, labels in sorted(flp_labels.read_table(table).items()):
+            r = wad(LABEL_WAD[rec])[rec]
+            fl = flp_labels.FLP(r['body'])
+            assert fl.write() == r['body'], rec + ': not read back as it was'
+            tr = flp_labels.Translator(fl, lambda ch: font_fix(ch)[0])
+            done = sum(tr.apply(i, font_fix(t)[0]) for i, t in sorted(labels.items()))
+            r['body'] = fl.write()
+            print('%s: %d of %d labels translated' % (rec, done, len(labels)))
+    new = {i: wad_write(recs) for i, recs in wads.items()}
+    psarc_write(f, p, dst, new)
+    # read back: the new psarc gives the new WADs, and another entry as before
+    g, q = psarc_read(dst)
+    for i, data in new.items():
+        assert psarc_file(g, q, i) == data
+    other = next(i for i in range(1, len(p['ents'])) if i not in new)
+    assert psarc_file(g, q, other) == psarc_file(f, p, other)
+    print('%s written (entries %s)' % (dst, ', '.join(str(i) for i in sorted(new))))
+
+
+if __name__ == '__main__':
+    main()

@@ -97,6 +97,7 @@ bool gow_hle_app0_path(const char *name, char *out, unsigned n);
 uint64_t gow_hle_main_wait_ns(void);
 /* touches on the front screen and the rear panel (hle_sys.c) */
 void gow_hle_touch_set(bool front, bool rear);
+bool gow_hle_pstv(void);
 void gow_hle_ctrl_set_sticks(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry);
 
 /* One line for the screen: what the guest is doing (set by the runtime, read by the renderer; any thread). */
