@@ -399,6 +399,12 @@ static void h_create_lwmutex(Cpu *c)
 
 static Obj *lwmutex(uint32_t work)
 {
+	/* the cached object without the lock (~2800 lock and unlock calls a frame in fights, each taking g_lock just to
+	 * find its object): a slot is only rewritten when a mutex is made or deleted, under the lock, and a mutex the game
+	 * locks isn't being deleted */
+	uint32_t slot = ((work >> 2) ^ (work >> 12)) & (MAX_OBJS - 1u), hit = __atomic_load_n(&g_work_cache[slot], __ATOMIC_ACQUIRE);
+	if (hit && g_objs[hit - 1u].kind == OBJ_LWMUTEX && g_objs[hit - 1u].work == work)
+		return &g_objs[hit - 1u];
 	pthread_mutex_lock(&g_lock);
 	Obj *o = obj_by_work(work, OBJ_LWMUTEX);
 	pthread_mutex_unlock(&g_lock);
@@ -1161,6 +1167,71 @@ static void h_libc_gettimeofday(Cpu *c)
 	RET(0);
 }
 
+/* sceKernelLibcLocaltime_r / Gmtime_r (const time_t *, struct tm *) and Mktime (struct tm *): the guest's time_t is 32
+ * bits and its struct tm nine ints (sec, min, hour, mday, mon, year, wday, yday, isdst); local time is the console's
+ * clock in its own time zone (xsdk sets TZ from the console's settings at start). Localtime_r answered nothing before:
+ * the game's dates (saves) came from an empty struct */
+static void tm_put(uint32_t a, const struct tm *t)
+{
+	const int f[9] = {t->tm_sec, t->tm_min, t->tm_hour, t->tm_mday, t->tm_mon, t->tm_year, t->tm_wday, t->tm_yday,
+		t->tm_isdst};
+	for (uint32_t i = 0; i < 9u; ++i)
+		WR32(a + 4u * i, (uint32_t)f[i]);
+}
+
+static void h_libc_localtime_r(Cpu *c)
+{
+	if (!A0 || !A1) {
+		RET(0);
+		return;
+	}
+	time_t t = (time_t)(int32_t)RD32(A0);
+	struct tm out;
+	if (!localtime_r(&t, &out)) {
+		RET(0);
+		return;
+	}
+	tm_put(A1, &out);
+	RET(A1);
+}
+
+static void h_libc_gmtime_r(Cpu *c)
+{
+	if (!A0 || !A1) {
+		RET(0);
+		return;
+	}
+	time_t t = (time_t)(int32_t)RD32(A0);
+	struct tm out;
+	if (!gmtime_r(&t, &out)) {
+		RET(0);
+		return;
+	}
+	tm_put(A1, &out);
+	RET(A1);
+}
+
+static void h_libc_mktime(Cpu *c)
+{
+	if (!A0) {
+		RET(0xFFFFFFFFu);
+		return;
+	}
+	struct tm t;
+	memset(&t, 0, sizeof t);
+	t.tm_sec = (int)RD32(A0);
+	t.tm_min = (int)RD32(A0 + 4);
+	t.tm_hour = (int)RD32(A0 + 8);
+	t.tm_mday = (int)RD32(A0 + 12);
+	t.tm_mon = (int)RD32(A0 + 16);
+	t.tm_year = (int)RD32(A0 + 20);
+	t.tm_isdst = (int)RD32(A0 + 32);
+	time_t r = mktime(&t);
+	if (r != (time_t)-1)
+		tm_put(A0, &t);
+	RET((uint32_t)r);
+}
+
 /* ---- guest printf ---- */
 /* AAPCS variadic arguments: core registers from `next`, then the stack; 64-bit values take an even register pair or
  * an 8-aligned stack slot */
@@ -1450,6 +1521,9 @@ const GowHleEntry gow_hle_thread[] = {
 	{"sceKernelLibcTime", h_libc_time},
 	{"sceKernelLibcClock", h_libc_clock},
 	{"sceKernelLibcGettimeofday", h_libc_gettimeofday},
+	{"sceKernelLibcLocaltime_r", h_libc_localtime_r},
+	{"sceKernelLibcGmtime_r", h_libc_gmtime_r},
+	{"sceKernelLibcMktime", h_libc_mktime},
 	{"sceClibSnprintf", h_snprintf},
 	{"snprintf", h_snprintf},
 	{"sprintf", h_sprintf},

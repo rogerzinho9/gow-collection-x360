@@ -504,18 +504,23 @@ uint64_t gow_hle_display_behind_us(void)
 /* The games' simulation step. Their frame function measures the last frame and moves the world on by that time, from
  * 1/60 to 4/60 s: on a frame the console draws in 110 ms everything jumps 4/60 s at once. The engine has a fixed step
  * too (a flag off, then 60 / rate vblanks): taken here, with the vblanks the game waits for each frame (2, the Vita's
- * 30 fps), so each frame shown is one step, never skipped; slower than 30 fps the game runs slower instead. A file
- * frameskip.txt beside the XEX leaves the game's own step. The addresses are the two programs' data (only their frame
- * function reads them); nothing is written unless they hold what the games ship with. */
+ * 30 fps), so each frame shown is one step, never skipped; slower than 30 fps the game runs slower instead. That
+ * was the default until 2026-12-06: fights with many enemies (17-20 fps) played in slow motion and the game seemed
+ * to speed up whenever the frame rate came back to 30 (the user: "at times the game gets very fast; make it like the
+ * PS2 version"). The game's own step is the default now: the world moves by the time that passed, as on the PS2, at
+ * a steady speed whatever the frame rate (still at most 30 frames a second). A file fixed_step.txt beside the XEX
+ * brings the fixed step back. The addresses are the two programs' data (only their frame function reads them);
+ * nothing is written unless they hold what the games ship with. */
 static bool frameskip_file(void)
 {
 	static int have = -1;
 	if (have < 0) {
-		FILE *f = fopen("frameskip.txt", "rb");
-		have = f != 0;
+		FILE *f = fopen("fixed_step.txt", "rb");
+		have = f == 0;
 		if (f)
 			fclose(f);
-		xsdk_log_write("vita: simulation step: %s", have ? "the game's own (frameskip.txt)" : "fixed, one a frame shown");
+		xsdk_log_write("vita: simulation step: %s", have ? "the game's own (real time, as on the PS2)"
+			: "fixed, one a frame shown (fixed_step.txt)");
 	}
 	return have != 0;
 }

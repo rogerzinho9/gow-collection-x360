@@ -29,7 +29,7 @@
 #if defined(__PPC__) || defined(__powerpc__)
 #define SEP '\\'
 static char g_app0[256] = "game:";
-static char g_save[256] = "cache:";
+static char g_save[256] = "game:\\saves"; /* beside the XEX (cache: is the console's scratch partition: emptied at will, and its GOW1 folder never made) */
 #else
 #define SEP '/'
 static char g_app0[256] = ".";
@@ -70,11 +70,8 @@ static void guest_string(uint32_t address, char *out, size_t size)
 }
 
 /* "app0:/System.psarc" -> "<app0 root>/System.psarc" */
-static bool host_path(uint32_t guest, char *out, size_t size, char *shown, size_t shown_size)
+static bool host_path_of(const char *p, char *out, size_t size)
 {
-	char p[300];
-	guest_string(guest, p, sizeof p);
-	snprintf(shown, shown_size, "%s", p);
 	const char *rest = 0, *root = 0;
 	if (!strncmp(p, "app0:", 5)) {
 		root = g_app0;
@@ -94,6 +91,14 @@ static bool host_path(uint32_t guest, char *out, size_t size, char *shown, size_
 	if (!*rest && n && n < size)
 		out[n - 1] = 0; /* the root itself */
 	return true;
+}
+
+static bool host_path(uint32_t guest, char *out, size_t size, char *shown, size_t shown_size)
+{
+	char p[300];
+	guest_string(guest, p, sizeof p);
+	snprintf(shown, shown_size, "%s", p);
+	return host_path_of(p, out, size);
 }
 
 static Fd *fd_get(uint32_t fd)
@@ -513,6 +518,94 @@ static void h_mkdir(Cpu *c)
 	RET(0);
 }
 
+/* ---- AppUtil save data: the game's saves through sceAppUtilSaveDataDataSave, read back with sceIoOpen ----
+ * Answered 0 and written nowhere before: nothing the game saved was there at the next start */
+static void make_parents(const char *path)
+{
+	char d[300];
+	snprintf(d, sizeof d, "%s", path);
+	size_t root = strlen(g_save);
+	for (size_t i = root + 1; d[i]; ++i)
+		if (d[i] == SEP) {
+			d[i] = 0;
+			mkdir(d, 0777);
+			d[i] = SEP;
+		}
+}
+
+static bool save_path(uint32_t guest, char *out, size_t size, char *shown, size_t shown_size)
+{
+	char p[300], q[320];
+	guest_string(guest, p, sizeof p);
+	if (strncmp(p, "savedata0:", 10))
+		snprintf(q, sizeof q, "savedata0:/%s", p);
+	else
+		snprintf(q, sizeof q, "%s", p);
+	snprintf(shown, shown_size, "%.290s", q);
+	return host_path_of(q, out, size);
+}
+
+/* sceAppUtilSaveDataDataSave(SceAppUtilSaveDataFileSlot *, SceAppUtilSaveDataFile *, count, mount point *, required
+ * KB *): each file {path, buffer, size, (pad), s64 offset, mode, progress delta, reserved[32]} (64 bytes); mode 2 a
+ * folder, else the bytes written at the offset (bit 0: the file cut to them first) */
+static void h_savedata_save(Cpu *c)
+{
+	uint32_t files = A1, n = A2, need = SARG(0);
+	mkdir(g_save, 0777);
+	int err = 0;
+	for (uint32_t i = 0; files && i < n && i < 64u; ++i) {
+		uint32_t f = files + 64u * i, buf = RD32(f + 4), size = RD32(f + 8), mode = RD32(f + 24);
+		uint64_t off = RD64(f + 16);
+		char path[300], shown[300];
+		if (!save_path(RD32(f), path, sizeof path, shown, sizeof shown)) {
+			err++;
+			continue;
+		}
+		make_parents(path);
+		if (mode == 2u) {
+			mkdir(path, 0777);
+			continue;
+		}
+		FILE *fp = (mode & 1u) ? 0 : fopen(path, "r+b");
+		if (!fp)
+			fp = fopen(path, "wb");
+		bool ok = fp != 0;
+		if (ok && off)
+			ok = fseek(fp, (long)off, SEEK_SET) == 0;
+		if (ok && size && buf) {
+			const void *h = gow_guest_host_ptr(buf, size);
+			if (h)
+				ok = fwrite(h, 1, size, fp) == size;
+			else
+				for (uint32_t k = 0; k < size && ok; ++k)
+					ok = fputc(RD8(buf + k), fp) != EOF;
+		}
+		if (fp)
+			ok = fclose(fp) == 0 && ok;
+		static unsigned said;
+		if (said++ < 40u || !ok)
+			xsdk_log_write("vita: save: %s, %u bytes at %u -> %s (%s)", shown, (unsigned)size, (unsigned)off, path,
+				ok ? "written" : "FAILED");
+		err += !ok;
+	}
+	if (need)
+		WR32(need, 0);
+	RET(err ? 0x80100800u /* SCE_APPUTIL_ERROR_PARAMETER: a general failure */ : 0u);
+}
+
+/* sceAppUtilSaveDataDataRemove(slot *, SceAppUtilSaveDataRemoveItem {path, mode, reserved[36]} *, count, mount *) */
+static void h_savedata_remove(Cpu *c)
+{
+	for (uint32_t i = 0; A1 && i < A2 && i < 64u; ++i) {
+		char path[300], shown[300];
+		if (save_path(RD32(A1 + 44u * i), path, sizeof path, shown, sizeof shown)) {
+			remove(path);
+			xsdk_log_write("vita: save removed: %s", shown);
+		}
+	}
+	RET(0);
+}
+
 static void h_remove(Cpu *c)
 {
 	char path[300], shown[300];
@@ -532,6 +625,9 @@ const GowHleEntry gow_hle_io[] = {
 	{"sceIoDread", h_dread},
 	{"sceIoDclose", h_close},
 	{"sceIoMkdir", h_mkdir},
+	{"sceAppUtilSaveDataDataSave", h_savedata_save},
+	{"sceAppUtilSaveDataDataRemove", h_savedata_remove},
+	{"sceAppUtilSaveDataSlotGetParam", h_ok},
 	{"sceIoRemove", h_remove},
 	{"sceIoSync", h_ok},
 	{"sceIoSyncByFd", h_ok},
