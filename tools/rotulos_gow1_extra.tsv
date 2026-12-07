@@ -1,0 +1,78 @@
+# GoW I's FLP labels (PS TV menus: FLP_HUD in wad/_VitaTV/r_perma, FLP_Shell in wad/_VitaTV/r_shella) that the
+# Android port's table (rotulos_gow1.tsv) leaves in English, in Brazilian Portuguese; and the DualShock's shoulder and
+# stick names as the Xbox 360 pad's. Record <TAB> label index <TAB> text ('|' between lines, '@' the original's room for
+# an icon, kept in place). Given to tools/make_translation.py after the Android table.
+FLP_HUD	1	Você obteve um Olho da Górgona.
+FLP_HUD	3	Você obteve uma Pena da Fênix.
+FLP_HUD	6	Sacrifício aceito.
+FLP_HUD	8	Golpes
+FLP_HUD	15	Deseja mudar para o Modo Fácil?
+FLP_HUD	16	(Só o combate será afetado por esta mudança)
+FLP_HUD	19	Tem certeza de que quer sair do jogo?
+FLP_HUD	21	Deseja salvar o jogo?
+FLP_HUD	22	Deseja salvar seu progresso?
+FLP_HUD	29	Selecione o arquivo para carregar.
+FLP_HUD	30	Selecione o arquivo para salvar.
+FLP_HUD	33	Erro ao salvar.
+FLP_HUD	34	Jogo salvo.
+FLP_HUD	35	Salvando o jogo.
+FLP_HUD	36	Não desligue o console.
+FLP_HUD	37	Criar um novo arquivo de God of War?
+FLP_HUD	38	Substituir o arquivo de God of War?
+FLP_HUD	39	Nenhum dado de God of War encontrado.
+FLP_HUD	40	Jogo carregado.
+FLP_HUD	41	Erro ao carregar.
+FLP_HUD	42	Carregando o jogo.
+FLP_HUD	43	Carregar o arquivo de God of War?
+FLP_HUD	50	Espaço livre insuficiente para|um novo jogo salvo.
+FLP_HUD	51	São necessários pelo menos 454KB livres|para os dados de God of War.
+FLP_HUD	53	Deseja formatar?
+FLP_HUD	67	Tem certeza de que quer reiniciar?
+FLP_HUD	85	LB
+FLP_HUD	86	RB
+FLP_HUD	89	LS
+FLP_HUD	90	RS
+FLP_HUD	92	Deseja manter esta configuração?
+FLP_HUD	95	Deseja continuar?
+FLP_HUD	109	Descer: segure@
+FLP_HUD	110	Subir: segure@ou
+FLP_HUD	111	Impulso: segure@
+FLP_HUD	145	- Lâmina Mais Poderosa
+FLP_HUD	149	- Almas Mais Poderosas
+FLP_HUD	161	Faltam
+FLP_HUD	162	orbes
+FLP_HUD	163	para melhorar o item.
+FLP_HUD	167	Nova Habilidade: - Fúria dos Deuses
+FLP_HUD	168	Com o medidor cheio,@
+FLP_HUD	169	aperte (@+      ) para ativar.
+FLP_HUD	170	Nível 2 - Novos Golpes:
+FLP_HUD	171	Nível 3 - Novos Golpes:
+FLP_HUD	172	Nível 4 - Novos Golpes:
+FLP_HUD	173	Nível 5 - Novos Golpes:
+FLP_HUD	174	- Ira de Poseidon:
+FLP_HUD	175	(+ aperte rápido@)
+FLP_HUD	176	LT
+FLP_HUD	188	RT
+FLP_Shell	34	LS
+FLP_Shell	35	RS
+FLP_Shell	41	LB
+FLP_Shell	42	RB
+FLP_Shell	47	Carregar os Tesouros desbloqueados?
+FLP_Shell	50	Deseja começar o jogo?
+FLP_Shell	52	Selecione o arquivo para carregar.
+FLP_Shell	53	Selecione o arquivo para salvar.
+FLP_Shell	57	Erro ao salvar.
+FLP_Shell	58	Jogo salvo.
+FLP_Shell	59	Salvando o jogo.
+FLP_Shell	60	Não desligue o console.
+FLP_Shell	61	Criar um novo arquivo de God of War?
+FLP_Shell	62	Substituir o arquivo de God of War?
+FLP_Shell	63	Nenhum dado de God of War encontrado.
+FLP_Shell	64	Jogo carregado.
+FLP_Shell	65	Erro ao carregar.
+FLP_Shell	66	Carregando o jogo.
+FLP_Shell	67	Carregar o arquivo de God of War?
+FLP_Shell	74	Espaço livre insuficiente para|um novo jogo salvo.
+FLP_Shell	76	Deseja formatar?
+FLP_Shell	79	Deseja continuar?
+FLP_Shell	81	Deseja manter esta configuração?

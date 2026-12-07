@@ -201,7 +201,7 @@ class Translator:
         cmds = self.f.labels[i] if i < len(self.f.labels) else None
         if not cmds or 'font' not in cmds[0]:
             return False
-        if len(cmds) > 1 or '|' in text:
+        if len(cmds) > 1 or '|' in text or '@' in text:  # '@': the icon's room kept in place (_lines)
             return self._lines(i, cmds, text)
         c0 = cmds[0]
         key = (c0['font'], c0['scale'])

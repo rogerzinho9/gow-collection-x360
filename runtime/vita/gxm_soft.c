@@ -2349,9 +2349,11 @@ static bool replace_header_ball(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 	bool in_box = g_ball.target == s->target && lx >= g_ball.x0 - 2.f && hx <= g_ball.x1 + 2.f &&
 		ly >= g_ball.y0 - 2.f && hy <= g_ball.y1 + 2.f;
 	if (g_ball.after) {
-		g_ball.after = false;
+		/* the letter's shadow, and the rest of the label: the PS TV's "L1" / "R1" draw a "1" after the letter (and
+		 * its shadow), which stayed over the Xbox button */
 		if (in_box && tw == 256u && th == 256u)
-			return true; /* the letter's shadow */
+			return true;
+		g_ball.after = false;
 	}
 	if (g_ball.held && in_box && tw == 256u && th == 256u) {
 		g_ball.held = false;
@@ -2364,7 +2366,8 @@ static bool replace_header_ball(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 			return false;
 		/* the shoulder button (2:1) on the ball, centred on the letter: about 0.7 of the ball's height (gxm_gpu_key
 		 * draws a box h high at 1.6 h + 4) */
-		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, h = (g_ball.y1 - g_ball.y0) * 0.36f;
+		/* the PS TV's labels are "L1" / "R1": their middle is about the letter's right edge */
+		float cx = gow_hle_pstv() ? hx : (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, h = (g_ball.y1 - g_ball.y0) * 0.36f;
 		GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
 		gxm_gpu_key(cx - h, cy - h * 0.5f, cx + h, cy + h * 0.5f, key, ucol[3], &st);
 		g_ball.after = true;
@@ -2380,6 +2383,27 @@ static bool replace_header_ball(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 	return false;
 }
 #endif
+
+/* diagnostics: each kind of small flat model piece (a PlayStation symbol's shape) said once in the log, with its colour,
+ * size and place, so that the symbols of the PS TV's prompts (quick time events, "R1" to open) can be told apart */
+static void symbol_seen(DrawCtx *d, uint32_t count, float lx, float ly, float hx, float hy, const float ucol[4], bool flat,
+	bool in_disc)
+{
+	static uint32_t seen[96];
+	static unsigned n;
+	if (!flat || n >= 96u || count > 300u)
+		return;
+	uint32_t key = count << 12 | (uint32_t)(ucol[0] * 7.f + 0.5f) << 8 | (uint32_t)(ucol[1] * 7.f + 0.5f) << 4 |
+		(uint32_t)(ucol[2] * 7.f + 0.5f);
+	for (unsigned k = 0; k < n; ++k)
+		if (seen[k] == key)
+			return;
+	seen[n++] = key;
+	xsdk_log_write("vita: GXM: flat piece %u indices, %.0fx%.0f at %.0f,%.0f, colour %.2f %.2f %.2f %.2f, %s, %s",
+		(unsigned)count, hx - lx, hy - ly, lx, ly, ucol[0], ucol[1], ucol[2], ucol[3],
+		button_of_symbol(count) >= 0 ? "a known symbol" : "not a known symbol", in_disc ? "on a disc" : "alone");
+	(void)d;
+}
 
 /* true when the draw is part of a PlayStation button icon and was replaced */
 static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
@@ -2397,6 +2421,9 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 			return false;
 		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
 	}
+	bool flat = !d->fp.textured || (d->tw <= 8u && d->th <= 8u);
+	if (hx - lx < 96.f && hy - ly < 96.f && hx - lx > 4.f)
+		symbol_seen(d, count, lx, ly, hx, hy, ucol, flat, g_icon.held && g_icon.target == s->target);
 	if (!(hx - lx < 48.f && hy - ly < 48.f && hx - lx > 4.f))
 		return false;
 	bool grey = ucol[0] < 0.12f && fabsf(ucol[0] - ucol[1]) < 0.01f && fabsf(ucol[1] - ucol[2]) < 0.01f;
@@ -2432,7 +2459,9 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 	/* a disc held from another draw (a grey 90-index mesh elsewhere on the screen) does not cover a symbol away from it */
 	bool in_disc = g_icon.held && g_icon.target == s->target && lx >= g_icon.x0 - 2.f && hx <= g_icon.x1 + 2.f &&
 		ly >= g_icon.y0 - 2.f && hy <= g_icon.y1 + 2.f;
-	if ((white || coloured) && !in_disc && (count <= 36u || count == 288u) && button_of_symbol(count) >= 0 &&
+	/* the symbols are flat (flat above): no texture, or the 4x4 white one. The combat's sparks and trails (small white or coloured
+	 * meshes of 24, 36 or 288 indices with textures of their own) were drawn as X and B buttons on Kratos */
+	if ((white || coloured) && flat && !in_disc && (count <= 36u || count == 288u) && button_of_symbol(count) >= 0 &&
 		((hx - lx < 24.f && hy - ly < 24.f) || (count == 288u && hx - lx < 96.f && hy - ly < 96.f))) {
 		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, r = fmaxf(hx - lx, hy - ly) * 0.6f;
 		draw_xbox_button(s, cx - r, cy - r, cx + r, cy + r, button_of_symbol(count), ucol[3]);

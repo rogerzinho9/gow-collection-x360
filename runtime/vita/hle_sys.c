@@ -609,6 +609,8 @@ uint64_t gow_hle_display_behind_us(void)
  *    slows a little instead of racing. The user, playing the game's own step (real time): "the game is very fast at moments; limit
  *    the combat's speed, balanced, light and fluid like the PS2 version": frames of 33 then 110 ms made the world
  *    lurch by up to 4/60 s.
+ *    Since 2026-12-07 (evening) the world moves at 90% of the real time (the user: "slow the combat down a little");
+ *    speed.txt beside the XEX, a percentage from 50 to 100, sets it (100: the real time).
  *  - fixed_step.txt: 1/30 s a frame always (slow motion below 30 fps: the default until 2026-12-06).
  *  - real_step.txt: the game's own step (real time; the default of 2026-12-06).
  * The addresses are the two programs' data (only their frame function reads them); nothing is written unless they
@@ -633,6 +635,25 @@ static int step_mode(void)
 			: "balanced: real time, smoothed, in steps of 1/30 and 1/20 s");
 	}
 	return mode;
+}
+
+/* the share of the real time the world moves by in the balanced step: speed.txt (50 to 100, a percentage), else 90% */
+static float step_speed(void)
+{
+	static float speed = -1.f;
+	if (speed < 0.f) {
+		speed = 0.9f;
+		FILE *f = fopen("speed.txt", "rb");
+		if (f) {
+			int pct = 0;
+			if (fscanf(f, "%d", &pct) == 1 && pct >= 50 && pct <= 100)
+				speed = (float)pct * 0.01f;
+			fclose(f);
+		}
+		xsdk_log_write("vita: simulation step: the world moves at %.0f%% of the real time%s", speed * 100.f,
+			f ? " (speed.txt)" : "");
+	}
+	return speed;
 }
 
 /* vblanks of game time for this frame: n (the vblanks the game waits for) or, balanced, 2 or 3 (1/30 or 1/20 s), mixed
@@ -666,15 +687,20 @@ static uint32_t step_vblanks(uint32_t n)
 		avg_ms += (ms - avg_ms) * 0.08f;
 	}
 	last = now;
-	float target = avg_ms < 33.34f ? 33.34f : avg_ms > 50.f ? 50.f : avg_ms;
+	/* the game time owed this frame: the smoothed frame time at the chosen speed, from 1/30 s at that speed (a
+	 * frame of 30 fps moves the world 30 ms at 90%) to 1/20 s */
+	float speed = step_speed(), floor_ms = 33.34f * speed;
+	float target = avg_ms * speed;
+	target = target < floor_ms ? floor_ms : target > 50.f ? 50.f : target;
 	owed_ms += target;
-	steps = owed_ms >= 41.67f ? 3u : 2u; /* the nearer of 2 and 3 vblanks to what the game owes */
+	/* the nearest of 1, 2 and 3 vblanks to what the game owes (1 only below the real time: 2, 2, 2, 2, 1, ... at 90%) */
+	steps = owed_ms >= 41.67f ? 3u : owed_ms >= 25.f || speed >= 0.999f ? 2u : 1u;
 	owed_ms -= (float)steps * 16.667f;
 	if (owed_ms > 25.f || owed_ms < -25.f)
 		owed_ms = 0.f;
 	if (++frames % 1800u == 0u)
 		xsdk_log_write("vita: simulation step: frames of %.1f ms on average, the game moved %.0f%% of real time",
-			avg_ms, 100.f * target / avg_ms);
+			avg_ms, 100.f * target / (avg_ms > 1.f ? avg_ms : 1.f));
 	return steps;
 }
 

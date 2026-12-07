@@ -3,7 +3,7 @@
 GoW II, msgs_en.txt of GoW I) replaced by a translation in the game's message format ('*N*' then the message's lines,
 UTF-8), as the Android port's translations (games/gow/traducoes/<code>/fontes/<game>.txt there) are written.
 
-    make_translation.py <gow1|gow2> <original .psarc> <translation .txt> <out .psarc> [labels .tsv]
+    make_translation.py <gow1|gow2> <original .psarc> <translation .txt> <out .psarc> [labels .tsv ...]
     make_translation.py system <original System.psarc> <out System.psarc>
 
 system: the collection's health warning (Screen_Bootup3D_US.tga, the screen before the studio's logo) in Brazilian
@@ -14,7 +14,9 @@ pt-BR/System.psarc, pt-BR/exec/gow1_psp2_SCEA.psarc, pt-BR/exec/gow2_psp2_SCEA.p
 
 GoW I's menus are not in its messages but in fixed labels of its FLP menus (FLP_Shell, the main menu, in
 wad/_VitaTV/r_shella; FLP_HUD, the pause menu, in r_perma): the Android port's table of them (rotulos_gow1.tsv there:
-record, label index, text) is applied by tools/flp_labels.py when given.
+record, label index, text) is applied by tools/flp_labels.py when given; more tables after it add to it or replace its
+entries (tools/rotulos_gow1_extra.tsv: the labels it leaves in English, such as the combo counter's "Hits", and the
+DualShock's L1 / R1 / L3 / R3 written as the Xbox pad's LB / RB / LS / RS).
 
 The port shows the PS TV's texts (runtime/vita/hle_sys.c, gow_hle_pstv). The copy is the original with the new WAD
 added at its end: the table of block sizes grows by the WAD's blocks, every offset moves by as much, and the WAD's
@@ -44,6 +46,26 @@ FONT_FIX = {'À': 'à', 'Á': 'á', 'Â': 'â', 'Ä': 'ä', 'Ã': 'ä', 'Ç': '�
             'œ': 'oe', 'Œ': 'OE', 'æ': 'ae', 'Æ': 'AE', '«': '"', '»': '"', '“': '"', '”': '"',
             '„': '"', '‘': "'", '’': "'", '‚': "'", '…': '...', '–': '-',
             '—': '-', '\u00a0': ' ', '\u2009': ' ', '\ufeff': ''}
+
+
+# the DualShock's names written out in the messages, as the Xbox 360 pad's (the icons, [L1Button] and the like, are the
+# font's: the port's font draws the Xbox buttons there)
+XBOX_LINES = {'L1': 'LB', 'R1': 'RB', 'L2': 'LT', 'R2': 'RT', 'L3': 'LS', 'R3': 'RS'}
+XBOX_WORDS = [(re.compile(r'\b(bot[ãä]o) Select\b', re.I), r'\1 Back'), (re.compile(r'\bbotões L3 e R3\b'), 'botões LS e RS')]
+
+
+def xbox_words(text):
+    out, n = [], 0
+    for line in text.split('\n'):
+        bare = line.rstrip('\r')
+        if bare.strip() in XBOX_LINES:
+            line = line.replace(bare.strip(), XBOX_LINES[bare.strip()])
+            n += 1
+        for rx, to in XBOX_WORDS:
+            line, k = rx.subn(to, line)
+            n += k
+        out.append(line)
+    return '\n'.join(out), n
 
 
 def font_fix(text):
@@ -271,7 +293,7 @@ def main():
     if len(sys.argv) < 5:
         sys.exit(__doc__)
     game, src, txt, dst = sys.argv[1:5]
-    table = sys.argv[5] if len(sys.argv) > 5 else None
+    tables = sys.argv[5:]
     f, p = psarc_read(src)
     names = psarc_file(f, p, 0).decode('latin1').split('\n')
     wads = {}  # entry -> its records, for the WADs changed
@@ -289,6 +311,8 @@ def main():
               for g in ('gow1', 'gow2') if g != game and os.path.exists(os.path.join(os.path.dirname(txt), g + '.txt'))]
     text, restored = restore_caps(text, *others)
     print('%s: %d words in capitals given their accents back' % (game, restored))
+    text, renamed = xbox_words(text)
+    print('%s: %d PlayStation button names written as the Xbox pad\'s' % (game, renamed))
     fixed, changed, missing = font_fix(text)
     print('%s: %d letters written as others the font has%s' % (game, changed,
           (' (no glyph: %s)' % ' '.join(sorted(missing))) if missing else ''))
@@ -304,10 +328,14 @@ def main():
             old = struct.unpack_from('<I', r['head'], 4)[0]
             struct.pack_into('<I', r['head'], 4, max(old, v))
     print('%s: %d messages, %d lines; %s %d bytes' % (game, count, lines, TEXT_REC[game], len(body)))
-    if table:
+    if tables:
         import flp_labels
         assert game == 'gow1', "the label table is GoW I's"
-        for rec, labels in sorted(flp_labels.read_table(table).items()):
+        merged = {}
+        for t in tables:
+            for rec, labels in flp_labels.read_table(t).items():
+                merged.setdefault(rec, {}).update(labels)
+        for rec, labels in sorted(merged.items()):
             r = wad(LABEL_WAD[rec])[rec]
             fl = flp_labels.FLP(r['body'])
             assert fl.write() == r['body'], rec + ': not read back as it was'
