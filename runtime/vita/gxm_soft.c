@@ -2392,6 +2392,86 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 #endif
 
 #ifdef GOW_GPU
+/* ---- GoW II's menu header ("L1 POWER UP R1") as LB / RB ----
+ * GoW II draws the header as two halves of a 128x64 texture (136x58 on a 720x408 target, the balls in the art) and the
+ * labels in the font on the balls: each letter's shadow, then the letter ("L", then "1"). The letters on the halves'
+ * outer ends (a ball's place) are held back and the Xbox shoulder button drawn there, on the label's middle. */
+static struct {
+	float x0[2], y0[2], x1[2], y1[2];
+	uint32_t at[2], target;
+	bool seen[2];
+} g_hdr;
+
+static bool replace_header_label(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
+	const float *mp, const float ucol[4])
+{
+	GxmSoftState *s = d->s;
+	if (count != 6u || !d->fp.textured || d->vp.model)
+		return false;
+	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
+	bool half = tw == 128u && th == 64u, font = tw == 256u && th == 256u;
+	if (!half && !(font && ((g_hdr.seen[0] && g_vgen - g_hdr.at[0] < 3000u) ||
+		(g_hdr.seen[1] && g_vgen - g_hdr.at[1] < 3000u))))
+		return false;
+	bool u32 = index_type == 0x01000000u;
+	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f, su = 0.f, sv = 0.f;
+	for (uint32_t i = 0; i < count; ++i) {
+		Vtx t;
+		uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+		if (!vertex(d, vp, ix, mp, ucol, &t))
+			return false;
+		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
+		su += t.u;
+		sv += t.v;
+	}
+	float W = (float)s->target_width, H = (float)s->target_height;
+	if (half) {
+		/* the halves: white, wide, at the top; the left one first */
+		if (ucol[0] > 0.9f && ucol[1] > 0.9f && ucol[2] > 0.9f && hy < H * 0.25f && hx - lx > W * 0.12f &&
+			hx - lx < W * 0.3f) {
+			int k = g_hdr.seen[0] && g_vgen - g_hdr.at[0] < 64u && lx > g_hdr.x0[0] ? 1 : 0;
+			g_hdr.x0[k] = lx; g_hdr.y0[k] = ly; g_hdr.x1[k] = hx; g_hdr.y1[k] = hy;
+			g_hdr.at[k] = g_vgen;
+			g_hdr.seen[k] = true;
+			g_hdr.target = s->target;
+			if (k == 0)
+				g_hdr.seen[1] = false;
+		}
+		return false;
+	}
+	if (s->target != g_hdr.target)
+		return false;
+	float u = su / 6.f, v = sv / 6.f;
+	int letter = key_of_uv(u, v), digit = digit_of_uv(u, v);
+	if (letter < 0 && !digit)
+		return false;
+	/* on a ball: the outer 30% of the left half, or of the right one */
+	bool on = false;
+	for (int k = 0; k < 2 && !on; ++k) {
+		if (!g_hdr.seen[k] || g_vgen - g_hdr.at[k] >= 3000u)
+			continue;
+		float w = g_hdr.x1[k] - g_hdr.x0[k];
+		bool inside = lx >= g_hdr.x0[k] - 2.f && hx <= g_hdr.x1[k] + 2.f && ly >= g_hdr.y0[k] - 2.f &&
+			hy <= g_hdr.y1[k] + 2.f;
+		bool left = !g_hdr.seen[1] || g_hdr.x0[k] <= g_hdr.x0[1 - k];
+		on = inside && (left ? hx <= g_hdr.x0[k] + w * 0.35f : lx >= g_hdr.x1[k] - w * 0.35f);
+	}
+	if (!on)
+		return false;
+	/* the shadow (dark) and the digit: dropped; the letter itself: the button, on the label (letter and digit) */
+	if (letter >= 0 && ucol[0] + ucol[1] + ucol[2] > 0.9f) {
+		float cx = (lx + hx + 10.f * W / 720.f) * 0.5f, cy = (ly + hy) * 0.5f, h = 11.f * H / 408.f;
+		static unsigned said;
+		if (said++ < 4u)
+			xsdk_log_write("vita: GXM: GoW II header label at %.0f,%.0f: %s", lx, ly, letter ? "RB" : "LB");
+		GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
+		gxm_gpu_key(cx - h, cy - h * 0.5f, cx + h, cy + h * 0.5f, letter, ucol[3], &st);
+	}
+	return true;
+}
+#endif
+
+#ifdef GOW_GPU
 /* ---- the menu headers' L / R balls ("L POWER-UP R") as LB / RB ----
  * GoW draws each ball as a quad of a 64x64 texture (the ball and its spike, about 75x34 on a 720x408 target, white),
  * then a letter of its font on it and the letter's shadow. The letter and shadow are held back and the Xbox shoulder
@@ -4985,6 +5065,8 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	if (GPU_ON() && controls_screen(&d, vp, index_type, indices, count, mp, ucol))
 		return;
 	if (GPU_ON() && replace_key_icon(&d, vp, index_type, indices, count, mp, ucol))
+		return;
+	if (GPU_ON() && replace_header_label(&d, vp, index_type, indices, count, mp, ucol))
 		return;
 	if (GPU_ON() && replace_header_ball(&d, vp, index_type, indices, count, mp, ucol))
 		return;
