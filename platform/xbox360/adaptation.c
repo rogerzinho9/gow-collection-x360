@@ -4,6 +4,7 @@
 #include "../../graphics/xenos/gxm_gpu.h"
 #endif
 
+#include <stdio.h>
 #include <string.h>
 
 #include "xsdk/kernel.h"
@@ -88,13 +89,23 @@ bool gow_xbox360_frame(GowXbox360 *platform, const char *game_title)
 		back_was = back;
 	}
 
-	/* the Vita's touch actions on the triggers and the sticks (the user's mapping): LT is L with the rear panel
-	 * touched (magic), RT is R with the front screen touched (objects), LS + RS pressed both panels (Rage of the
-	 * Gods) */
+	/* the PS2's four shoulder buttons, as the user asked (2026-12-06): LB is L1 (block), RB R1 (grab, interact), LT
+	 * L2 (magic) and RT R2 (chests, doors, levers). The Vita has the L2 / R2 actions on its touch panels: LT touches
+	 * the rear panel only, RT the front screen only; LS + RS both panels (Rage of the Gods). LT and RT also sent L
+	 * and R before, so LT blocked and RT grabbed too; a file old_triggers.txt beside the XEX brings that back */
+	static int old_triggers = -1;
+	if (old_triggers < 0) {
+		FILE *f = fopen("old_triggers.txt", "rb");
+		old_triggers = f != 0;
+		if (f)
+			fclose(f);
+		xsdk_log_write("gow: triggers: %s", old_triggers ? "LT = L + rear panel, RT = R + front (old_triggers.txt)"
+			: "LT = rear panel, RT = front screen (LB / RB are L / R)");
+	}
 	bool lt = have && input.gamepad.left_trigger > 64, rt = have && input.gamepad.right_trigger > 64;
 	bool rage = (b & INPUT_GAMEPAD_LEFT_THUMB) && (b & INPUT_GAMEPAD_RIGHT_THUMB);
-	if (lt) vb |= 0x0100u;
-	if (rt) vb |= 0x0200u;
+	if (old_triggers && lt) vb |= 0x0100u;
+	if (old_triggers && rt) vb |= 0x0200u;
 	gow_hle_touch_set(rt || rage, lt || rage);
 	gow_hle_ctrl_set_buttons(vb);
 	if (have) {
