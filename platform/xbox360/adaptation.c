@@ -79,6 +79,15 @@ bool gow_xbox360_frame(GowXbox360 *platform, const char *game_title)
 #if defined(GOW_MENU)
 	/* Back is the Vita's Select; Back + Start leaves */
 	uint32_t b = have ? input.gamepad.buttons : 0;
+	if (gow_lang_screen(0)) {
+		/* the language screen (before the collection starts): left / right, A or Start */
+		int lx = have ? input.gamepad.thumb_lx : 0;
+		gow_lang_input((b & INPUT_GAMEPAD_DPAD_LEFT) || lx < -16000, (b & INPUT_GAMEPAD_DPAD_RIGHT) || lx > 16000,
+			(b & (INPUT_GAMEPAD_A | INPUT_GAMEPAD_START)) != 0);
+		gow_hle_ctrl_set_buttons(0);
+		gow_xenos_renderer_frame(&platform->renderer, game_title);
+		return true;
+	}
 	uint32_t vb = vita_buttons(b);
 	{
 		/* Back (Select) during a movie also skips it */

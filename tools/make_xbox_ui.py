@@ -7,6 +7,8 @@ the low byte, as runtime/vita/gxm_soft.c's images are), straight alpha:
   gow_xbox_keys[2][KEY_W * KEY_H]       LB, RB (the shoulder buttons, in place of the Vita's L / R keys)
   gow_xbox_triggers[2][TRIGGER * TRIGGER]  LT, RT (in place of the Vita's rear / front touch prompts)
   gow_xbox_controls[CONTROLS_W * CONTROLS_H]  the controls screen (the Xbox controller with the game's actions)
+  gow_xbox_language[LANG_W * LANG_H]    the language screen shown before the game (the flags of the US and Brazil,
+                                        drawn here), with gow_xbox_language_boxes: each flag's box (x0 y0 x1 y1) in it
 
 usage: make_xbox_ui.py <assets/xbox_ui> <out.c>
 """
@@ -20,6 +22,7 @@ BUTTON = 48
 KEY_W, KEY_H = 96, 48
 TRIGGER = 64
 CONTROLS_W, CONTROLS_H = 1024, 576
+LANG_W, LANG_H = 960, 540
 
 
 def sprites(assets):
@@ -48,6 +51,109 @@ def font(size):
         if os.path.exists(f):
             return ImageFont.truetype(f, size)
     return ImageFont.load_default()
+
+
+def sans(size):
+    for f in ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+              "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf"):
+        if os.path.exists(f):
+            return ImageFont.truetype(f, size)
+    return ImageFont.load_default()
+
+
+def flag_us(w, h):
+    """the flag of the United States: 13 stripes, the canton with 50 stars (rows of 6 and 5)"""
+    s = 4
+    img = Image.new("RGB", (w * s, h * s), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    sh = h * s / 13
+    for i in range(0, 13, 2):
+        d.rectangle([0, round(i * sh), w * s, round((i + 1) * sh) - 1], fill=(178, 34, 52))
+    cw, ch = round(w * s * 0.4), round(7 * sh)
+    d.rectangle([0, 0, cw, ch - 1], fill=(60, 59, 110))
+    r = ch * 0.032
+    for row in range(9):
+        cols = 6 if row % 2 == 0 else 5
+        for c in range(cols):
+            x = cw * ((2 * c + (1 if row % 2 == 0 else 2)) / 12)
+            y = ch * ((row + 1) / 10)
+            pts = []
+            import math
+            for k in range(10):
+                a = -math.pi / 2 + k * math.pi / 5
+                rr = r if k % 2 == 0 else r * 0.4
+                pts.append((x + rr * math.cos(a), y + rr * math.sin(a)))
+            d.polygon(pts, fill=(255, 255, 255))
+    return img.resize((w, h), Image.LANCZOS)
+
+
+def flag_br(w, h):
+    """the flag of Brazil: the green field, the yellow rhombus, the blue disc and its white band"""
+    s = 4
+    W, H = w * s, h * s
+    img = Image.new("RGB", (W, H), (0, 156, 59))
+    d = ImageDraw.Draw(img)
+    m = round(W * 0.085)
+    d.polygon([(m, H / 2), (W / 2, m * H / W * 1.0 + H * 0.085 - m * H / W), (W - m, H / 2), (W / 2, H - H * 0.085)],
+              fill=(255, 223, 0))
+    r = H * 0.25
+    cx, cy = W / 2, H / 2
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(0, 39, 118))
+    # the band: a circle's arc, its centre below the flag's
+    band = Image.new("L", (W, H), 0)
+    bd = ImageDraw.Draw(band)
+    R = r * 2.0
+    ox, oy = cx - r * 0.25, cy + r * 1.55
+    t = r * 0.16
+    bd.ellipse([ox - R - t / 2, oy - R - t / 2, ox + R + t / 2, oy + R + t / 2], fill=255)
+    bd.ellipse([ox - R + t / 2, oy - R + t / 2, ox + R - t / 2, oy + R - t / 2], fill=0)
+    disc = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(disc).ellipse([cx - r, cy - r, cx + r, cy + r], fill=255)
+    from PIL import ImageChops
+    img.paste((255, 255, 255), (0, 0), ImageChops.multiply(band, disc))
+    # a few stars below the band
+    import random
+    rnd = random.Random(7)
+    for _ in range(22):
+        a, b = rnd.uniform(-0.8, 0.8), rnd.uniform(0.05, 0.85)
+        x, y = cx + a * r, cy + b * r
+        if (x - cx) ** 2 + (y - cy) ** 2 < (r * 0.92) ** 2 and (x - ox) ** 2 + (y - oy) ** 2 < (R - t) ** 2:
+            sr = H * rnd.choice((0.006, 0.008, 0.011))
+            d.ellipse([x - sr, y - sr, x + sr, y + sr], fill=(255, 255, 255))
+    return img.resize((w, h), Image.LANCZOS)
+
+
+def language():
+    """the language screen: title, the two flags with their names, and what A does"""
+    img = Image.new("RGBA", (LANG_W, LANG_H), (8, 6, 6, 255))
+    d = ImageDraw.Draw(img)
+    # a dark red glow from the top, as the games' menus
+    for y in range(LANG_H):
+        k = max(0.0, 1.0 - y / (LANG_H * 0.8))
+        d.line([(0, y), (LANG_W, y)], fill=(int(8 + 70 * k * k), int(6 + 8 * k * k), int(6 + 4 * k * k), 255))
+    gold = (226, 182, 98, 255)
+    t = sans(44)
+    title = "IDIOMA  /  LANGUAGE"
+    tw = d.textlength(title, font=t)
+    d.text(((LANG_W - tw) / 2, 52), title, font=t, fill=gold)
+    d.line([(LANG_W * 0.25, 118), (LANG_W * 0.75, 118)], fill=(120, 90, 50, 255), width=2)
+    fw, fh = 300, 200
+    boxes = [(120, 170), (LANG_W - 120 - fw, 170)]
+    names = ("English", "Português (Brasil)")
+    lab = sans(30)
+    for (x, y), flag, name in zip(boxes, (flag_us(fw, fh), flag_br(fw, fh)), names):
+        img.paste(flag, (x, y))
+        d.rectangle([x - 1, y - 1, x + fw, y + fh], outline=(30, 30, 30, 255), width=1)
+        nw = d.textlength(name, font=lab)
+        d.text((x + (fw - nw) / 2, y + fh + 22), name, font=lab, fill=(235, 235, 235, 255))
+    foot = sans(26)
+    msg = "Confirmar / Confirm"
+    mw = d.textlength(msg, font=foot)
+    d.text(((LANG_W - mw) / 2 + 26, LANG_H - 62), msg, font=foot, fill=(200, 200, 200, 255))
+    # the A button's place: left of the message (drawn by the runtime)
+    a_box = (round((LANG_W - mw) / 2 + 26 - 48), LANG_H - 66, round((LANG_W - mw) / 2 + 26 - 12), LANG_H - 30)
+    return img, [(x, y, x + fw, y + fh) for x, y in boxes], a_box
 
 
 def controls(assets, sp):
@@ -160,6 +266,13 @@ def main():
             words += rgba_words(fit(sp[n], TRIGGER, TRIGGER))
         emit(f, "gow_xbox_triggers", words)
         emit(f, "gow_xbox_controls", rgba_words(ctl))
+        lang, boxes, a_box = language()
+        if len(sys.argv) > 4:
+            lang.save(sys.argv[4])
+        f.write("const unsigned gow_xbox_language_w = %d, gow_xbox_language_h = %d;\n" % (LANG_W, LANG_H))
+        f.write("const int gow_xbox_language_boxes[3][4] = {%s};\n" % ", ".join(
+            "{%d, %d, %d, %d}" % b for b in boxes + [a_box]))
+        emit(f, "gow_xbox_language", rgba_words(lang))
 
 
 if __name__ == "__main__":
