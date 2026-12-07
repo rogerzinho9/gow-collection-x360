@@ -54,6 +54,27 @@ XBOX_LINES = {'L1': 'LB', 'R1': 'RB', 'L2': 'LT', 'R2': 'RT', 'L3': 'LS', 'R3': 
 XBOX_WORDS = [(re.compile(r'\b(bot[ãä]o) Select\b', re.I), r'\1 Back'), (re.compile(r'\bbotões L3 e R3\b'), 'botões LS e RS')]
 
 
+def override_messages(text, extra):
+    """the messages of extra (the game's own format: a line "*N*", then the message's lines) in place of the
+    translation's: where its lines overflow the game's boxes"""
+    head = re.compile(r'^\*(\d+)\*\r?$', re.M)
+    blocks, marks = {}, list(head.finditer(extra))
+    for m, nxt in zip(marks, marks[1:] + [None]):
+        body = extra[m.end():nxt.start() if nxt else len(extra)]
+        blocks[m.group(1)] = '\n'.join(l for l in body.replace('\r', '').strip('\n').split('\n') if not l.startswith('#'))
+    n = 0
+    out, marks = [], list(head.finditer(text))
+    pos = 0
+    for m, nxt in zip(marks, marks[1:] + [None]):
+        if m.group(1) in blocks:
+            end = nxt.start() if nxt else len(text)
+            out.append(text[pos:m.end()] + '\n' + blocks[m.group(1)] + '\n')
+            pos = end
+            n += 1
+    out.append(text[pos:])
+    return ''.join(out), n
+
+
 def xbox_words(text):
     out, n = [], 0
     for line in text.split('\n'):
@@ -313,7 +334,8 @@ def main():
     if len(sys.argv) < 5:
         sys.exit(__doc__)
     game, src, txt, dst = sys.argv[1:5]
-    tables = sys.argv[5:]
+    tables = [t for t in sys.argv[5:] if not t.endswith('.txt')]
+    overrides = [t for t in sys.argv[5:] if t.endswith('.txt')]
     f, p = psarc_read(src)
     names = psarc_file(f, p, 0).decode('latin1').split('\n')
     wads = {}  # entry -> its records, for the WADs changed
@@ -329,6 +351,9 @@ def main():
     import os
     others = [open(os.path.join(os.path.dirname(txt), g + '.txt'), 'rb').read().decode('utf-8')
               for g in ('gow1', 'gow2') if g != game and os.path.exists(os.path.join(os.path.dirname(txt), g + '.txt'))]
+    for o in overrides:
+        text, n = override_messages(text, open(o, 'rb').read().decode('utf-8').lstrip('\ufeff'))
+        print('%s: %d messages replaced (%s)' % (game, n, os.path.basename(o)))
     text, restored = restore_caps(text, *others)
     print('%s: %d words in capitals given their accents back' % (game, restored))
     text, renamed = xbox_words(text)

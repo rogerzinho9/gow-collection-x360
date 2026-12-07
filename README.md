@@ -181,7 +181,8 @@ Os textos vêm da tradução da versão Android (`games/gow/traducoes/pt-BR/font
 ```sh
 F=.../traducoes/pt-BR/fontes; O=pt-BR
 tools/make_translation.py gow1 gow_decrypted/exec/gow1_psp2_SCEA.psarc $F/gow1.txt $O/exec/gow1_psp2_SCEA.psarc $F/rotulos_gow1.tsv tools/rotulos_gow1_extra.tsv
-tools/make_translation.py gow2 gow_decrypted/exec/gow2_psp2_SCEA.psarc $F/gow2.txt $O/exec/gow2_psp2_SCEA.psarc
+tools/make_translation.py gow2 gow_decrypted/exec/gow2_psp2_SCEA.psarc $F/gow2.txt $O/exec/gow2_psp2_SCEA.psarc \
+    tools/mensagens_gow2_extra.txt
 tools/make_translation.py system System.psarc $O/System.psarc      # o aviso de saúde
 tools/make_font_ptbr.py xbox_font_gow1.bin $O/xbox_font_gow1.bin   # ã e õ na fonte
 tools/make_font_ptbr.py xbox_font_gow2.bin $O/xbox_font_gow2.bin

@@ -2255,36 +2255,74 @@ static bool controls_screen(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32
 #endif
 
 #ifdef GOW_GPU
-/* ---- the Vita's L / R keys as the Xbox LB / RB ----
+/* ---- the Vita's L / R keys, and the PS TV's L1 / R1 / L2 / R2, as the Xbox LB / RB / LT / RT ----
  * GoW draws the key as a dark rounded box (69 indices over the 4x4 white texture), a grey bevel (63 indices, a 64x8
- * texture) and a letter of its font on top. The box and bevel are held back; at the letter, its place in the font
- * (the in-game font's atlas: two L glyphs, two R glyphs) tells LB or RB. */
+ * texture) and its label in the font on top: the Vita's "L" / "R" in a box under 48x24, the PS TV's "R2" (the chest's,
+ * GoW I) and the like in a wider one (62x27). The box and bevel are held back; the label's letters, each with its
+ * shadow, are read by their place in the font (key_of_uv: L or R; digit_of_uv: 1 or 2) and the Xbox button is drawn
+ * when the label ends (the next draw that is not one of its letters). A label not read stays as the game draws it. */
 static struct {
-	bool held, after; /* after: the key was drawn; its letter's other layers (the shadow, then the letter) follow */
-	float x0, y0, x1, y1;
+	bool held, label;     /* held: a box (and bevel) taken; label: its letters being read */
+	int letter, digit;    /* letter: 0 L, 1 R, -1 not read yet; digit: 0 none, 1, 2 */
+	float x0, y0, x1, y1, alpha, u, v;
 	uint32_t target;
+	GxmGpuDraw st;
 } g_key;
 
 static int key_of_uv(float u, float v)
 {
-	static const float rect[4][5] = {
+	static const float rect[6][5] = {
 		{0.07f, 0.76f, 0.15f, 0.86f, 0}, {0.25f, 0.92f, 0.33f, 1.00f, 0}, /* L */
 		{0.24f, 0.22f, 0.34f, 0.32f, 1}, {0.37f, 0.68f, 0.46f, 0.77f, 1}, /* R */
+		{0.49f, 0.68f, 0.57f, 0.77f, 1}, {0.34f, 0.92f, 0.42f, 1.00f, 0}, /* the font's other R and L */
 	};
-	for (int k = 0; k < 4; ++k)
+	for (int k = 0; k < 6; ++k)
 		if (u >= rect[k][0] && v >= rect[k][1] && u <= rect[k][2] && v <= rect[k][3])
 			return (int)rect[k][4];
 	return -1;
 }
 
-/* true when the draw is part of a Vita L / R key and was replaced */
+/* the font's "1" and "2" (the row "EL4689JS2571I"): 1 or 2, else 0 */
+static int digit_of_uv(float u, float v)
+{
+	if (v < 0.76f || v > 0.87f)
+		return 0;
+	return u >= 0.62f && u <= 0.69f ? 2 : u >= 0.83f && u <= 0.875f ? 1 : 0;
+}
+
+/* the key read: LB / RB in the box's place, LT / RT (square) on it */
+static void key_emit(GxmSoftState *s)
+{
+	bool label = g_key.label;
+	g_key.held = g_key.label = false;
+	if (!label)
+		return;
+	static unsigned said;
+	if (said++ < 12u)
+		xsdk_log_write("vita: GXM: key %.0fx%.0f at %.0f,%.0f, label at uv %.3f, %.3f: %s%s", g_key.x1 - g_key.x0,
+			g_key.y1 - g_key.y0, g_key.x0, g_key.y0, g_key.u, g_key.v,
+			g_key.letter < 0 ? "a digit alone (left out)" : g_key.letter ? "R" : "L",
+			g_key.letter < 0 ? "" : g_key.digit == 2 ? "T" : "B");
+	if (g_key.letter < 0 || g_key.target != s->target)
+		return;
+	float cx = (g_key.x0 + g_key.x1) * 0.5f, cy = (g_key.y0 + g_key.y1) * 0.5f, h = g_key.y1 - g_key.y0;
+	if (h > 22.f)
+		h = 22.f; /* the PS TV's wider key: the button as large as the Vita's */
+	if (g_key.digit == 2)
+		gxm_gpu_trigger(cx - h * 0.65f, cy - h * 0.65f, cx + h * 0.65f, cy + h * 0.65f, g_key.letter, g_key.alpha,
+			&g_key.st);
+	else
+		gxm_gpu_key(cx - h, cy - h * 0.5f, cx + h, cy + h * 0.5f, g_key.letter, g_key.alpha, &g_key.st);
+}
+
+/* true when the draw is part of a key and was replaced */
 static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
 	const float *mp, const float ucol[4])
 {
 	GxmSoftState *s = d->s;
-	bool want = g_key.held || g_key.after;
-	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || (count == 6u && want))) {
-		g_key.after = false;
+	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || (count == 6u && g_key.held))) {
+		if (g_key.held)
+			key_emit(s);
 		return false;
 	}
 	bool u32 = index_type == 0x01000000u;
@@ -2292,44 +2330,61 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	for (uint32_t i = 0; i < count; ++i) {
 		Vtx t;
 		uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
-		if (!vertex(d, vp, ix, mp, ucol, &t))
+		if (!vertex(d, vp, ix, mp, ucol, &t)) {
+			if (g_key.held)
+				key_emit(s);
 			return false;
+		}
 		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
 		su += t.u;
 		sv += t.v;
 	}
 	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
-	bool grey = fabsf(ucol[0] - ucol[1]) < 0.02f && fabsf(ucol[1] - ucol[2]) < 0.02f;
-	/* under 48x24: wider (tried 80x40) took other dark boxes, and their text, for keys */
-	if (count == 69u && tw == 4u && th == 4u && grey && ucol[0] < 0.2f && hx - lx < 48.f && hy - ly < 24.f && hx > lx) {
-		g_key.held = true;
-		g_key.x0 = lx; g_key.y0 = ly; g_key.x1 = hx; g_key.y1 = hy;
-		g_key.target = s->target;
-		return true;
-	}
-	bool in_box = g_key.target == s->target && lx >= g_key.x0 - 3.f && hx <= g_key.x1 + 3.f &&
+	bool in_box = g_key.held && g_key.target == s->target && lx >= g_key.x0 - 3.f && hx <= g_key.x1 + 3.f &&
 		ly >= g_key.y0 - 3.f && hy <= g_key.y1 + 3.f;
-	if (g_key.after) {
-		if (count == 6u && in_box)
-			return true;
-		g_key.after = false;
-	}
-	bool inside = g_key.held && in_box;
-	if (count == 63u && tw == 64u && th == 8u && inside)
+	if (count == 63u && tw == 64u && th == 8u && in_box && !g_key.label)
 		return true;
-	if (count == 6u && inside) {
-		g_key.held = false;
+	if (count == 6u && in_box && tw >= 128u) {
 		float u = su / (float)count, v = sv / (float)count;
-		int key = key_of_uv(u, v);
-		if (key < 0) {
+		int letter = key_of_uv(u, v), digit = digit_of_uv(u, v);
+		if (!g_key.label && letter < 0 && !digit) {
+			/* not a key's label: the box is lost, the text drawn */
 			static unsigned said;
 			if (said++ < 8u)
-				xsdk_log_write("vita: GXM: a Vita key with a letter at uv %.3f, %.3f not known (drawn as LB)", u, v);
-			key = 0;
+				xsdk_log_write("vita: GXM: a key with a label at uv %.3f, %.3f not known (left as drawn)", u, v);
+			g_key.held = false;
+			return false;
 		}
-		GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
-		gxm_gpu_key(g_key.x0, g_key.y0, g_key.x1, g_key.y1, key, ucol[3], &st);
-		g_key.after = true;
+		if (!g_key.label) {
+			g_key.label = true;
+			g_key.letter = -1;
+			g_key.digit = 0;
+			g_key.u = u;
+			g_key.v = v;
+			g_key.alpha = ucol[3];
+			g_key.st = (GxmGpuDraw){.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1,
+				.clip_y1 = s->clip_y1};
+		}
+		if (g_key.letter < 0 && letter >= 0)
+			g_key.letter = letter;
+		if (digit)
+			g_key.digit = digit;
+		if (ucol[3] > g_key.alpha)
+			g_key.alpha = ucol[3];
+		return true;
+	}
+	if (g_key.held)
+		key_emit(s);
+	bool grey = fabsf(ucol[0] - ucol[1]) < 0.02f && fabsf(ucol[1] - ucol[2]) < 0.02f;
+	float w = hx - lx, h = hy - ly;
+	/* the Vita's key under 48x24, the PS TV's (two letters) up to 72x32: wider (tried 80x40) took other dark boxes,
+	 * and their text, for keys */
+	if (count == 69u && tw == 4u && th == 4u && grey && ucol[0] < 0.2f && w > 0.f &&
+		((w < 48.f && h < 24.f) || (w < 72.f && h < 32.f && w > h * 1.6f))) {
+		g_key.held = true;
+		g_key.label = false;
+		g_key.x0 = lx; g_key.y0 = ly; g_key.x1 = hx; g_key.y1 = hy;
+		g_key.target = s->target;
 		return true;
 	}
 	return false;
@@ -2410,7 +2465,7 @@ static bool replace_header_ball(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 /* ---- the title-safe area ----
  * GoW II's PS TV menus put their button prompts ("A = Select   Y = Back") on the screen's very edge, bottom left: the
  * Vita's screen shows all of it, a television's overscan cut the A button (the user: "the start screen cuts the A
- * button"). A draw lying wholly in that strip (the lowest eighth, the left half) moves into the title-safe area, as an
+ * button"). A draw lying wholly in that strip (its middle in the lowest seventh, the left half) moves into the title-safe area, as an
  * Xbox 360 game's prompts sit: 4.5% of the width right, 3.5% of the height up. GoW I keeps its prompts inside. */
 static void safe_area(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count, const float *mp,
 	const float ucol[4])
@@ -2430,7 +2485,7 @@ static void safe_area(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t ind
 	{
 		/* the first vertex outside the strip: not a prompt */
 		Vtx t;
-		if (!vertex_compute(d, vp, u32 ? RD32(indices) : RD16(indices), mp, ucol, &t) || t.y < H * 0.88f ||
+		if (!vertex_compute(d, vp, u32 ? RD32(indices) : RD16(indices), mp, ucol, &t) || t.y < H * 0.80f ||
 			t.x > W * 0.62f)
 			return;
 	}
@@ -2441,7 +2496,21 @@ static void safe_area(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t ind
 			return;
 		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
 	}
-	if (!(ly >= H * 0.88f && hy <= H + 2.f && lx >= -2.f && lx < W * 0.5f && hx <= W * 0.62f))
+	/* by the middle of the draw: a line's button (taller) and its letters move together (by the top, the power-up
+	 * menu's "= Voltar" moved and its button, reaching higher, stayed, over the letters) */
+	if (!((ly + hy) * 0.5f >= H * 0.86f && ly >= H * 0.80f && hy <= H + 2.f && lx >= -2.f && lx < W * 0.5f &&
+		hx <= W * 0.62f))
+		return;
+	/* only on a screen whose prompts touch the edge (the start screen's, from 23 px): the power-up menu's ("Y = Voltar",
+	 * from the middle) is inside, and moving its buttons and not its letters put the buttons over the letters. The
+	 * draws of the frame before the edge's count (the prompts come in the same order each frame) */
+	static uint32_t edge_at;
+	static bool edge_seen;
+	if (lx < W * 0.05f) {
+		edge_at = g_vgen;
+		edge_seen = true;
+	}
+	if (!edge_seen || g_vgen - edge_at > 4000u)
 		return;
 	g_safe_dx = W * 0.045f;
 	g_safe_dy = -H * 0.035f;
