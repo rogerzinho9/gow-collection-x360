@@ -78,6 +78,7 @@ void gxm_gpu_draw(const GxmGpuDraw *draw, const GxmGpuVertex *vertices, uint32_t
 void gxm_gpu_button(float x0, float y0, float x1, float y1, int button, float alpha, const GxmGpuDraw *state);
 /* the Xbox shoulder button (0 LB, 1 RB) over a Vita L / R key's box, in target pixels */
 void gxm_gpu_key(float x0, float y0, float x1, float y1, int key, float alpha, const GxmGpuDraw *state);
+void gxm_gpu_trigger(float x0, float y0, float x1, float y1, int which, float alpha, const GxmGpuDraw *state);
 /* the controls screen's image (tools/make_xbox_ui.py) over the rectangle, in target pixels */
 void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *state);
 /* sceDisplaySetFrameBuf: shows the surface at base (false: no scene drew it, nothing shown) */

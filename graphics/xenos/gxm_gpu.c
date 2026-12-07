@@ -125,6 +125,8 @@ static XsdkTexture g_controls_tex; /* the controls screen (tools/make_xbox_ui.py
 static bool g_have_controls;
 static XsdkTexture g_keys[2]; /* LB, RB */
 static bool g_have_keys;
+static XsdkTexture g_triggers[2]; /* LT, RT */
+static bool g_have_triggers;
 static bool g_have_buttons;
 
 static const XsdkVertexElement g_layout[] = {
@@ -1096,6 +1098,11 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 		extern const uint32_t gow_xbox_keys[];
 		g_have_keys = make_texture(&g_keys[0], gow_xbox_key_w, gow_xbox_key_h, gow_xbox_keys) &&
 			make_texture(&g_keys[1], gow_xbox_key_w, gow_xbox_key_h, gow_xbox_keys + gow_xbox_key_w * gow_xbox_key_h);
+		extern const unsigned gow_xbox_trigger_size;
+		extern const uint32_t gow_xbox_triggers[];
+		uint32_t ts = gow_xbox_trigger_size;
+		g_have_triggers = make_texture(&g_triggers[0], ts, ts, gow_xbox_triggers) &&
+			make_texture(&g_triggers[1], ts, ts, gow_xbox_triggers + ts * ts);
 		extern const unsigned gow_xbox_controls_w, gow_xbox_controls_h;
 		extern const uint32_t gow_xbox_controls[];
 		g_have_controls = make_texture(&g_controls_tex, gow_xbox_controls_w, gow_xbox_controls_h, gow_xbox_controls);
@@ -1521,6 +1528,24 @@ void gxm_gpu_key(float x0, float y0, float x1, float y1, int key, float alpha, c
 		set_program(&g_keys[key & 1], 1, -1.f);
 		uint32_t a = (uint32_t)((alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha) * 255.f + 0.5f);
 		quad(cx - hw, cy - hh, cx + hw, cy + hh, 0.f, 0.f, 1.f, 1.f, 0.f, a << 24 | 0xFFFFFFu);
+	}
+	gxm_gpu_unlock();
+}
+
+/* the Xbox LT (0) or RT (1), square, centred on the box given (the Vita's touch prompt it stands for) */
+void gxm_gpu_trigger(float x0, float y0, float x1, float y1, int which, float alpha, const GxmGpuDraw *state)
+{
+	if (!g_ready || !g_have_triggers)
+		return;
+	gxm_gpu_lock();
+	if (g_cur) {
+		float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, w = x1 - x0, hgt = y1 - y0, h = (w > hgt ? w : hgt) * 0.5f;
+		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE);
+		set_depth(false, 0, false);
+		set_scissor(state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1);
+		set_program(&g_triggers[which & 1], 1, -1.f);
+		uint32_t a = (uint32_t)((alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha) * 255.f + 0.5f);
+		quad(cx - h, cy - h, cx + h, cy + h, 0.f, 0.f, 1.f, 1.f, 0.f, a << 24 | 0xFFFFFFu);
 	}
 	gxm_gpu_unlock();
 }
@@ -2251,6 +2276,25 @@ static void native_literals(const GxmGpuShader *s, bool pixel)
 	}
 }
 
+/* diagnostics: why a model draw went back to the emulated path (that path transforms with 16 bones at most: a model
+ * with more, the user's "deformed Pegasus" in GoW II, would come out wrong there) */
+static void native_refused(const char *why, const GxmGpuNative *n)
+{
+	static struct { uint32_t vs; const char *why; } seen[48];
+	static unsigned nseen;
+	uint32_t vs = (uint32_t)(uintptr_t)n->vs;
+	for (unsigned k = 0; k < nseen; ++k)
+		if (seen[k].vs == vs && seen[k].why == why)
+			return;
+	if (nseen >= 48u)
+		return;
+	seen[nseen].vs = vs;
+	seen[nseen].why = why;
+	++nseen;
+	xsdk_log_write("gow: GPU: a model draw left to the emulated path: %s (shader %08X, %u indices)", why, (unsigned)vs,
+		(unsigned)n->index_count);
+}
+
 bool gxm_gpu_draw_native(const GxmGpuNative *n)
 {
 	if (!g_ready || !n->vs || !n->ps || !n->indices || n->index_count < 3u || n->vs->stage != 0u || n->ps->stage != 1u)
@@ -2269,6 +2313,7 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 			continue;
 		if (n->tex[u][0] && rt_of(n->tex[u][0])) {
 			gxm_gpu_unlock();
+			native_refused("a render target as texture", n);
 			return false;
 		}
 		tx[u] = n->tex[u][0] ? texture_of(n->tex[u], n->palette[u]) : &g_white;
@@ -2276,6 +2321,7 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 	XsdkShader *vs = native_vs((GxmGpuShader *)n->vs, n);
 	if (!vs) {
 		gxm_gpu_unlock();
+		native_refused("no vertex shader made", n);
 		return false;
 	}
 	++g_meshes;

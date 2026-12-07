@@ -5,6 +5,7 @@ Writes a C file with the images the runtime draws in place of the game's PlaySta
 the low byte, as runtime/vita/gxm_soft.c's images are), straight alpha:
   gow_xbox_button[4][BUTTON * BUTTON]   A, B, X, Y, each fitted into a square with its aspect kept
   gow_xbox_keys[2][KEY_W * KEY_H]       LB, RB (the shoulder buttons, in place of the Vita's L / R keys)
+  gow_xbox_triggers[2][TRIGGER * TRIGGER]  LT, RT (in place of the Vita's rear / front touch prompts)
   gow_xbox_controls[CONTROLS_W * CONTROLS_H]  the controls screen (the Xbox controller with the game's actions)
 
 usage: make_xbox_ui.py <assets/xbox_ui> <out.c>
@@ -17,6 +18,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 BUTTON = 48
 KEY_W, KEY_H = 96, 48
+TRIGGER = 64
 CONTROLS_W, CONTROLS_H = 1024, 576
 
 
@@ -152,6 +154,11 @@ def main():
         for n in ("LB_Light", "RB_Light"):
             words += rgba_words(fit(sp[n], KEY_W, KEY_H))
         emit(f, "gow_xbox_keys", words)
+        f.write("const unsigned gow_xbox_trigger_size = %d;\n" % TRIGGER)
+        words = []
+        for n in ("LT_Light", "RT_Light"):
+            words += rgba_words(fit(sp[n], TRIGGER, TRIGGER))
+        emit(f, "gow_xbox_triggers", words)
         emit(f, "gow_xbox_controls", rgba_words(ctl))
 
 

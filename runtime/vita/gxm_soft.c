@@ -3903,8 +3903,13 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 		/* read for every draw: small ones (the pause screen's icons and orbs, 96 indices or fewer) went with matrices
 		 * left from no draw at all, and garbage there lost X360 Mobile's GPU (the game closed on Start) */
 		uint32_t nb = vb->bones ? vb->bones : 16u, B = s->vertex_uniforms + (uint32_t)d->vp.bones * 4u;
-		if (nb > 16u)
+		if (nb > 16u) {
+			static unsigned said;
+			if (said++ < 20u)
+				xsdk_log_write("vita: GXM: a model with %u bones on the emulated path, which takes 16 (vp %08X, %u indices)",
+					(unsigned)nb, (unsigned)RD32(vp), (unsigned)count);
 			nb = 16u;
+		}
 		for (uint32_t b = 0; b < nb; ++b)
 			for (uint32_t k = 0; k < 16u; ++k)
 				d->bonef[b][k] = f32_of(RD32(B + (b * 16u + k) * 4u));
