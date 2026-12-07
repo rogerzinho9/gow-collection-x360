@@ -1,0 +1,19 @@
+# GoW II's messages (msgs of wad/_VitaTV/r_perma) that the Android port's translation (gow2.txt there) writes longer
+# than the game's boxes: the upgrade menu's texts (as many lines as the English, about as long). The game's format: a
+# line "*N*", then the message's lines; '#' lines are notes. Given to tools/make_translation.py after the translation.
+*4871*
+Rajada Veloz: [L2Button] e toque [SquareButton]
+Vórtex Letal: [L2Button] + [TriangleButton]
+*4872*
+Upgrade de Vórtex Letal
+Rajada Carregada: [L2Button] + segure [SquareButton]
+Tempestade Titânica: [L2Button] + [CircleButton]
+*4892*
+Aumento de Dano
+Terra Destrutiva: [L2Button], toque [CircleButton]
+*4912*
+Aumento de Dano
+Legião de Almas: [L1Button] + [CircleButton]
+# the power-up menu's title, between the L1 and R1 balls: "Fortalecer" ran over them
+*4009*
+Melhorar
