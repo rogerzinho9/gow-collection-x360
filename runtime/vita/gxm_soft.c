@@ -385,6 +385,9 @@ static void inspect_cached(uint32_t gxp, ProgramInfo *pi, bool fragment)
 	inspect(gxp, pi, fragment);
 }
 
+/* the title-safe shift of the draw (safe_area): added to the viewport's origin on every path */
+static float g_safe_dx, g_safe_dy;
+
 /* ---- vertex fetch ---- */
 typedef struct {
 	float x, y, z, w;   /* clip space, then screen */
@@ -2008,9 +2011,9 @@ static bool vertex_compute(DrawCtx *d, uint32_t vp, uint32_t index, const float 
 		cw = 1e-8f;
 	float nx = cx / cw, ny = cy / cw;
 	float xs = s->viewport_set ? s->vp_xs : (float)s->target_width * 0.5f;
-	float xo = s->viewport_set ? s->vp_xo : (float)s->target_width * 0.5f;
+	float xo = (s->viewport_set ? s->vp_xo : (float)s->target_width * 0.5f) + g_safe_dx;
 	float ys = s->viewport_set ? s->vp_ys : -(float)s->target_height * 0.5f;
-	float yo = s->viewport_set ? s->vp_yo : (float)s->target_height * 0.5f;
+	float yo = (s->viewport_set ? s->vp_yo : (float)s->target_height * 0.5f) + g_safe_dy;
 	o->x = nx * xs + xo;
 	o->y = ny * ys + yo;
 	bool flat = flat_z && !m && d->vp.bones < 0;
@@ -2278,7 +2281,8 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	}
 	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
 	bool grey = fabsf(ucol[0] - ucol[1]) < 0.02f && fabsf(ucol[1] - ucol[2]) < 0.02f;
-	if (count == 69u && tw == 4u && th == 4u && grey && ucol[0] < 0.2f && hx - lx < 48.f && hy - ly < 24.f && hx > lx) {
+	/* up to 80x40: the PS TV's key ("R1", two letters) is wider than the Vita's ("R") */
+	if (count == 69u && tw == 4u && th == 4u && grey && ucol[0] < 0.2f && hx - lx < 80.f && hy - ly < 40.f && hx > lx) {
 		g_key.held = true;
 		g_key.x0 = lx; g_key.y0 = ly; g_key.x1 = hx; g_key.y1 = hy;
 		g_key.target = s->target;
@@ -2384,6 +2388,40 @@ static bool replace_header_ball(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 }
 #endif
 
+/* ---- the title-safe area ----
+ * GoW II's PS TV menus put their button prompts ("A = Select   Y = Back") on the screen's very edge, bottom left: the
+ * Vita's screen shows all of it, a television's overscan cut the A button (the user: "the start screen cuts the A
+ * button"). A draw lying wholly in that strip (the lowest eighth, the left half) moves into the title-safe area, as an
+ * Xbox 360 game's prompts sit: 4.5% of the width right, 3.5% of the height up. GoW I keeps its prompts inside. */
+static void safe_area(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count, const float *mp,
+	const float ucol[4])
+{
+	GxmSoftState *s = d->s;
+	g_safe_dx = g_safe_dy = 0.f;
+	static int gow2 = -1;
+	if (gow2 < 0)
+		gow2 = !strcmp(gow_vita_program(), "gow2");
+	float W = (float)s->target_width, H = (float)s->target_height;
+	if (!gow2 || count > 300u || count < 3u || W < 600.f || H < 300.f)
+		return;
+	bool u32 = index_type == 0x01000000u;
+	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f;
+	for (uint32_t i = 0; i < count; ++i) {
+		Vtx t;
+		uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+		if (!vertex_compute(d, vp, ix, mp, ucol, &t))
+			return;
+		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
+	}
+	if (!(ly >= H * 0.88f && hy <= H + 2.f && lx >= -2.f && lx < W * 0.5f && hx <= W * 0.62f))
+		return;
+	g_safe_dx = W * 0.045f;
+	g_safe_dy = -H * 0.035f;
+	static unsigned said;
+	if (said++ < 4u)
+		xsdk_log_write("vita: GXM: prompt at %.0f,%.0f-%.0f,%.0f moved into the title-safe area", lx, ly, hx, hy);
+}
+
 /* diagnostics: each kind of small flat model piece (a PlayStation symbol's shape) said once in the log, with its colour,
  * size and place, so that the symbols of the PS TV's prompts (quick time events, "R1" to open) can be told apart */
 static void symbol_seen(DrawCtx *d, uint32_t count, float lx, float ly, float hx, float hy, const float ucol[4], bool flat,
@@ -2422,15 +2460,19 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
 	}
 	bool flat = !d->fp.textured || (d->tw <= 8u && d->th <= 8u);
-	if (hx - lx < 96.f && hy - ly < 96.f && hx - lx > 4.f)
+	if (hx - lx < 160.f && hy - ly < 160.f && hx - lx > 4.f)
 		symbol_seen(d, count, lx, ly, hx, hy, ucol, flat, g_icon.held && g_icon.target == s->target);
-	if (!(hx - lx < 48.f && hy - ly < 48.f && hx - lx > 4.f))
+	/* up to 128 pixels: the prompts over the enemies (quick time events) are larger than the menus' (under 48); a
+	 * symbol or disc is about as wide as high (a white bar of the HUD, 71x8, is not one) */
+	float bw = hx - lx, bh = hy - ly;
+	bool squarish = bw > 4.f && bh > 4.f && bw < bh * 1.7f && bh < bw * 1.7f;
+	if (!(bw < 128.f && bh < 128.f && bw > 4.f) || (!(bw < 48.f && bh < 48.f) && !(squarish && flat)))
 		return false;
 	bool grey = ucol[0] < 0.12f && fabsf(ucol[0] - ucol[1]) < 0.01f && fabsf(ucol[1] - ucol[2]) < 0.01f;
 	/* the symbols are white (0.8 in some menus), neutral */
 	bool white = ucol[0] > 0.7f && fabsf(ucol[0] - ucol[1]) < 0.02f && fabsf(ucol[1] - ucol[2]) < 0.02f;
 	bool same_spot = g_icon.held && g_icon.target == s->target && fabsf(lx - g_icon.x0) < 4.f && fabsf(hy - g_icon.y1) < 4.f;
-	if (count == 90 && grey) {
+	if (count == 90 && grey && (flat || (bw < 48.f && bh < 48.f))) {
 		g_icon.held = true; /* the disc */
 		g_icon.x0 = lx; g_icon.y0 = ly; g_icon.x1 = hx; g_icon.y1 = hy;
 		g_icon.target = s->target;
@@ -2462,7 +2504,7 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 	/* the symbols are flat (flat above): no texture, or the 4x4 white one. The combat's sparks and trails (small white or coloured
 	 * meshes of 24, 36 or 288 indices with textures of their own) were drawn as X and B buttons on Kratos */
 	if ((white || coloured) && flat && !in_disc && (count <= 36u || count == 288u) && button_of_symbol(count) >= 0 &&
-		((hx - lx < 24.f && hy - ly < 24.f) || (count == 288u && hx - lx < 96.f && hy - ly < 96.f))) {
+		((hx - lx < 24.f && hy - ly < 24.f) || (squarish && hx - lx < 96.f && hy - ly < 96.f))) {
 		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, r = fmaxf(hx - lx, hy - ly) * 0.6f;
 		draw_xbox_button(s, cx - r, cy - r, cx + r, cy + r, button_of_symbol(count), ucol[3]);
 		return true;
@@ -3930,9 +3972,9 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 			m.ucol[k] = 1.f;
 	}
 	m.vp[0] = s->viewport_set ? s->vp_xs : (float)s->target_width * 0.5f;
-	m.vp[1] = s->viewport_set ? s->vp_xo : (float)s->target_width * 0.5f;
+	m.vp[1] = (s->viewport_set ? s->vp_xo : (float)s->target_width * 0.5f) + g_safe_dx;
 	m.vp[2] = s->viewport_set ? s->vp_ys : -(float)s->target_height * 0.5f;
-	m.vp[3] = s->viewport_set ? s->vp_yo : (float)s->target_height * 0.5f;
+	m.vp[3] = (s->viewport_set ? s->vp_yo : (float)s->target_height * 0.5f) + g_safe_dy;
 	bool vz = s->viewport_set && s->vp_zs != 0.f;
 	m.vp[4] = vz ? s->vp_zs : 1.f;
 	m.vp[5] = vz ? s->vp_zo : 0.f;
@@ -4572,9 +4614,9 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	n.st.blend = d->blend;
 	n.st.blend_info = d->blend_info;
 	n.vp[0] = s->viewport_set ? s->vp_xs : (float)s->target_width * 0.5f;
-	n.vp[1] = s->viewport_set ? s->vp_xo : (float)s->target_width * 0.5f;
+	n.vp[1] = (s->viewport_set ? s->vp_xo : (float)s->target_width * 0.5f) + g_safe_dx;
 	n.vp[2] = s->viewport_set ? s->vp_ys : -(float)s->target_height * 0.5f;
-	n.vp[3] = s->viewport_set ? s->vp_yo : (float)s->target_height * 0.5f;
+	n.vp[3] = (s->viewport_set ? s->vp_yo : (float)s->target_height * 0.5f) + g_safe_dy;
 	bool vz = s->viewport_set && s->vp_zs != 0.f;
 	n.vp[4] = vz ? s->vp_zs : 1.f;
 	n.vp[5] = vz ? s->vp_zo : 0.f;
@@ -4824,6 +4866,7 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 		}
 	}
 #endif
+	g_safe_dx = g_safe_dy = 0.f; /* set again by safe_area for this draw */
 	if (++g_vgen == 0) {
 		memset(g_vstamp, 0, sizeof g_vstamp);
 		g_vgen = 1;
@@ -4839,6 +4882,7 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	if (getenv("GOW_SKIP_COUNT") && count == (uint32_t)atoi(getenv("GOW_SKIP_COUNT")))
 		return;
 #endif
+	safe_area(&d, vp, index_type, indices, count, mp, ucol);
 #ifdef GOW_GPU
 	if (GPU_ON() && controls_screen(&d, vp, index_type, indices, count, mp, ucol))
 		return;

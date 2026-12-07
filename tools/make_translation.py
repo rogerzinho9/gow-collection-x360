@@ -68,6 +68,26 @@ def xbox_words(text):
     return '\n'.join(out), n
 
 
+# GoW II's difficulty list draws each message's two lines in two columns at fixed places: "Espartano", wider than
+# "Spartan" and larger when chosen, ran over "(Normal)". The second column of the four moves right by these spaces.
+PAD_SECOND_LINE = {'gow2': ((5052, 5053, 5054, 5055), '    ')}
+
+
+def pad_second_line(text, game):
+    ids, pad = PAD_SECOND_LINE.get(game, ((), ''))
+    out, n, cur, line_no = [], 0, None, 0
+    for line in text.split('\n'):
+        m = re.match(r'\*(\d+)\*\r?$', line)
+        if m:
+            cur, line_no = int(m.group(1)), 0
+        else:
+            line_no += 1
+            if cur in ids and line_no == 2 and line.strip():
+                line, n = pad + line.lstrip(' '), n + 1
+        out.append(line)
+    return '\n'.join(out), n
+
+
 def font_fix(text):
     out, changed, missing = [], 0, set()
     for ch in text:
@@ -312,6 +332,9 @@ def main():
     text, restored = restore_caps(text, *others)
     print('%s: %d words in capitals given their accents back' % (game, restored))
     text, renamed = xbox_words(text)
+    text, padded = pad_second_line(text, game)
+    if padded:
+        print('%s: %d second lines moved right (difficulty list)' % (game, padded))
     print('%s: %d PlayStation button names written as the Xbox pad\'s' % (game, renamed))
     fixed, changed, missing = font_fix(text)
     print('%s: %d letters written as others the font has%s' % (game, changed,
