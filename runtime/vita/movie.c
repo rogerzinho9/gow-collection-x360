@@ -38,6 +38,8 @@ static double g_fps;
 static volatile int g_active; /* a conversion is playing: Bink decodes no video */
 static volatile uint32_t g_hbink, g_want; /* the movie's HBINK, the frame Bink is at (its FrameNum, from 1) */
 static bool g_busy;           /* the decoding thread has the decoder (outside the lock) */
+static bool g_eof;            /* the decoder is past the movie's last frame: nothing more to decode */
+static bool g_closing;        /* the movie is being stopped: the decoding thread takes no new work */
 static uint32_t g_serial;     /* movies opened: with a frame's number, its identity for the GPU's texture */
 
 /* decoded frames, a few ahead of the game's */
@@ -77,8 +79,13 @@ static bool conversion_path(const char *bk2, char *out, size_t size)
 
 static void stop_locked(void)
 {
+	/* without g_closing the decoding thread, at the movie's end, retook the decoder before this thread got the lock,
+	 * every time: the game's sceIoClose of the movie never returned (the console froze at the end of the intro) */
+	g_closing = true;
 	while (g_busy)
 		pthread_cond_wait(&g_cv, &g_mv);
+	g_closing = false;
+	g_eof = false;
 	if (g_plm)
 		plm_destroy(g_plm);
 	g_plm = 0;
@@ -181,7 +188,7 @@ static void *decoder_main(void *arg)
 	for (;;) {
 		int cur = (int)g_want - 1;
 		Slot *s = 0;
-		if (g_plm && g_active && g_index >= 0 && g_index < cur + 2 && g_index + 1 >= cur)
+		if (g_plm && g_active && !g_eof && !g_closing && g_index >= 0 && g_index < cur + 2 && g_index + 1 >= cur)
 			s = free_slot_locked(cur);
 		if (!s) {
 			struct timespec ts;
@@ -205,6 +212,8 @@ static void *decoder_main(void *arg)
 		g_busy = false;
 		if (f)
 			g_index = index;
+		else
+			g_eof = true; /* the movie's end: wait for a seek or the next movie */
 		if (!ok)
 			s->index = -1;
 		pthread_cond_broadcast(&g_cv);
@@ -307,6 +316,7 @@ static Slot *frame_locked(int n)
 		if (!f)
 			return g_shown >= 0 ? &g_slot[g_shown] : 0;
 		g_index = (int)(f->time * g_fps + 0.5);
+		g_eof = false;
 		for (int k = 0; k < SLOTS; ++k)
 			if (k != g_shown)
 				g_slot[k].index = -1; /* frames of before the seek */
@@ -315,8 +325,10 @@ static Slot *frame_locked(int n)
 	}
 	while (g_index < n) {
 		plm_frame_t *f = plm_decode_video(g_plm);
-		if (!f)
+		if (!f) {
+			g_eof = true;
 			break; /* past its end: the last frame stays */
+		}
 		g_index++;
 		if (g_index >= n - 1 && (s = free_slot_locked(n)))
 			slot_fill(s, f, g_index, g_serial);
