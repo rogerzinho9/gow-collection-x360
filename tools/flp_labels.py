@@ -213,10 +213,11 @@ class Translator:
         x, = struct.unpack_from('<h', h, 0x10)
         if x == 0 or text.startswith('='):
             nx = x                                    # left edge, beside an icon ("= Back")
-        elif abs(x + w_old / 2) <= max(60, w_old * 0.12):
-            nx = -(w_new // 2)                        # centred on the clip's origin
         else:
-            nx = x + w_old - w_new                    # right edge (option rows, next to their value)
+            # the original's middle kept: GoW I's menus centre their labels on a point of their own (most on 1438, not
+            # on the clip's origin), which the old test (a middle near 0, else the right edge kept) missed: the longer
+            # Portuguese ran off to the left ("Reiniciar do Último Checkpoint")
+            nx = round(x + w_old / 2 - w_new / 2)
         struct.pack_into('<h', h, 0x10, max(-32768, min(32767, nx)))
         self.f.labels[i] = [dict(c0, glyphs=gl)]
         return True

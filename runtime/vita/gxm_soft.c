@@ -2167,6 +2167,25 @@ static int button_of_symbol(uint32_t count)
 	}
 }
 
+/* the symbol's Xbox button: by its DualShock colour when it has one (the PS TV's prompts: the cross blue, the triangle
+ * green, the circle red, the square pink; the same shape may come in different index counts: the Hydra's triangle
+ * is 36 indices, as the tutorials' square, and showed as X), else by its index count (the white symbols) */
+static int button_of_colour(uint32_t count, const float c[4])
+{
+	float r = c[0], g = c[1], b = c[2], hi = fmaxf(r, fmaxf(g, b)), lo = fminf(r, fminf(g, b));
+	if (hi > 0.3f && hi - lo > 0.2f * hi) {
+		if (b >= hi * 0.99f && b > r + 0.15f && b > g + 0.15f)
+			return 0; /* blue: the cross -> A */
+		if (g >= hi * 0.99f && g > r + 0.2f)
+			return 3; /* green: the triangle -> Y */
+		if (r >= hi * 0.99f && b > g + 0.1f)
+			return 2; /* pink: the square -> X */
+		if (r >= hi * 0.99f && g < r * 0.6f && b < r * 0.6f)
+			return 1; /* red to orange: the circle -> B */
+	}
+	return button_of_symbol(count);
+}
+
 #ifdef GOW_GPU
 /* ---- the controls screen (Pause > Options > Controls) redrawn for the Xbox 360 pad ----
  * The game draws a PS Vita (flat-coloured meshes over a 4x4 white texture), leader lines and labels in its font. The
@@ -2281,8 +2300,8 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	}
 	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
 	bool grey = fabsf(ucol[0] - ucol[1]) < 0.02f && fabsf(ucol[1] - ucol[2]) < 0.02f;
-	/* up to 80x40: the PS TV's key ("R1", two letters) is wider than the Vita's ("R") */
-	if (count == 69u && tw == 4u && th == 4u && grey && ucol[0] < 0.2f && hx - lx < 80.f && hy - ly < 40.f && hx > lx) {
+	/* under 48x24: wider (tried 80x40) took other dark boxes, and their text, for keys */
+	if (count == 69u && tw == 4u && th == 4u && grey && ucol[0] < 0.2f && hx - lx < 48.f && hy - ly < 24.f && hx > lx) {
 		g_key.held = true;
 		g_key.x0 = lx; g_key.y0 = ly; g_key.x1 = hx; g_key.y1 = hy;
 		g_key.target = s->target;
@@ -2370,8 +2389,8 @@ static bool replace_header_ball(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 			return false;
 		/* the shoulder button (2:1) on the ball, centred on the letter: about 0.7 of the ball's height (gxm_gpu_key
 		 * draws a box h high at 1.6 h + 4) */
-		/* the PS TV's labels are "L1" / "R1": their middle is about the letter's right edge */
-		float cx = gow_hle_pstv() ? hx : (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, h = (g_ball.y1 - g_ball.y0) * 0.36f;
+		/* on the letter (its right edge, the PS TV's "L1"'s middle, put LB over the menu's title) */
+		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, h = (g_ball.y1 - g_ball.y0) * 0.31f;
 		GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
 		gxm_gpu_key(cx - h, cy - h * 0.5f, cx + h, cy + h * 0.5f, key, ucol[3], &st);
 		g_ball.after = true;
@@ -2402,10 +2421,19 @@ static void safe_area(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t ind
 	if (gow2 < 0)
 		gow2 = !strcmp(gow_vita_program(), "gow2");
 	float W = (float)s->target_width, H = (float)s->target_height;
-	if (!gow2 || count > 300u || count < 3u || W < 600.f || H < 300.f)
+	/* the prompts are 2D (letters, the button's disc and symbol): never a model. Every model's box, worked out on the
+	 * CPU, cost GoW II 130 ms a frame in combat (5 fps) */
+	if (!gow2 || d->vp.model || count > 300u || count < 3u || W < 600.f || H < 300.f)
 		return;
 	bool u32 = index_type == 0x01000000u;
 	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f;
+	{
+		/* the first vertex outside the strip: not a prompt */
+		Vtx t;
+		if (!vertex_compute(d, vp, u32 ? RD32(indices) : RD16(indices), mp, ucol, &t) || t.y < H * 0.88f ||
+			t.x > W * 0.62f)
+			return;
+	}
 	for (uint32_t i = 0; i < count; ++i) {
 		Vtx t;
 		uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
@@ -2496,7 +2524,8 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 	/* in the PS TV's mode (gow_hle_pstv) the symbols come in their DualShock colours on a dark disc: the cross blue
 	 * (0.6 0.6 1), the triangle green (0 0.6 0.33), ... */
 	float cmax = fmaxf(ucol[0], fmaxf(ucol[1], ucol[2])), cmin = fminf(ucol[0], fminf(ucol[1], ucol[2]));
-	bool coloured = cmax > 0.5f && cmax - cmin > 0.25f;
+	/* also dimmed (0.48 0.48 0.80, 0.00 0.48 0.27: under a message box), so by the colours' spread, not brightness */
+	bool coloured = cmax > 0.3f && cmax - cmin > 0.35f * cmax;
 	/* a symbol on its own (no disc under it: the power-up menu's triangle): the Xbox button in its place */
 	/* a disc held from another draw (a grey 90-index mesh elsewhere on the screen) does not cover a symbol away from it */
 	bool in_disc = g_icon.held && g_icon.target == s->target && lx >= g_icon.x0 - 2.f && hx <= g_icon.x1 + 2.f &&
@@ -2506,11 +2535,11 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 	if ((white || coloured) && flat && !in_disc && (count <= 36u || count == 288u) && button_of_symbol(count) >= 0 &&
 		((hx - lx < 24.f && hy - ly < 24.f) || (squarish && hx - lx < 96.f && hy - ly < 96.f))) {
 		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, r = fmaxf(hx - lx, hy - ly) * 0.6f;
-		draw_xbox_button(s, cx - r, cy - r, cx + r, cy + r, button_of_symbol(count), ucol[3]);
+		draw_xbox_button(s, cx - r, cy - r, cx + r, cy + r, button_of_colour(count, ucol), ucol[3]);
 		return true;
 	}
 	if ((white || coloured) && in_disc) {
-		int button = button_of_symbol(count);
+		int button = button_of_symbol(count) >= 0 ? button_of_colour(count, ucol) : -1;
 		g_icon.held = false;
 		if (button < 0) {
 			static uint32_t said[8];
