@@ -2346,6 +2346,26 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	const float *mp, const float ucol[4])
 {
 	GxmSoftState *s = d->s;
+	if (g_key.held && !g_key.label && !d->vp.model && count >= 3u && count <= 96u && count != 69u &&
+		g_key.target == s->target && gow_hle_pstv() && g_key.x1 - g_key.x0 >= 48.f &&
+		g_key.x1 - g_key.x0 > (g_key.y1 - g_key.y0) * 1.6f) {
+		/* the PS TV's wide key whose "R2" is the HUD's own text (GoW I's chest): what is drawn inside the box (that
+		 * text, "RT" in the translation) is left out, so RT alone shows (the user: the RT button and the RT text over
+		 * each other) */
+		bool u32 = index_type == 0x01000000u, inside = true;
+		for (uint32_t i = 0; i < count && inside; ++i) {
+			Vtx t;
+			uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
+			inside = vertex(d, vp, ix, mp, ucol, &t) && t.x >= g_key.x0 - 3.f && t.x <= g_key.x1 + 3.f &&
+				t.y >= g_key.y0 - 3.f && t.y <= g_key.y1 + 3.f;
+		}
+		if (inside && !(count == 6u && d->fp.textured && (s->textures[0][2] & 0xFFFFu) >= 128u)) {
+			static unsigned said;
+			if (said++ < 4u)
+				xsdk_log_write("vita: GXM: the wide key's own text (%u indices) left out under the RT", (unsigned)count);
+			return true;
+		}
+	}
 	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || (count == 6u && g_key.held))) {
 		if (g_key.held)
 			key_emit(s, "");
