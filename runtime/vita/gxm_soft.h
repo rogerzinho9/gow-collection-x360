@@ -38,6 +38,8 @@ void gxm_soft_init(GxmSoftState *s);
 void gxm_soft_begin_depth(GxmSoftState *s, uint32_t key, bool load, float background);
 /* primitive: SCE_GXM_PRIMITIVE_* (top bits); index_type: 0 u16, 0x01000000 u32 */
 void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count);
+/* sceGxmEndScene: what the scene still holds back (a key prompt) drawn in it */
+void gxm_soft_end_scene(GxmSoftState *s);
 
 /* palettes are set on a texture structure (sceGxmTextureSetPalette); kept beside it */
 /* a scene drew into [lo, hi): cached textures read from there are decoded again */

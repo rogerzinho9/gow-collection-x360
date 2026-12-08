@@ -715,6 +715,8 @@ static void h_end_scene(Cpu *c)
 	deferred_run();
 #endif
 	if (g_state.target && !g_skip_scene)
+		gxm_soft_end_scene(&g_state);
+	if (g_state.target && !g_skip_scene)
 		gxm_soft_forget_range(g_state.target, g_state.target + g_state.target_stride * g_state.target_height * 4u);
 #ifdef GOW_GPU
 	if (gxm_gpu_ready() && g_state.target && !g_skip_scene)

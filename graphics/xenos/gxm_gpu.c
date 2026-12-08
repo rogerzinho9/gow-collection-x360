@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 
 #include "gow_collection_shaders.h"
@@ -1611,6 +1612,40 @@ void gxm_gpu_trigger(float x0, float y0, float x1, float y1, int which, float al
 		set_program(&g_triggers[which & 1], 1, -1.f);
 		uint32_t a = (uint32_t)((alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha) * 255.f + 0.5f);
 		quad(cx - h, cy - h, cx + h, cy + h, 0.f, 0.f, 1.f, 1.f, 0.f, a << 24 | 0xFFFFFFu);
+	}
+	gxm_gpu_unlock();
+}
+
+/* an animated Xbox prompt (the quick time events'): kind 0 a button (0 A, 1 B, 2 X, 3 Y), 1 a trigger (0 LT, 1 RT),
+ * centred on cx, cy with half sizes rx, ry (rx smaller than ry: the button turning round, as GoW's own circle turns);
+ * ring > 0: twelve dots around it, a bright one going round (spin: its place, in turns) */
+void gxm_gpu_icon(float cx, float cy, float rx, float ry, int kind, int which, float alpha, float ring, float spin,
+	const GxmGpuDraw *state)
+{
+	if (!g_ready || (kind ? !g_have_triggers : !g_have_buttons))
+		return;
+	gxm_gpu_lock();
+	if (g_cur) {
+		float a = alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha;
+		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE);
+		set_depth(false, 0, false);
+		set_scissor(state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1);
+		set_program(kind ? &g_triggers[which & 1] : &g_buttons[which & 3], 1, -1.f);
+		float sx = kind ? 1.f : 1.2f; /* the buttons' art has a rim and shadow around the disc */
+		quad(cx - rx * sx, cy - ry * sx, cx + rx * sx, cy + ry * sx, 0.f, 0.f, 1.f, 1.f, 0.f,
+			(uint32_t)(a * 255.f + 0.5f) << 24 | 0xFFFFFFu);
+		if (ring > 0.f) {
+			set_program(&g_white, 1, -1.f);
+			float head = spin - floorf(spin), dot = ring * 0.11f + 0.8f;
+			for (int k = 0; k < 12; ++k) {
+				float at = (float)k / 12.f, behind = head - at;
+				behind -= floorf(behind); /* 0 at the bright dot, growing behind it */
+				float da = a * (0.18f + 0.82f * (1.f - behind) * (1.f - behind) * (1.f - behind));
+				float x = cx + ring * sinf(at * 6.2831853f), y = cy - ring * cosf(at * 6.2831853f);
+				quad(x - dot, y - dot, x + dot, y + dot, 0.f, 0.f, 1.f, 1.f, 0.f,
+					(uint32_t)(da * 255.f + 0.5f) << 24 | 0xFFFFFFu);
+			}
+		}
 	}
 	gxm_gpu_unlock();
 }

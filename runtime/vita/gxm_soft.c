@@ -2290,25 +2290,41 @@ static int digit_of_uv(float u, float v)
 	return u >= 0.62f && u <= 0.69f ? 2 : u >= 0.83f && u <= 0.875f ? 1 : 0;
 }
 
-/* the key read: LB / RB in the box's place, LT / RT (square) on it */
-static void key_emit(GxmSoftState *s)
+/* the key read: LB / RB in the box's place, LT / RT (square) on it. why: "" from the next draw, "at the scene's end"
+ * when the key was the scene's last draw (drawn at the next draw, it went into the next frame, under its picture: the
+ * user: the prompts to open doors and use things don't show) */
+static void key_emit(GxmSoftState *s, const char *why)
 {
 	bool label = g_key.label;
 	g_key.held = g_key.label = false;
-	if (!label)
+	if (!label) {
+		static unsigned said;
+		if (said++ < 8u)
+			xsdk_log_write("vita: GXM: a key's box %.0fx%.0f at %.0f,%.0f without a label read (left out)%s",
+				g_key.x1 - g_key.x0, g_key.y1 - g_key.y0, g_key.x0, g_key.y0, why);
 		return;
+	}
+	/* GoW II on a PS TV labels the chests' key "L" (the Vita's), and R2 opens them (the user: "the LB is in fact the
+	 * RT that opens the chests") */
+	static int gow2 = -1;
+	if (gow2 < 0)
+		gow2 = !strcmp(gow_vita_program(), "gow2");
+	bool chest = gow2 && gow_hle_pstv() && g_key.letter == 0 && !g_key.digit;
 	static unsigned said;
 	if (said++ < 12u)
-		xsdk_log_write("vita: GXM: key %.0fx%.0f at %.0f,%.0f, label at uv %.3f, %.3f: %s%s", g_key.x1 - g_key.x0,
+		xsdk_log_write("vita: GXM: key %.0fx%.0f at %.0f,%.0f, label at uv %.3f, %.3f: %s%s%s", g_key.x1 - g_key.x0,
 			g_key.y1 - g_key.y0, g_key.x0, g_key.y0, g_key.u, g_key.v,
-			g_key.letter < 0 ? "a digit alone (left out)" : g_key.letter ? "R" : "L",
-			g_key.letter < 0 ? "" : g_key.digit == 2 ? "T" : "B");
+			g_key.letter < 0 ? "a digit alone (left out)" : chest ? "R" : g_key.letter ? "R" : "L",
+			g_key.letter < 0 ? "" : chest || g_key.digit == 2 ? "T" : "B", chest ? " (GoW II's chest key)" : why);
 	if (g_key.letter < 0 || g_key.target != s->target)
 		return;
 	float cx = (g_key.x0 + g_key.x1) * 0.5f, cy = (g_key.y0 + g_key.y1) * 0.5f, h = g_key.y1 - g_key.y0;
 	if (h > 22.f)
 		h = 22.f; /* the PS TV's wider key: the button as large as the Vita's */
-	if (g_key.digit == 2)
+	if (chest) {
+		float t = h < 14.f ? 14.f : h; /* the Vita's key (12 high): the trigger as tall as the box's width */
+		gxm_gpu_trigger(cx - t, cy - t, cx + t, cy + t, 1, g_key.alpha, &g_key.st);
+	} else if (g_key.digit == 2)
 		gxm_gpu_trigger(cx - h * 0.65f, cy - h * 0.65f, cx + h * 0.65f, cy + h * 0.65f, g_key.letter, g_key.alpha,
 			&g_key.st);
 	else
@@ -2322,7 +2338,7 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	GxmSoftState *s = d->s;
 	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || (count == 6u && g_key.held))) {
 		if (g_key.held)
-			key_emit(s);
+			key_emit(s, "");
 		return false;
 	}
 	bool u32 = index_type == 0x01000000u;
@@ -2332,7 +2348,7 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 		uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
 		if (!vertex(d, vp, ix, mp, ucol, &t)) {
 			if (g_key.held)
-				key_emit(s);
+				key_emit(s, "");
 			return false;
 		}
 		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
@@ -2374,7 +2390,7 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 		return true;
 	}
 	if (g_key.held)
-		key_emit(s);
+		key_emit(s, "");
 	bool grey = fabsf(ucol[0] - ucol[1]) < 0.02f && fabsf(ucol[1] - ucol[2]) < 0.02f;
 	float w = hx - lx, h = hy - ly;
 	/* the Vita's key under 48x24, the PS TV's (two letters) up to 72x32: wider (tried 80x40) took other dark boxes,
@@ -2390,6 +2406,17 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	return false;
 }
 #endif
+
+/* sceGxmEndScene: a key still held (the scene's last draws) drawn now, in its scene */
+void gxm_soft_end_scene(GxmSoftState *s)
+{
+#ifdef GOW_GPU
+	if (g_key.held && GPU_ON())
+		key_emit(s, " (at the scene's end)");
+#else
+	(void)s;
+#endif
+}
 
 #ifdef GOW_GPU
 /* ---- GoW II's menu header ("L1 POWER UP R1") as LB / RB ----
@@ -2620,6 +2647,97 @@ static void symbol_seen(DrawCtx *d, uint32_t count, float lx, float ly, float hx
 	(void)d;
 }
 
+#ifdef GOW_GPU
+/* ---- the quick time events' prompts (PS TV), as animated Xbox buttons seen through ----
+ * GoW II draws a quick time event's symbol large over the scene (about 60x44 on a 720x408 target) in layers of flat
+ * pieces, each frame, shrinking as it pulses: the square pink (36 and 24 indices), the cross blue (87, a black 51,
+ * blue 48s), the triangle green (36, a black 36, 33s); the circle red. Each layer had become an opaque Xbox button (the
+ * user: "the QTE buttons cover too much") or stayed a PlayStation symbol. Now the first coloured layer draws one Xbox
+ * button, 60% opaque, at its place and size (the game's pulse kept), and the layers after it on the same spot in
+ * that frame are left out. The circle's B turns round with a ring of dots going round it (the user: "the ball that
+ * should be the B, animated, turning").
+ * The HUD's [R2Button] clip (the PS TV's "press R2 repeatedly": a grey key of 96 indices with its "R2" of 57, 90%
+ * opaque, going red and round as it is pressed) becomes an RT pressed in and out, with the ring. */
+uint64_t gow_hle_now_us(void);
+
+static struct {
+	bool on;
+	float x0, y0, x1, y1;
+	uint32_t frame, target;
+} g_qte;
+
+/* a layer's colour: 0 A (blue), 1 B (red), 2 X (pink), 3 Y (green); 4 dark (a shadow layer); -1 other */
+static int qte_colour(const float c[4])
+{
+	float r = c[0], g = c[1], b = c[2], hi = fmaxf(r, fmaxf(g, b)), lo = fminf(r, fminf(g, b));
+	if (hi < 0.15f)
+		return 4;
+	if (hi - lo < 0.25f * hi)
+		return -1; /* grey, white */
+	if (b >= hi * 0.99f && b > r + 0.15f && b > g + 0.1f)
+		return 0;
+	if (g >= hi * 0.99f && g > r + 0.2f)
+		return 3;
+	if (r >= hi * 0.99f && b > g + 0.1f)
+		return 2;
+	if (r >= hi * 0.99f && g < r * 0.6f && b < r * 0.6f)
+		return 1;
+	return -1; /* gold (the menus' letters), ... */
+}
+
+static float qte_turns(float per_second)
+{
+	return (float)((double)(gow_hle_now_us() % 60000000ull) * 1e-6 * (double)per_second);
+}
+
+/* true when the flat piece was part of a quick time event's prompt and was replaced */
+static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, float hx, float hy, const float ucol[4])
+{
+	float bw = hx - lx, bh = hy - ly, cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f;
+	GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
+	/* the [R2Button] clip */
+	if ((count == 96u || count == 57u) && ucol[3] > 0.8f && ucol[3] < 0.95f && fabsf(ucol[1] - ucol[2]) < 0.04f &&
+		ucol[0] > 0.3f && ucol[0] >= ucol[1] - 0.02f && bw < 100.f && bh < 100.f && bw > 12.f && bh > 12.f) {
+		if (count == 96u) {
+			float red = (ucol[0] - ucol[1]) / ucol[0]; /* 0 grey, 1 red: pressed */
+			float press = fmodf(qte_turns(5.f), 1.f) < 0.5f ? 1.f : 0.f, h = 19.f * (1.f + 0.15f * red) - 1.5f * press;
+			gxm_gpu_icon(cx, cy + 1.5f * press, h, h, 1, 1, 0.85f, h * 1.25f, qte_turns(1.5f), &st);
+			static unsigned said;
+			if (said++ < 4u)
+				xsdk_log_write("vita: GXM: the [R2Button] clip at %.0f,%.0f as an animated RT", cx, cy);
+		}
+		return true;
+	}
+	float big = fmaxf(bw, bh);
+	if (big < 30.f || big > 128.f || bw > bh * 1.9f || bh > bw * 1.9f)
+		return false;
+	if (g_qte.on && g_qte.frame == g_frame && g_qte.target == s->target && cx >= g_qte.x0 - 8.f &&
+		cx <= g_qte.x1 + 8.f && cy >= g_qte.y0 - 8.f && cy <= g_qte.y1 + 8.f)
+		return true; /* a layer under or over the prompt drawn */
+	int button = qte_colour(ucol);
+	if (button < 0 || button > 3 || ucol[3] < 0.05f)
+		return false;
+	g_qte.on = true;
+	g_qte.x0 = lx; g_qte.y0 = ly; g_qte.x1 = hx; g_qte.y1 = hy;
+	g_qte.frame = g_frame;
+	g_qte.target = s->target;
+	float r = bh * 0.62f, rx = r, ring = 0.f, spin = 0.f;
+	if (button == 1) {
+		/* B turning round: its width follows the turn, never thinner than a fifth */
+		float c = cosf(qte_turns(0.8f) * 6.2831853f);
+		rx = r * fmaxf(fabsf(c), 0.2f);
+		ring = r * 1.35f;
+		spin = qte_turns(1.2f);
+	}
+	gxm_gpu_icon(cx, cy, rx, r, 0, button, ucol[3] * 0.6f, ring, spin, &st);
+	static unsigned said;
+	if (said++ < 6u)
+		xsdk_log_write("vita: GXM: quick time event's prompt %.0fx%.0f at %.0f,%.0f (%u indices) as %c, seen through",
+			bw, bh, lx, ly, (unsigned)count, "ABXY"[button]);
+	return true;
+}
+#endif
+
 /* true when the draw is part of a PlayStation button icon and was replaced */
 static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
 	const float *mp, const float ucol[4])
@@ -2643,6 +2761,12 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 	 * symbol or disc is about as wide as high (a white bar of the HUD, 71x8, is not one) */
 	float bw = hx - lx, bh = hy - ly;
 	bool squarish = bw > 4.f && bh > 4.f && bw < bh * 1.7f && bh < bw * 1.7f;
+#ifdef GOW_GPU
+	if (GPU_ON() && flat && !(g_icon.held && g_icon.target == s->target && lx >= g_icon.x0 - 2.f &&
+		hx <= g_icon.x1 + 2.f && ly >= g_icon.y0 - 2.f && hy <= g_icon.y1 + 2.f) &&
+		replace_qte(s, count, lx, ly, hx, hy, ucol))
+		return true;
+#endif
 	if (!(bw < 128.f && bh < 128.f && bw > 4.f) || (!(bw < 48.f && bh < 48.f) && !(squarish && flat)))
 		return false;
 	bool grey = ucol[0] < 0.12f && fabsf(ucol[0] - ucol[1]) < 0.01f && fabsf(ucol[1] - ucol[2]) < 0.01f;
