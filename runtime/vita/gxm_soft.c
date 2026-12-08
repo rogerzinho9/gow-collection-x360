@@ -2267,6 +2267,8 @@ static struct {
 	float x0, y0, x1, y1, alpha, u, v;
 	uint32_t target;
 	GxmGpuDraw st;
+	float rx0, ry0, rx1, ry1; /* the wide key RT was drawn on: what the HUD writes there later in the frame is left out */
+	uint32_t rt_frame, rt_target;
 } g_key;
 
 static int key_of_uv(float u, float v)
@@ -2311,6 +2313,9 @@ static void key_emit(GxmSoftState *s, const char *why)
 			GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1,
 				.clip_y1 = s->clip_y1};
 			gxm_gpu_trigger(cx - t, cy - t, cx + t, cy + t, 1, 1.f, &st);
+			g_key.rx0 = g_key.x0; g_key.ry0 = g_key.y0; g_key.rx1 = g_key.x1; g_key.ry1 = g_key.y1;
+			g_key.rt_frame = g_frame;
+			g_key.rt_target = s->target;
 		}
 		return;
 	}
@@ -2346,23 +2351,29 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	const float *mp, const float ucol[4])
 {
 	GxmSoftState *s = d->s;
-	if (g_key.held && !g_key.label && !d->vp.model && count >= 3u && count <= 96u && count != 69u &&
-		g_key.target == s->target && gow_hle_pstv() && g_key.x1 - g_key.x0 >= 48.f &&
-		g_key.x1 - g_key.x0 > (g_key.y1 - g_key.y0) * 1.6f) {
-		/* the PS TV's wide key whose "R2" is the HUD's own text (GoW I's chest): what is drawn inside the box (that
-		 * text, "RT" in the translation) is left out, so RT alone shows (the user: the RT button and the RT text over
-		 * each other) */
+	bool wide_held = g_key.held && !g_key.label && g_key.target == s->target && gow_hle_pstv() &&
+		g_key.x1 - g_key.x0 >= 48.f && g_key.x1 - g_key.x0 > (g_key.y1 - g_key.y0) * 1.6f;
+	bool rt_shown = g_key.rt_frame == g_frame && g_key.rt_target == s->target;
+	if ((wide_held || rt_shown) && !d->vp.model && count >= 3u && count <= 96u && count != 69u) {
+		/* the PS TV's wide key whose "R2" is the HUD's own text (GoW I's chest), written after the key ("RT" in the
+		 * translation): what is drawn inside the key's box, while it is held or later in the frame RT was drawn in,
+		 * is left out, so RT alone shows (the user: the RT button and the RT text over each other) */
+		float bx0 = wide_held ? g_key.x0 : g_key.rx0, by0 = wide_held ? g_key.y0 : g_key.ry0;
+		float bx1 = wide_held ? g_key.x1 : g_key.rx1, by1 = wide_held ? g_key.y1 : g_key.ry1;
 		bool u32 = index_type == 0x01000000u, inside = true;
 		for (uint32_t i = 0; i < count && inside; ++i) {
 			Vtx t;
 			uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
-			inside = vertex(d, vp, ix, mp, ucol, &t) && t.x >= g_key.x0 - 3.f && t.x <= g_key.x1 + 3.f &&
-				t.y >= g_key.y0 - 3.f && t.y <= g_key.y1 + 3.f;
+			inside = vertex(d, vp, ix, mp, ucol, &t) && t.x >= bx0 - 4.f && t.x <= bx1 + 4.f && t.y >= by0 - 4.f &&
+				t.y <= by1 + 4.f;
 		}
-		if (inside && !(count == 6u && d->fp.textured && (s->textures[0][2] & 0xFFFFu) >= 128u)) {
+		/* while held, the font's letters still go to the label's reading below */
+		if (inside && !(wide_held && count == 6u && d->fp.textured && (s->textures[0][2] & 0xFFFFu) >= 128u)) {
 			static unsigned said;
-			if (said++ < 4u)
-				xsdk_log_write("vita: GXM: the wide key's own text (%u indices) left out under the RT", (unsigned)count);
+			if (said++ < 12u)
+				xsdk_log_write("vita: GXM: the wide key's own text (%u indices, %s, texture %ux%u) left out under the RT",
+					(unsigned)count, wide_held ? "key held" : "after it", s->textures[0][2] & 0xFFFFu,
+					s->textures[0][2] >> 16);
 			return true;
 		}
 	}
