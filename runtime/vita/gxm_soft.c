@@ -2298,10 +2298,20 @@ static void key_emit(GxmSoftState *s, const char *why)
 	bool label = g_key.label;
 	g_key.held = g_key.label = false;
 	if (!label) {
+		/* the PS TV's wide key (GoW I's chest, 62x27 at 58,328) comes with its "R2" as the HUD's own text, not the
+		 * font's letters: RT drawn over it (the user: RT opens the chests) */
+		float w = g_key.x1 - g_key.x0, h = g_key.y1 - g_key.y0;
+		bool wide = gow_hle_pstv() && w >= 48.f && w > h * 1.6f && g_key.target == s->target;
 		static unsigned said;
 		if (said++ < 8u)
-			xsdk_log_write("vita: GXM: a key's box %.0fx%.0f at %.0f,%.0f without a label read (left out)%s",
-				g_key.x1 - g_key.x0, g_key.y1 - g_key.y0, g_key.x0, g_key.y0, why);
+			xsdk_log_write("vita: GXM: a key's box %.0fx%.0f at %.0f,%.0f without a label read (%s)%s", w, h, g_key.x0,
+				g_key.y0, wide ? "RT drawn" : "left out", why);
+		if (wide) {
+			float cx = (g_key.x0 + g_key.x1) * 0.5f, cy = (g_key.y0 + g_key.y1) * 0.5f, t = h * 0.7f;
+			GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1,
+				.clip_y1 = s->clip_y1};
+			gxm_gpu_trigger(cx - t, cy - t, cx + t, cy + t, 1, 1.f, &st);
+		}
 		return;
 	}
 	/* GoW II on a PS TV labels the chests' key "L" (the Vita's), and R2 opens them (the user: "the LB is in fact the
