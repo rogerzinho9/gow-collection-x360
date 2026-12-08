@@ -637,13 +637,13 @@ static int step_mode(void)
 	return mode;
 }
 
-/* the share of the real time the world moves by in the balanced step: speed.txt (50 to 100, a percentage), else 70%
- * (the user: enemies too fast at 90%) */
+/* the share of the real time the world moves by in the balanced step: speed.txt (50 to 100, a percentage), else 80%
+ * (the user: enemies too fast at 90%, then the gameplay slow at 70%: "balance it") */
 static float step_speed(void)
 {
 	static float speed = -1.f;
 	if (speed < 0.f) {
-		speed = 0.7f;
+		speed = 0.8f;
 		FILE *f = fopen("speed.txt", "rb");
 		if (f) {
 			int pct = 0;
