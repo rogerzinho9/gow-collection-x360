@@ -188,6 +188,10 @@ tools/make_font_ptbr.py xbox_font_gow1.bin $O/xbox_font_gow1.bin   # ã e õ na 
 tools/make_font_ptbr.py xbox_font_gow2.bin $O/xbox_font_gow2.bin
 ```
 
+Nas fontes do Xbox (as de fora e as de `pt-BR/`), o `[R2Button]` das mensagens ("Aperte e segure [R2Button] para abrir
+baús") sai com o LB da fonte do port Android; o R2 do PS TV fica no RT. Para trocar, em cada uma:
+`tools/make_font_r2.py xbox_font_gowN.bin xbox_font_gowN.bin`.
+
 ### Cutscenes
 
 O Bink 2 recompilado decodifica uns 3 quadros por segundo no console, então as cutscenes são convertidas uma vez para
