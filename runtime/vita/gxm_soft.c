@@ -2267,8 +2267,6 @@ static struct {
 	float x0, y0, x1, y1, alpha, u, v;
 	uint32_t target;
 	GxmGpuDraw st;
-	float rx0, ry0, rx1, ry1; /* the wide key RT was drawn on: what the HUD writes there later in the frame is left out */
-	uint32_t rt_frame, rt_target;
 } g_key;
 
 static int key_of_uv(float u, float v)
@@ -2300,23 +2298,10 @@ static void key_emit(GxmSoftState *s, const char *why)
 	bool label = g_key.label;
 	g_key.held = g_key.label = false;
 	if (!label) {
-		/* the PS TV's wide key (GoW I's chest, 62x27 at 58,328) comes with its "R2" as the HUD's own text, not the
-		 * font's letters: RT drawn over it (the user: RT opens the chests) */
-		float w = g_key.x1 - g_key.x0, h = g_key.y1 - g_key.y0;
-		bool wide = gow_hle_pstv() && w >= 48.f && w > h * 1.6f && g_key.target == s->target;
 		static unsigned said;
 		if (said++ < 8u)
-			xsdk_log_write("vita: GXM: a key's box %.0fx%.0f at %.0f,%.0f without a label read (%s)%s", w, h, g_key.x0,
-				g_key.y0, wide ? "RT drawn" : "left out", why);
-		if (wide) {
-			float cx = (g_key.x0 + g_key.x1) * 0.5f, cy = (g_key.y0 + g_key.y1) * 0.5f, t = h * 0.7f;
-			GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1,
-				.clip_y1 = s->clip_y1};
-			gxm_gpu_trigger(cx - t, cy - t, cx + t, cy + t, 1, 1.f, &st);
-			g_key.rx0 = g_key.x0; g_key.ry0 = g_key.y0; g_key.rx1 = g_key.x1; g_key.ry1 = g_key.y1;
-			g_key.rt_frame = g_frame;
-			g_key.rt_target = s->target;
-		}
+			xsdk_log_write("vita: GXM: a key's box %.0fx%.0f at %.0f,%.0f without a label read (left out)%s",
+				g_key.x1 - g_key.x0, g_key.y1 - g_key.y0, g_key.x0, g_key.y0, why);
 		return;
 	}
 	/* GoW II on a PS TV labels the chests' key "L" (the Vita's), and R2 opens them (the user: "the LB is in fact the
@@ -2351,32 +2336,6 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	const float *mp, const float ucol[4])
 {
 	GxmSoftState *s = d->s;
-	bool wide_held = g_key.held && !g_key.label && g_key.target == s->target && gow_hle_pstv() &&
-		g_key.x1 - g_key.x0 >= 48.f && g_key.x1 - g_key.x0 > (g_key.y1 - g_key.y0) * 1.6f;
-	bool rt_shown = g_key.rt_frame == g_frame && g_key.rt_target == s->target;
-	if ((wide_held || rt_shown) && !d->vp.model && count >= 3u && count <= 96u && count != 69u) {
-		/* the PS TV's wide key whose "R2" is the HUD's own text (GoW I's chest), written after the key ("RT" in the
-		 * translation): what is drawn inside the key's box, while it is held or later in the frame RT was drawn in,
-		 * is left out, so RT alone shows (the user: the RT button and the RT text over each other) */
-		float bx0 = wide_held ? g_key.x0 : g_key.rx0, by0 = wide_held ? g_key.y0 : g_key.ry0;
-		float bx1 = wide_held ? g_key.x1 : g_key.rx1, by1 = wide_held ? g_key.y1 : g_key.ry1;
-		bool u32 = index_type == 0x01000000u, inside = true;
-		for (uint32_t i = 0; i < count && inside; ++i) {
-			Vtx t;
-			uint32_t ix = u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u);
-			inside = vertex(d, vp, ix, mp, ucol, &t) && t.x >= bx0 - 4.f && t.x <= bx1 + 4.f && t.y >= by0 - 4.f &&
-				t.y <= by1 + 4.f;
-		}
-		/* while held, the font's letters still go to the label's reading below */
-		if (inside && !(wide_held && count == 6u && d->fp.textured && (s->textures[0][2] & 0xFFFFu) >= 128u)) {
-			static unsigned said;
-			if (said++ < 12u)
-				xsdk_log_write("vita: GXM: the wide key's own text (%u indices, %s, texture %ux%u) left out under the RT",
-					(unsigned)count, wide_held ? "key held" : "after it", s->textures[0][2] & 0xFFFFu,
-					s->textures[0][2] >> 16);
-			return true;
-		}
-	}
 	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || (count == 6u && g_key.held))) {
 		if (g_key.held)
 			key_emit(s, "");
@@ -2434,10 +2393,10 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 		key_emit(s, "");
 	bool grey = fabsf(ucol[0] - ucol[1]) < 0.02f && fabsf(ucol[1] - ucol[2]) < 0.02f;
 	float w = hx - lx, h = hy - ly;
-	/* the Vita's key under 48x24, the PS TV's (two letters) up to 72x32: wider (tried 80x40) took other dark boxes,
-	 * and their text, for keys */
-	if (count == 69u && tw == 4u && th == 4u && grey && ucol[0] < 0.2f && w > 0.f &&
-		((w < 48.f && h < 24.f) || (w < 72.f && h < 32.f && w > h * 1.6f))) {
+	/* the Vita's key under 48x24. The PS TV's wider one (GoW I's chest, 62x27) writes its label as the HUD's own text,
+	 * "RT" in the translation, not in the font's letters: it stays as the game draws it (the user: "leave just the
+	 * name RT instead of the icon") */
+	if (count == 69u && tw == 4u && th == 4u && grey && ucol[0] < 0.2f && w > 0.f && w < 48.f && h < 24.f) {
 		g_key.held = true;
 		g_key.label = false;
 		g_key.x0 = lx; g_key.y0 = ly; g_key.x1 = hx; g_key.y1 = hy;
