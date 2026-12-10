@@ -1874,6 +1874,17 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 			g_edram_forgets = g_edram_resets = 0;
 			g_lost = g_waited = g_nscenes = g_meshes = g_draws2d = g_uniform_loads = 0;
 			g_ns_draw = g_ns_ring_wait = g_ns_upload = g_ns_present = g_uploads = g_tris = 0;
+			{
+				/* vsync: frames shown, vblanks a frame wasn't ready (or a late flip was put off to the next one, so
+				 * as not to tear), flips that still came while the screen was being scanned (a tear) */
+				static XsdkPresentStats was;
+				XsdkPresentStats ps;
+				xsdk_present_stats(&ps);
+				xsdk_log_write("gow: vsync: %u flips over %u vblanks, %u repeated or put off, %u late (tearing; the first at "
+					"line %u)", (unsigned)(ps.flips - was.flips), (unsigned)(ps.vblanks - was.vblanks),
+					(unsigned)(ps.missed - was.missed), (unsigned)(ps.late - was.late), (unsigned)ps.first_late_line);
+				was = ps;
+			}
 			char line[640];
 			gxm_soft_stats(line, sizeof line, frames);
 			xsdk_log_write("gow: GXM per frame: %s", line);
