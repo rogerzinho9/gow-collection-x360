@@ -754,15 +754,54 @@ static void save_watch(void)
 		"message 0x%X", v[0], (int)v[1], v[2], v[3], v[4], v[5], v[8], v[7], v[6]);
 }
 
+/* heavy scenes held at 25 fps (the user: "lock it at 25 in the heavy scenes"): a frame the console can't make in 1/30
+ * s came out after 2 or 3 vblanks at random (20 to 30 fps, the motion jerking); when the frames' own work (from the
+ * last wait's end to this wait) averages over 36 ms, each frame lasts 40 ms, shown 2, 2, 3, 2, 3 vblanks at 60 Hz,
+ * until the work averages under 28 ms again. no_pace_25.txt beside the XEX turns it off. */
+static uint64_t g_wait_end_us; /* when the last two-vblank wait ended: the frame's work is from there */
+
+static uint32_t frame_period_us(uint32_t n, uint64_t now)
+{
+	static int on = -1;
+	uint64_t last_end = g_wait_end_us;
+	static float avg_ms = 30.f;
+	static bool capped;
+	static unsigned said;
+	if (on < 0) {
+		on = !file_here("no_pace_25.txt");
+		xsdk_log_write("vita: frame pacing: %s", on ? "heavy scenes held at 25 fps (no_pace_25.txt turns it off)"
+			: "off (no_pace_25.txt)");
+	}
+	if (!on || n != 2u)
+		return 16667u * n;
+	if (last_end && now > last_end) {
+		/* slow to move and apart (in over 36 ms, out under 28 and not before 3 s held): scenes near 30 fps had it
+		 * going in and out every few seconds */
+		static uint64_t since;
+		float ms = (float)(now - last_end) * 0.001f;
+		avg_ms += ((ms > 150.f ? 150.f : ms) - avg_ms) * 0.05f;
+		bool was = capped;
+		capped = capped ? avg_ms > 28.f || now - since < 3000000u : avg_ms > 36.f;
+		if (capped && !was)
+			since = now;
+		if (capped != was && said++ < 40u)
+			xsdk_log_write("vita: frame pacing: %s (frames' work %.1f ms on average)",
+				capped ? "held at 25 fps" : "back to 30 fps", avg_ms);
+	}
+	return capped ? 40000u : 33333u;
+}
+
 static void wait_vblanks(uint32_t n)
 {
 	fixed_step(n);
 	save_watch();
+	uint32_t period;
 	pthread_mutex_lock(&g_clock_lock);
 	uint64_t now = gow_hle_now_us();
 	if (!g_game_clock_us)
 		g_game_clock_us = now;
-	g_game_clock_us += 16667u * n;
+	period = frame_period_us(n, now);
+	g_game_clock_us += period;
 	uint64_t debt = 250000u;
 #ifdef GOW_GPU
 	/* drawn by Xenos no frame's drawing is skipped: a late frame isn't paid back by rushing the next ones (frames of
@@ -782,6 +821,8 @@ static void wait_vblanks(uint32_t n)
 			gow_hle_block_end();
 		}
 	}
+	if (n == 2u)
+		g_wait_end_us = gow_hle_now_us();
 	__atomic_add_fetch(&g_vblank_count, n, __ATOMIC_RELAXED);
 }
 
