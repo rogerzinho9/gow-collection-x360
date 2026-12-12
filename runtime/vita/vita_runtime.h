@@ -98,7 +98,7 @@ uint64_t gow_hle_main_wait_ns(void);
 /* touches on the front screen and the rear panel (hle_sys.c) */
 void gow_hle_touch_set(bool front, bool rear);
 bool gow_hle_pstv(void);
-/* the games' language (hle_sys.c): 0 English, 1 Brazilian Portuguese */
+/* the games' language (hle_sys.c): 0 English, 1 Brazilian Portuguese, 2 Spanish */
 int gow_lang(void);
 const char *gow_lang_code(void);
 void gow_lang_set(int lang);

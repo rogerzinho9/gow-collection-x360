@@ -1,0 +1,21 @@
+# the messages GoW II's own Spanish texts lack (the English ones have them): read by tools/make_translation.py (es gow2)
+*36*
+¡Sigue así!
+*37*
+¡Más, más, más!
+*38*
+¡No está mal para un mortal!
+*39*
+¡El misterio se revela!
+*40*
+¡Más golpes, más pistas!
+*41*
+¡Tu destino te aguarda!
+*42*
+¡Tu destino se desvela!
+*43*
+¡Ya casi lo tienes!
+*44*
+¡El secreto está cerca!
+*45*
+WWW.ISLANDOFRHODES.ORG

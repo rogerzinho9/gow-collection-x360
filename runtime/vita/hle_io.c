@@ -90,11 +90,11 @@ static bool host_path_of(const char *p, char *out, size_t size)
 			out[i] = SEP;
 	if (!*rest && n && n < size)
 		out[n - 1] = 0; /* the root itself */
-	/* Brazilian Portuguese (gow_lang): the game's archives translated, in pt-BR/ beside the others when there */
+	/* another language (gow_lang): the game's archives in it, in pt-BR/ or es/ beside the others when there */
 	size_t rl = strlen(rest);
 	if (root == g_app0 && gow_lang() && rl > 6 && !strcmp(rest + rl - 6, ".psarc")) {
 		char alt[320];
-		size_t m = (size_t)snprintf(alt, sizeof alt, "%s%cpt-BR%c%s", root, SEP, SEP, rest);
+		size_t m = (size_t)snprintf(alt, sizeof alt, "%s%c%s%c%s", root, SEP, gow_lang_code(), SEP, rest);
 		for (size_t i = strlen(root); i < m && i < sizeof alt; ++i)
 			if (alt[i] == '/' || alt[i] == '\\')
 				alt[i] = SEP;
@@ -105,7 +105,7 @@ static bool host_path_of(const char *p, char *out, size_t size)
 		}
 		static unsigned said;
 		if (said++ < 8u)
-			xsdk_log_write("vita: language pt-BR: %s %s", rest, f ? "from pt-BR/" : "(none in pt-BR/: the original)");
+			xsdk_log_write("vita: language %s: %s %s", gow_lang_code(), rest, f ? "from its folder" : "(none in its folder: the original)");
 	}
 	return true;
 }

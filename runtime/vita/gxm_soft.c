@@ -1067,10 +1067,10 @@ static void pack_load(void)
 	snprintf(g_pack.program, sizeof g_pack.program, "%s", program);
 	g_pack.loaded = true;
 	char name[48];
-	/* Brazilian Portuguese: the font with ã and õ (tools/make_font_ptbr.py) in pt-BR/ when there */
+	/* another language's font when its folder has one (pt-BR/: with ã and õ, tools/make_font_ptbr.py) */
 	FILE *f = 0;
 	if (gow_lang()) {
-		snprintf(name, sizeof name, "pt-BR%cxbox_font_%s.bin", SEP_CHAR, program);
+		snprintf(name, sizeof name, "%s%cxbox_font_%s.bin", gow_lang_code(), SEP_CHAR, program);
 		f = fopen(name, "rb");
 	}
 	if (!f) {

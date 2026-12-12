@@ -55,7 +55,11 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 
 ### Corrigido recentemente
 
-- **Português do Brasil:** ao ligar, uma tela com as bandeiras dos EUA e do Brasil escolhe o idioma (direcional e A).
+- **Espanhol:** terceira bandeira na tela de idioma. São os textos, menus e vozes oficiais da edição americana
+  (En/Fr/Es): o jogo os carrega sozinho quando o sistema responde "espanhol". As cópias em `es/` trocam os nomes de
+  botão do PlayStation pelos do Xbox e corrigem os textos do God of War I, que perdiam letras depois dos acentos.
+- **Português do Brasil:** ao ligar, uma tela com as bandeiras dos EUA, do Brasil e da Espanha escolhe o idioma
+  (direcional e A).
   Em português, aviso de saúde, menus, legendas, tutoriais e textos dos dois jogos vêm da tradução da versão Android,
   aplicada por ferramentas deste repositório (`tools/make_translation.py`, `tools/flp_labels.py`,
   `tools/make_font_ptbr.py`) a cópias dos arquivos do jogo em `pt-BR/`. A fonte ganhou `ã` e `õ`, e as maiúsculas
@@ -113,7 +117,9 @@ God Of War Collection/
   exec/            dados dos jogos (do Vita)
   pt-BR/           a tradução (ver "Tradução"): System.psarc, exec/gow1_psp2_SCEA.psarc, exec/gow2_psp2_SCEA.psarc,
                    xbox_font_gow1.bin, xbox_font_gow2.bin; sem ela, o português usa os arquivos em inglês
-  language.txt     (criado pelo jogo) o idioma escolhido: en ou pt-BR
+  es/              o espanhol (ver "Tradução"): exec/gow1_psp2_SCEA.psarc, exec/gow2_psp2_SCEA.psarc; sem ela, o
+                   espanhol usa os textos originais do jogo, com os nomes de botão do PlayStation
+  language.txt     (criado pelo jogo) o idioma escolhido: en, pt-BR ou es
   handheld.txt     (opcional, vazio) controles do Vita (L/R e painéis de toque) em vez dos do PS TV / PS2
   movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
   old_cores.txt    (opcional, vazio) threads nos núcleos como antes, para comparar o desempenho
@@ -191,6 +197,16 @@ tools/make_font_ptbr.py xbox_font_gow2.bin $O/xbox_font_gow2.bin
 Nas fontes do Xbox (as de fora e as de `pt-BR/`), o `[R2Button]` das mensagens ("Aperte e segure [R2Button] para abrir
 baús") sai com o LB da fonte do port Android; o R2 do PS TV fica no RT. Para trocar, em cada uma:
 `tools/make_font_r2.py xbox_font_gowN.bin xbox_font_gowN.bin`.
+
+### Espanhol
+
+A edição americana (En/Fr/Es) já traz o espanhol oficial. Estas cópias vão para `es/exec/` no pendrive e nunca para o
+repositório:
+
+```sh
+tools/make_translation.py es gow1 gow_decrypted/exec/gow1_psp2_SCEA.psarc es/exec/gow1_psp2_SCEA.psarc
+tools/make_translation.py es gow2 gow_decrypted/exec/gow2_psp2_SCEA.psarc es/exec/gow2_psp2_SCEA.psarc
+```
 
 ### Cutscenes
 

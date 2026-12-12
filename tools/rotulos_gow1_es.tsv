@@ -1,0 +1,19 @@
+# GoW I's own Spanish menus (FLP_HUDS in wad/_VitaTV/r_perms, FLP_ShellS in wad/_VitaTV/r_shells): the DualShock's
+# shoulder and stick names as the Xbox 360 pad's, the labels Sony left in English, and "Elije" spelt right. Read by
+# tools/make_translation.py (es gow1); the format is rotulos_gow1_extra.tsv's.
+FLP_HUDS	84	LB
+FLP_HUDS	85	RB
+FLP_HUDS	88	LS
+FLP_HUDS	89	RS
+FLP_HUDS	91	¿Quieres mantener esta configuración?
+FLP_HUDS	94	¿Quieres continuar?
+FLP_HUDS	175	LT
+FLP_HUDS	187	RT
+FLP_ShellS	34	LS
+FLP_ShellS	35	RS
+FLP_ShellS	41	LB
+FLP_ShellS	42	RB
+FLP_ShellS	79	¿Quieres continuar?
+FLP_ShellS	81	¿Quieres mantener esta configuración?
+FLP_ShellS	88	Elige la dificultad:
+FLP_ShellS	101	Elige una vestimenta

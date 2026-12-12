@@ -262,34 +262,40 @@ void gow_hle_ctrl_set_sticks(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry)
  * touch (L2 magic, R2 chests / doors / levers, L3 + R3 Rage), prompts them as buttons, and shows the PS TV's texts
  * (the ones the Android port's translations replace). The pad's bits then: L1 0x400, R1 0x800, L2 0x100, R2 0x200,
  * L3 0x2, R3 0x4 (the Android port's runtime/vitart/hle_sys.cpp). */
-/* ---- the games' language: English, or Brazilian Portuguese (the translated copies of the games' files in pt-BR/
- * beside the XEX, tools/make_translation.py). Chosen on a screen before the collection starts (gow_lang_screen,
+/* ---- the games' language: English, Brazilian Portuguese (the translated copies of the games' files in pt-BR/ beside
+ * the XEX, tools/make_translation.py) or Spanish (the games' own: told the system speaks Spanish, they load their
+ * r_perms / r_plocs / r_shells WADs and the Spanish voices; es/ beside the XEX has copies whose texts name the Xbox
+ * pad's buttons, and is optional). Chosen on a screen before the collection starts (gow_lang_screen,
  * graphics/xenos/gxm_gpu.c draws it), kept in language.txt, and handed to the other XEX in its launch data. ---- */
-static volatile int g_lang = -1;          /* 0 English, 1 pt-BR; -1 not chosen yet */
-static volatile int g_lang_sel = 1;       /* the screen's choice */
+enum { LANG_EN, LANG_PT_BR, LANG_ES, LANG_COUNT }; /* the order of the flags on the screen (tools/make_xbox_ui.py) */
+static const char *const g_lang_codes[LANG_COUNT] = {"en", "pt-BR", "es"};
+static volatile int g_lang = -1;               /* -1 not chosen yet */
+static volatile int g_lang_sel = LANG_PT_BR;   /* the screen's choice */
 static volatile bool g_lang_screen;
 
-int gow_lang(void) { return g_lang < 0 ? 0 : g_lang; }
-const char *gow_lang_code(void) { return gow_lang() ? "pt-BR" : "en"; }
+int gow_lang(void) { return g_lang < 0 ? LANG_EN : g_lang; }
+const char *gow_lang_code(void) { return g_lang_codes[gow_lang()]; }
 
 static int lang_of(const char *s)
 {
 	if (strstr(s, "pt-BR") || strstr(s, "pt-br") || strstr(s, "ptbr"))
-		return 1;
+		return LANG_PT_BR;
+	if (strstr(s, "es"))
+		return LANG_ES;
 	if (strstr(s, "en"))
-		return 0;
+		return LANG_EN;
 	return -1;
 }
 
 void gow_lang_set(int lang)
 {
-	g_lang = lang ? 1 : 0;
+	g_lang = lang >= 0 && lang < LANG_COUNT ? lang : LANG_EN;
 	FILE *f = fopen("language.txt", "wb");
 	if (f) {
 		fputs(gow_lang_code(), f);
 		fclose(f);
 	}
-	xsdk_log_write("vita: language: %s", g_lang ? "Português (Brasil): the files in pt-BR/ beside the XEX" : "English");
+	xsdk_log_write("vita: language: %s", gow_lang_code());
 }
 
 /* the launch data's choice (the other XEX's), else the screen: blocks until the player picks */
@@ -311,7 +317,7 @@ void gow_lang_choose(const char *launch_data)
 			g_lang_sel = lang_of(buf);
 	}
 	g_lang_screen = true;
-	xsdk_log_write("vita: language screen (%s chosen before)", g_lang_sel ? "pt-BR" : "English");
+	xsdk_log_write("vita: language screen (%s chosen before)", g_lang_codes[g_lang_sel]);
 	while (g_lang_screen)
 		xsdk_thread_sleep(16);
 }
@@ -327,10 +333,10 @@ bool gow_lang_screen(int *sel)
 void gow_lang_input(bool left, bool right, bool confirm)
 {
 	static bool was_l, was_r, was_c = true; /* a press held from before the screen doesn't confirm */
-	if (left && !was_l)
-		g_lang_sel = 0;
-	if (right && !was_r)
-		g_lang_sel = 1;
+	if (left && !was_l && g_lang_sel > 0)
+		g_lang_sel = g_lang_sel - 1;
+	if (right && !was_r && g_lang_sel < LANG_COUNT - 1)
+		g_lang_sel = g_lang_sel + 1;
 	if (confirm && !was_c && g_lang_screen) {
 		gow_lang_set(g_lang_sel);
 		g_lang_screen = false;
@@ -849,7 +855,7 @@ static void h_apputil_param_int(Cpu *c)
 {
 	uint32_t v = 0;
 	switch (A0) {
-	case 1: v = 1; break; /* English (US) */
+	case 1: v = gow_lang() == LANG_ES ? 3 : 1; break; /* Spanish, or English (US): what pt-BR/ translates */
 	case 2: v = 1; break; /* enter = cross */
 	default: v = 0; break;
 	}
