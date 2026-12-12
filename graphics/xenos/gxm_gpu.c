@@ -1672,7 +1672,7 @@ bool gxm_gpu_language_screen(int sel)
 	if (!g_ready || !g_have_lang)
 		return false;
 	extern const unsigned gow_xbox_language_w, gow_xbox_language_h;
-	extern const int gow_xbox_language_boxes[3][4];
+	extern const int gow_xbox_language_boxes[4][4]; /* the three flags (hle_sys.c's order), the A button */
 	uint32_t address;
 	if (!NT_SUCCESS(xsdk_present_begin(&address, 1000)))
 		return false;
@@ -1693,7 +1693,7 @@ bool gxm_gpu_language_screen(int sel)
 	set_program(&g_lang_tex, 1, -1.f);
 	quad(ox, oy, ox + (float)gow_xbox_language_w * k, oy + (float)gow_xbox_language_h * k, 0.f, 0.f, 1.f, 1.f, 0.f,
 		0xFFFFFFFFu);
-	const int *b = gow_xbox_language_boxes[sel ? 1 : 0];
+	const int *b = gow_xbox_language_boxes[sel < 0 || sel > 2 ? 0 : sel];
 	float x0 = ox + (float)b[0] * k, y0 = oy + (float)b[1] * k, x1 = ox + (float)b[2] * k, y1 = oy + (float)b[3] * k;
 	/* the frame: pulsing a little, white */
 	static unsigned tick;
@@ -1706,7 +1706,7 @@ bool gxm_gpu_language_screen(int sel)
 	quad(x0 - m, y0 - m, x0 - m + w, y1 + m, 0.f, 0.f, 1.f, 1.f, 0.f, 0xFFFFFFFFu);
 	quad(x1 + m - w, y0 - m, x1 + m, y1 + m, 0.f, 0.f, 1.f, 1.f, 0.f, 0xFFFFFFFFu);
 	if (g_have_buttons) {
-		const int *a = gow_xbox_language_boxes[2];
+		const int *a = gow_xbox_language_boxes[3];
 		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE);
 		set_program(&g_buttons[0], 1, -1.f);
 		quad(ox + (float)a[0] * k, oy + (float)a[1] * k, ox + (float)a[2] * k, oy + (float)a[3] * k, 0.f, 0.f, 1.f,

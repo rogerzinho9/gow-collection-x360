@@ -1,0 +1,3 @@
+# GoW I's own Spanish texts have no message 1 (the English ones do): read by tools/make_translation.py (es gow1)
+*1*
+[R2Button]

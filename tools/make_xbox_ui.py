@@ -7,8 +7,8 @@ the low byte, as runtime/vita/gxm_soft.c's images are), straight alpha:
   gow_xbox_keys[2][KEY_W * KEY_H]       LB, RB (the shoulder buttons, in place of the Vita's L / R keys)
   gow_xbox_triggers[2][TRIGGER * TRIGGER]  LT, RT (in place of the Vita's rear / front touch prompts)
   gow_xbox_controls[CONTROLS_W * CONTROLS_H]  the controls screen (the Xbox controller with the game's actions)
-  gow_xbox_language[LANG_W * LANG_H]    the language screen shown before the game (the flags of the US and Brazil,
-                                        drawn here), with gow_xbox_language_boxes: each flag's box (x0 y0 x1 y1) in it
+  gow_xbox_language[LANG_W * LANG_H]    the language screen shown before the game (the flags of the US, Brazil
+                                        and Spain, drawn here), with gow_xbox_language_boxes: each flag's box (x0 y0 x1 y1) in it
 
 usage: make_xbox_ui.py <assets/xbox_ui> <out.c>
 """
@@ -124,8 +124,82 @@ def flag_br(w, h):
     return img.resize((w, h), Image.LANCZOS)
 
 
+def flag_es(w, h):
+    """the flag of Spain: red, yellow (twice as high), red, and its coat of arms, simplified, a third from the hoist"""
+    s = 8
+    W, H = w * s, h * s
+    red, yellow = (173, 21, 25), (250, 189, 0)
+    white, gold, purple, blue = (240, 240, 240), (214, 160, 30), (140, 60, 120), (0, 60, 150)
+    img = Image.new("RGB", (W, H), red)
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, H // 4, W, H * 3 // 4 - 1], fill=yellow)
+    u = H / 100.0  # the drawing's unit: a hundredth of the flag's height
+    cx, cy = W / 3, H * 0.515
+
+    def box(x0, y0, x1, y1, **k):
+        d.rectangle([cx + x0 * u, cy + y0 * u, cx + x1 * u, cy + y1 * u], **k)
+
+    def ell(x0, y0, x1, y1, **k):
+        d.ellipse([cx + x0 * u, cy + y0 * u, cx + x1 * u, cy + y1 * u], **k)
+
+    def crown(x, y, k):
+        """the crown: its band, the red cap under gold arches, the orb"""
+        box(x - 8 * k, y - 2.4 * k, x + 8 * k, y, fill=gold)
+        d.pieslice([cx + (x - 9 * k) * u, cy + (y - 11 * k) * u, cx + (x + 9 * k) * u, cy + (y + 6.2 * k) * u], 180, 360,
+                   fill=red, outline=gold, width=max(1, round(1.4 * k * u)))
+        for i in (-4.4, 0, 4.4):
+            ell(x + (i - 1.3) * k, y - 10.4 * k, x + (i + 1.3) * k, y - 2.4 * k, outline=gold,
+                width=max(1, round(0.9 * k * u)))
+        ell(x - 1.5 * k, y - 13.4 * k, x + 1.5 * k, y - 10.4 * k, fill=gold)
+    # the pillars of Hercules, each with its red ribbon, base and crown
+    for sx in (-1, 1):
+        x = sx * 15.5
+        box(x - 1.9, -8, x + 1.9, 14, fill=white)
+        box(x - 2.9, -10, x + 2.9, -8, fill=gold)
+        box(x - 2.9, 14, x + 2.9, 16, fill=gold)
+        box(x - 3.4, 16, x + 3.4, 18, fill=blue)
+        for y in (-3, 5):
+            d.polygon([(cx + (x - 3.2) * u, cy + (y + sx * 1.6) * u), (cx + (x + 3.2) * u, cy + (y - sx * 1.6) * u),
+                       (cx + (x + 3.2) * u, cy + (y - sx * 1.6 + 3.2) * u),
+                       (cx + (x - 3.2) * u, cy + (y + sx * 1.6 + 3.2) * u)], fill=red)
+        crown(x, -10, 0.36)
+    # the shield: quarters of Castile, Leon, Aragon and Navarre, cut to a round-based shape
+    shield = Image.new("RGB", (W, H), red)
+    keep, d = d, ImageDraw.Draw(shield)
+    box(0, -10, 12, 4, fill=white)                        # Leon
+    box(-12, 4, 0, 20, fill=yellow)                       # Aragon: four red pales
+    for i in range(4):
+        box(-11 + i * 2.8, 4, -9.6 + i * 2.8, 20, fill=red)
+    box(-8.6, -5, -3.4, 2, fill=gold)                     # Castile: its castle
+    for i in (-8.6, -6.7, -4.8):
+        box(i, -7.6, i + 1.4, -5, fill=gold)
+    box(-6.7, -1.4, -5.3, 2, fill=blue)
+    d.polygon([(cx + x * u, cy + y * u) for x, y in  # Leon: the lion, rampant
+               ((3.2, 2.4), (4.4, -1.6), (3.4, -4.2), (5.2, -7.4), (7.8, -7.6), (8.6, -5.6), (7.4, -4.6), (9.6, -3.4),
+                (7.6, -2.4), (9.4, 2.4), (7.4, 2.4), (6.2, -0.4), (5.2, 2.4))], fill=purple)
+    for k in range(3):                                    # Navarre: its chains
+        ell(6 - 1.6 * (k + 0.6), 10 - 1.6 * (k + 0.6), 6 + 1.6 * (k + 0.6), 10 + 1.6 * (k + 0.6), outline=gold,
+            width=max(1, round(0.7 * u)))
+    box(5.6, 4.6, 6.4, 15.4, fill=gold)
+    box(1, 9.6, 11, 10.4, fill=gold)
+    ell(-3.4, 0.6, 3.4, 7.4, fill=red)                    # the Bourbons: three gold lilies on blue
+    ell(-2.6, 1.4, 2.6, 6.6, fill=blue)
+    for x, y in ((-1.1, 3.1), (1.1, 3.1), (0, 5)):
+        ell(x - 0.6, y - 0.7, x + 0.6, y + 0.7, fill=gold)
+    d = keep
+    mask = Image.new("L", (W, H), 0)
+    md = ImageDraw.Draw(mask)
+    md.rectangle([cx - 12 * u, cy - 10 * u, cx + 12 * u, cy + 8 * u], fill=255)
+    md.ellipse([cx - 12 * u, cy - 4 * u, cx + 12 * u, cy + 20 * u], fill=255)
+    box(-12.8, -10.8, 12.8, 8, fill=gold)
+    ell(-12.8, -4.8, 12.8, 20.8, fill=gold)
+    img.paste(shield, (0, 0), mask)
+    crown(0, -11, 1.0)
+    return img.resize((w, h), Image.LANCZOS)
+
+
 def language():
-    """the language screen: title, the two flags with their names, and what A does"""
+    """the language screen: title, the three flags with their names, and what A does"""
     img = Image.new("RGBA", (LANG_W, LANG_H), (8, 6, 6, 255))
     d = ImageDraw.Draw(img)
     # a dark red glow from the top, as the games' menus
@@ -138,11 +212,12 @@ def language():
     tw = d.textlength(title, font=t)
     d.text(((LANG_W - tw) / 2, 52), title, font=t, fill=gold)
     d.line([(LANG_W * 0.25, 118), (LANG_W * 0.75, 118)], fill=(120, 90, 50, 255), width=2)
-    fw, fh = 300, 200
-    boxes = [(120, 170), (LANG_W - 120 - fw, 170)]
-    names = ("English", "Português (Brasil)")
-    lab = sans(30)
-    for (x, y), flag, name in zip(boxes, (flag_us(fw, fh), flag_br(fw, fh)), names):
+    fw, fh = 258, 172
+    gap = (LANG_W - 3 * fw) // 4
+    boxes = [(gap + i * (fw + gap), 184) for i in range(3)]  # in the order of runtime/vita/hle_sys.c's languages
+    names = ("English", "Português (Brasil)", "Español (España)")
+    lab = sans(27)
+    for (x, y), flag, name in zip(boxes, (flag_us(fw, fh), flag_br(fw, fh), flag_es(fw, fh)), names):
         img.paste(flag, (x, y))
         d.rectangle([x - 1, y - 1, x + fw, y + fh], outline=(30, 30, 30, 255), width=1)
         nw = d.textlength(name, font=lab)
@@ -270,7 +345,7 @@ def main():
         if len(sys.argv) > 4:
             lang.save(sys.argv[4])
         f.write("const unsigned gow_xbox_language_w = %d, gow_xbox_language_h = %d;\n" % (LANG_W, LANG_H))
-        f.write("const int gow_xbox_language_boxes[3][4] = {%s};\n" % ", ".join(
+        f.write("const int gow_xbox_language_boxes[4][4] = {%s};\n" % ", ".join(
             "{%d, %d, %d, %d}" % b for b in boxes + [a_box]))
         emit(f, "gow_xbox_language", rgba_words(lang))
 

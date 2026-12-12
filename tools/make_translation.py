@@ -5,9 +5,16 @@ UTF-8), as the Android port's translations (games/gow/traducoes/<code>/fontes/<g
 
     make_translation.py <gow1|gow2> <original .psarc> <translation .txt> <out .psarc> [labels .tsv ...]
     make_translation.py system <original System.psarc> <out System.psarc>
+    make_translation.py es <gow1|gow2> <original .psarc> <out .psarc>
 
 system: the collection's health warning (Screen_Bootup3D_US.tga, the screen before the studio's logo) in Brazilian
 Portuguese, drawn here in the original's size and style (Liberation Sans Bold, or DejaVu Sans Bold).
+
+es: the games' own Spanish (the USA edition has it: wad/_VitaTV/r_perms, r_shells of GoW I, r_plocs of GoW II), which
+they load by themselves when Spanish is chosen on the port's language screen. The DualShock's button names written out
+become the Xbox pad's; GoW I's texts become UTF-8 (they are Latin-1, and the game lost letters); the messages Sony left
+out are added (tools/mensagens_<game>_es.txt), and GoW I's menu labels of tools/rotulos_gow1_es.tsv. The copies go in
+es/exec/ beside the XEX; without them the originals serve.
 
 The port reads the copies from pt-BR/ beside the XEX when that language is chosen (runtime/vita/hle_io.c):
 pt-BR/System.psarc, pt-BR/exec/gow1_psp2_SCEA.psarc, pt-BR/exec/gow2_psp2_SCEA.psarc.
@@ -34,6 +41,8 @@ import zlib
 
 TEXT_WAD = 'wad/_VitaTV/r_perma.wad_psp2'
 TEXT_REC = {'gow1': 'msgs_en.txt', 'gow2': 'MSGS_TXT'}
+ES_TEXT = {'gow1': ('wad/_VitaTV/r_perms.wad_psp2', 'msgsS.txt'), 'gow2': ('wad/_VitaTV/r_plocs.wad_psp2', 'MSGS_TXT')}
+ES_LABEL_WAD = {'FLP_ShellS': 'wad/_VitaTV/r_shells.wad_psp2', 'FLP_HUDS': 'wad/_VitaTV/r_perms.wad_psp2'}
 LABEL_WAD = {'FLP_Shell': 'wad/_VitaTV/r_shella.wad_psp2', 'FLP_HUD': TEXT_WAD}
 NOBODY = {'gow1': (24,), 'gow2': (0, 2, 3, 24)}  # record tags with no body (their size field is a value)
 
@@ -51,7 +60,9 @@ FONT_FIX = {'À': 'à', 'Á': 'á', 'Â': 'â', 'Ä': 'ä', 'Ã': 'ä', 'Ç': '�
 # the DualShock's names written out in the messages, as the Xbox 360 pad's (the icons, [L1Button] and the like, are the
 # font's: the port's font draws the Xbox buttons there)
 XBOX_LINES = {'L1': 'LB', 'R1': 'RB', 'L2': 'LT', 'R2': 'RT', 'L3': 'LS', 'R3': 'RS'}
-XBOX_WORDS = [(re.compile(r'\b(bot[ãä]o) Select\b', re.I), r'\1 Back'), (re.compile(r'\bbotões L3 e R3\b'), 'botões LS e RS')]
+XBOX_WORDS = [(re.compile(r'\b(bot[ãä]o) Select\b', re.I), r'\1 Back'), (re.compile(r'\bbotões L3 e R3\b'), 'botões LS e RS'),
+              (re.compile(r'\b(bot[oó]n) SELECT\b'), r'\1 BACK'),
+              (re.compile(r'\bbotón L3 y botón R3\b'), 'botón LS y botón RS')]
 
 
 def override_messages(text, extra):
@@ -73,6 +84,21 @@ def override_messages(text, extra):
             n += 1
     out.append(text[pos:])
     return ''.join(out), n
+
+
+def add_messages(text, extra):
+    """the messages of extra that text lacks, each in its number's place"""
+    head = re.compile(r'^\*(\d+)\*[HT]?\r?$', re.M)
+    marks, n = list(head.finditer(extra)), 0
+    for m, nxt in zip(marks, marks[1:] + [None]):
+        there = [(int(h.group(1)), h.start()) for h in head.finditer(text)]
+        num = int(m.group(1))
+        if num in (k for k, _ in there):
+            continue
+        at = next((o for k, o in there if k > num), len(text))
+        text = text[:at] + extra[m.start():nxt.start() if nxt else len(extra)].rstrip('\r\n') + '\n' + text[at:]
+        n += 1
+    return text, n
 
 
 def xbox_words(text):
@@ -328,9 +354,87 @@ def system(src, dst):
     print('%s written (%s in pt-BR, entry %d)' % (dst, WARNING_TGA, i))
 
 
+def short_back(text):
+    """GoW II's difficulty screen has room for the English "[TriangleButton] = Back" and broke Sony's own Spanish one
+    after its third letter ("Atr" / "ás"): without the "=" it fits"""
+    return text.replace('[TriangleButton] = Atrás', '[TriangleButton] Atrás')
+
+
+def set_messages(by, rec, body, game):
+    """the record rec of the WAD (its records by name) with the text body, and GoW II's table sizes for it"""
+    by[rec]['body'] = body
+    count, lines = msgs_need(body)
+    if 'MSGS_COUNT' in by:  # GoW II sizes its tables by these two (their size field is the value)
+        for name, v in (('MSGS_COUNT', count), ('MSGS_LINES', lines)):
+            r = by[name]
+            old = struct.unpack_from('<I', r['head'], 4)[0]
+            struct.pack_into('<I', r['head'], 4, max(old, v))
+    print('%s: %d messages, %d lines; %s %d bytes' % (game, count, lines, rec, len(body)))
+
+
+def write_checked(f, p, dst, wads):
+    """the psarc with the WADs changed (entry -> records), read back: they as written, another entry as before"""
+    new = {i: wad_write(recs) for i, recs in wads.items()}
+    psarc_write(f, p, dst, new)
+    g, q = psarc_read(dst)
+    for i, data in new.items():
+        assert psarc_file(g, q, i) == data
+    other = next(i for i in range(1, len(p['ents'])) if i not in new)
+    assert psarc_file(g, q, other) == psarc_file(f, p, other)
+    print('%s written (entries %s)' % (dst, ', '.join(str(i) for i in sorted(new))))
+
+
+def spanish(game, src, dst):
+    import os
+    import flp_labels
+    here = os.path.dirname(os.path.abspath(__file__))
+    f, p = psarc_read(src)
+    names = psarc_file(f, p, 0).decode('latin1').split('\n')
+    wads = {}
+
+    def wad(name):
+        if name not in names:
+            sys.exit('%s: no %s: not the edition with Spanish (USA, En/Fr/Es)' % (src, name))
+        i = names.index(name) + 1
+        if i not in wads:
+            wads[i] = wad_records(psarc_file(f, p, i), game)
+        return {r['name']: r for r in wads[i]}
+    name, rec = ES_TEXT[game]
+    by = wad(name)
+    raw = by[rec]['body'].split(b'\0')[0]
+    try:
+        text, code = raw.decode('utf-8'), 'utf-8'
+    except UnicodeDecodeError:
+        # GoW I's: the game reads its messages as UTF-8 and swallowed the letters after an accent ("Espadas mcas"
+        # for "mágicas", "Mant" for "Mantén"): written as UTF-8
+        text, code = raw.decode('latin1'), 'latin1'
+    extra = open(os.path.join(here, 'mensagens_%s_es.txt' % game), encoding='utf-8').read()
+    text, added = add_messages(text.replace('\r\n', '\n'), extra)
+    text, renamed = xbox_words(text)
+    text, padded = pad_second_line(text, game)
+    if game == 'gow2':
+        text = short_back(text)
+    text, changed, _ = font_fix(text)
+    print('%s: %d messages added, %d button names written as the Xbox pad\'s, %d lines moved right, %d letters as the '
+          'font has them (from %s)' % (game, added, renamed, padded, changed, code))
+    set_messages(by, rec, text.replace('\n', '\r\n').encode('utf-8') + b'\0\0', game)
+    if game == 'gow1':
+        for label_rec, labels in sorted(flp_labels.read_table(os.path.join(here, 'rotulos_gow1_es.tsv')).items()):
+            r = wad(ES_LABEL_WAD[label_rec])[label_rec]
+            fl = flp_labels.FLP(r['body'])
+            assert fl.write() == r['body'], label_rec + ': not read back as it was'
+            tr = flp_labels.Translator(fl, lambda ch: font_fix(ch)[0])
+            done = sum(tr.apply(i, t) for i, t in sorted(labels.items()))
+            r['body'] = fl.write()
+            print('%s: %d of %d labels written' % (label_rec, done, len(labels)))
+    write_checked(f, p, dst, wads)
+
+
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == 'system':
         return system(sys.argv[2], sys.argv[3])
+    if len(sys.argv) == 5 and sys.argv[1] == 'es' and sys.argv[2] in ES_TEXT:
+        return spanish(*sys.argv[2:])
     if len(sys.argv) < 5:
         sys.exit(__doc__)
     game, src, txt, dst = sys.argv[1:5]
@@ -368,14 +472,7 @@ def main():
     if not body.endswith(b'\r\n'):
         body += b'\r\n'
     body += b'\0\0'
-    by[TEXT_REC[game]]['body'] = body
-    count, lines = msgs_need(body)
-    if 'MSGS_COUNT' in by:  # GoW II sizes its tables by these two (their size field is the value)
-        for name, v in (('MSGS_COUNT', count), ('MSGS_LINES', lines)):
-            r = by[name]
-            old = struct.unpack_from('<I', r['head'], 4)[0]
-            struct.pack_into('<I', r['head'], 4, max(old, v))
-    print('%s: %d messages, %d lines; %s %d bytes' % (game, count, lines, TEXT_REC[game], len(body)))
+    set_messages(by, TEXT_REC[game], body, game)
     if tables:
         import flp_labels
         assert game == 'gow1', "the label table is GoW I's"
@@ -391,15 +488,7 @@ def main():
             done = sum(tr.apply(i, font_fix(t)[0]) for i, t in sorted(labels.items()))
             r['body'] = fl.write()
             print('%s: %d of %d labels translated' % (rec, done, len(labels)))
-    new = {i: wad_write(recs) for i, recs in wads.items()}
-    psarc_write(f, p, dst, new)
-    # read back: the new psarc gives the new WADs, and another entry as before
-    g, q = psarc_read(dst)
-    for i, data in new.items():
-        assert psarc_file(g, q, i) == data
-    other = next(i for i in range(1, len(p['ents'])) if i not in new)
-    assert psarc_file(g, q, other) == psarc_file(f, p, other)
-    print('%s written (entries %s)' % (dst, ', '.join(str(i) for i in sorted(new))))
+    write_checked(f, p, dst, wads)
 
 
 if __name__ == '__main__':
