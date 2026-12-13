@@ -5,7 +5,11 @@ rt.h keeps the VFP/NEON registers as a union: s[64] and f[64] (single precision)
 Vita and the generated code take S(2k) as the low half of D(k), which is where it lies on a little-endian host. On the
 big-endian Xenon the low half of d[k] is s[2k + 1], so every constant single-register index is swapped with its
 pair: ".s[N]" -> ".s[N^1]", ".f[N]" -> ".f[N^1]". The d[] and fd[] views are untouched. The memcpy that move NEON lanes
-between d registers and arrays become VFP_GETV / VFP_SETV (rt.h).
+between d registers and arrays become VFP_GETV / VFP_SETV (rt.h). Last, each module's functions are given their registers
+as arguments (tools/call_registers.py), with <in dir>/img/<module>.img at hand for its jump tables and pointers.
+
+--host: the PC test's build, the same changes but for the byte order, the native functions and the profiler's marks;
+--check: there, the registers nobody is said to read are filled with junk at every call.
 
 usage: vfp_big_endian.py [--host [--check]] <in dir> <out dir> <file> [<file> ...]   (paths relative to <in dir>)
 """
@@ -15,6 +19,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import call_protocol  # noqa: E402
+import call_registers  # noqa: E402
+import flags  # noqa: E402
 import neon_locals  # noqa: E402
 import recomp_hooks  # noqa: E402
 import vfp_scalar  # noqa: E402
@@ -58,26 +64,46 @@ def hot_neon(text):
 GUARD = "(0xfff0u << 16)"
 
 
-def convert(text, host=False, check=False):
+def convert(text, host=False, memory=None):
     text = text.replace(GUARD, "(0x80f0u << 16)")
-    text = call_protocol.transform(text, check)
-    if host:  # (the x86 test build: the games' code as it is, with the changes above)
-        return text
+    text = call_protocol.transform(text, False)
     # first, on the Vita's view: NEON-heavy functions keep their registers in locals (tools/neon_locals.py)
     text = neon_locals.transform(text, lambda body: body.count("memcpy(") >= NEON_HEAVY)[0]
-    text = PATTERN.sub(lambda m: ".%s[%d]" % (m.group(1), int(m.group(2)) ^ 1), text)
+    if not host:
+        text = PATTERN.sub(lambda m: ".%s[%d]" % (m.group(1), int(m.group(2)) ^ 1), text)
     # then the VFP registers of functions that only use them as numbers become float locals (tools/vfp_scalar.py)
-    text = vfp_scalar.transform(text, True)[0]
+    text = vfp_scalar.transform(text, not host)[0]
     text = GET.sub(r"VFP_GETV(\1, \2, \3)", text)
     text = SET.sub(r"VFP_SETV(\1, \2, \3)", text)
     text = STB.sub(r"VFP_STB(\1, \2, \3, \4)", text)
     text = LDB.sub(r"VFP_LDB(\1, \2, \3, \4)", text)
     text = ELEM_GET.sub(r"VFP_LE_GET(&\1, \2 + k * \3, \3)", text)
     text = ELEM_SET.sub(r"VFP_LE_SET(\1 + k * \2, &\3, \2)", text)
-    text = recomp_hooks.apply(hot_neon(text))
+    if not host:  # (the native versions are the console's)
+        text = recomp_hooks.apply(hot_neon(text))
     # NEON's flush of a float value: FZR (float compare, rt.h) except on values made from bits (VF_OF: FZF, in integers)
     text = FZ_FLOAT.sub("FZR(", text)
-    return prof_marks.transform(text)
+    if memory is not None:  # (the jump tables first: until then every instruction may be jumped to)
+        text = call_registers.FUNC.sub(lambda m: m.group(0) if "JUMP(" not in m.group(4) else
+                                       m.group(0).replace(m.group(4), call_registers.tables(m.group(4), memory)), text)
+    text = flags.transform(text)  # (compares and their conditions: tools/flags.py)
+    return text if host else prof_marks.transform(text)
+
+
+# the functions the runtime calls by name, or is given by a hook (tools/recomp_hooks.py)
+NAMED = re.findall(r"void (gow\d_[0-9a-f]+)\(Cpu \*c\);", recomp_hooks.DECLS)
+
+
+def module(src, names, host, check):
+    """a module's files, converted, its calls last of all and as a whole (tools/call_registers.py)"""
+    program = os.path.basename(os.path.dirname(names[0])).replace("_linked", "")
+    path = os.path.join(src, "img", program + ".img")
+    memory = call_registers.image(path) if os.path.exists(path) else None
+    texts = {}
+    for name in names:
+        with open(os.path.join(src, name), encoding="utf-8") as f:
+            texts[name] = convert(f.read(), host, memory)
+    return call_registers.transform(texts, program.startswith("lib"), NAMED, check, None, memory, not host)[0]
 
 
 def main(argv):
@@ -86,19 +112,20 @@ def main(argv):
     if len(argv) < 4:
         raise SystemExit(__doc__)
     src, dst = argv[1], argv[2]
+    modules = {}
     for name in argv[3:]:
-        with open(os.path.join(src, name), encoding="utf-8") as f:
-            text = f.read()
-        out = os.path.join(dst, name)
-        os.makedirs(os.path.dirname(out), exist_ok=True)
-        new = convert(text, host, check)
-        # rewrite only when it changes, so the build doesn't redo untouched files
-        if os.path.exists(out):
-            with open(out, encoding="utf-8") as f:
-                if f.read() == new:
-                    continue
-        with open(out, "w", encoding="utf-8") as f:
-            f.write(new)
+        modules.setdefault(os.path.dirname(name), []).append(name)
+    for names in modules.values():
+        for name, new in module(src, names, host, check).items():
+            out = os.path.join(dst, name)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            # rewrite only when it changes, so the build doesn't redo untouched files
+            if os.path.exists(out):
+                with open(out, encoding="utf-8") as f:
+                    if f.read() == new:
+                        continue
+            with open(out, "w", encoding="utf-8") as f:
+                f.write(new)
 
 
 if __name__ == "__main__":

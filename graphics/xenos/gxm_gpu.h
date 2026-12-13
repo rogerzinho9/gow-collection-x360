@@ -17,6 +17,26 @@
 
 /* a vertex as gxm_soft.c hands it over: x, y in target pixels times w (the viewport applied, no divide), z the window
  * depth (0..1) times w, w the clip w; colour 0xAABBGGRR (red in the low byte); texture coordinates */
+/* nanoseconds since the start, for the draw path's own timing: on the console the time base read straight (49.875 MHz),
+ * clock_gettime's two 64-bit divisions left out (the draw path reads the clock over a dozen times a draw) */
+#include <time.h>
+static inline uint64_t gow_clock_ns(void)
+{
+#if defined(__PPC__) && defined(__BIG_ENDIAN__)
+	uint32_t hi, lo, again;
+	do {
+		__asm__ volatile("mftbu %0" : "=r"(hi));
+		__asm__ volatile("mftb %0" : "=r"(lo));
+		__asm__ volatile("mftbu %0" : "=r"(again));
+	} while (hi != again);
+	return ((uint64_t)hi << 32 | lo) * 8000u / 399u;
+#else
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+#endif
+}
+
 typedef struct {
 	float x, y, z, w;
 	uint32_t rgba;
@@ -109,6 +129,8 @@ typedef struct {
 /* presented frames so far (buffers are checked once a frame) */
 uint32_t gxm_gpu_frame(void);
 GxmGpuBuf *gxm_gpu_buffer_find(const uint32_t key[4]);
+/* a draw's two at once */
+void gxm_gpu_buffer_find2(const uint32_t ka[4], const uint32_t kb[4], GxmGpuBuf **a, GxmGpuBuf **b);
 /* memory for the buffer (replacing what the key held); the caller fills data, then gxm_gpu_buffer_written */
 GxmGpuBuf *gxm_gpu_buffer_alloc(const uint32_t key[4], uint32_t bytes, uint32_t hash);
 void gxm_gpu_buffer_written(GxmGpuBuf *b);
@@ -168,8 +190,8 @@ typedef struct {
 	uint32_t prim, cull;           /* as GxmGpuMesh's */
 	const GxmGpuBuf *streams[4];   /* the game's vertex streams, copied word for word (each word's bytes swapped) */
 	uint32_t strides[4], nstreams;
-	GxmGpuAttr attrs[16];
-	uint32_t nattrs;
+	const GxmGpuAttr *attrs;
+	uint32_t nattrs, layout_key;   /* the key: a hash of the attributes and strides (one copy of the shader for each) */
 	const GxmGpuBuf *indices;
 	uint32_t index_count;
 	const float *vu, *fu;          /* the default uniform buffers' words as floats, uniform_regs * 4 of them */

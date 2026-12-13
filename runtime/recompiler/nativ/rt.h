@@ -50,7 +50,52 @@ extern RecompJmp *recomp_setjmp_begin(Cpu *c);
 /* provided by the host: a call to a guest address that isn't recompiled code (an import) */
 extern void recomp_call_external(Cpu *c, uint32_t addr);
 extern void recomp_unimplemented(Cpu *c, uint32_t addr);
-extern GuestFn recomp_lookup(uint32_t addr);
+/* a recompiled function as tools/call_registers.py writes it: r0-r3 and sp as arguments, r1:r0 back, the VFP registers
+ * through the Cpu. The old form (NAME(Cpu *), everything in the Cpu) is left to the functions that need it and to the
+ * runtime's own calls. */
+typedef uint64_t (*GuestFnQ)(Cpu *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+#define GOW_RET(r0, r1) ((uint64_t)(r1) << 32 | (uint32_t)(r0))
+extern GuestFnQ recomp_lookup(uint32_t addr);
+/* a call through a pointer (vita_runtime.c): the function, or the import, at guest address t */
+extern uint64_t gow_call_pointer(Cpu *c, uint32_t t, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint32_t sp);
+/* a function of the new form called with the registers in the Cpu */
+static inline void gow_call_q(Cpu *c, GuestFnQ f) {
+	const uint32_t sp = c->r[13];
+	const uint64_t q = f(c, c->r[0], c->r[1], c->r[2], c->r[3], sp);
+	c->r[0] = (uint32_t)q; c->r[1] = (uint32_t)(q >> 32); c->r[13] = sp;
+}
+/* the same for a caller that keeps its r4-r11 in the Cpu: the functions called leave them anyhow there */
+static inline void gow_call_kept(Cpu *c, GuestFnQ f) {
+	uint32_t k[8];
+	memcpy(k, &c->r[4], sizeof k);
+	gow_call_q(c, f);
+	memcpy(&c->r[4], k, sizeof k);
+}
+static inline void recomp_call_external_kept(Cpu *c, uint32_t t) {
+	uint32_t k[8];
+	const uint32_t sp = c->r[13];
+	memcpy(k, &c->r[4], sizeof k);
+	recomp_call_external(c, t);
+	memcpy(&c->r[4], k, sizeof k);
+	c->r[13] = sp;
+}
+static inline void recomp_call_any(Cpu *c, uint32_t t) {
+	GuestFnQ f = recomp_lookup(t & ~1u);
+	if (f) gow_call_kept(c, f); else recomp_call_external_kept(c, t);
+}
+/* a function of the old form called in the new way */
+static inline uint64_t gow_call_full(Cpu *c, GuestFn f, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint32_t sp) {
+	c->r[0] = r0; c->r[1] = r1; c->r[2] = r2; c->r[3] = r3; c->r[13] = sp;
+	f(c);
+	return GOW_RET(c->r[0], c->r[1]);
+}
+#if defined(GOW_CHECK_CALLS)
+/* the PC test: what nobody should read (by the analysis) is junk */
+static inline void gow_check_junk(Cpu *c, uint64_t words, uint32_t regs) {
+	for (; words; words &= words - 1) c->vfp.s[__builtin_ctzll(words)] = 0x7F8BAD00u | (uint32_t)__builtin_ctzll(words);
+	for (; regs; regs &= regs - 1) c->r[__builtin_ctz(regs)] = 0xBAD0BAD0u;
+}
+#endif
 extern const char *recomp_import_name(uint32_t addr);   /* the import a stub address stands for */
 /* A module's functions (or import stubs) by guest address: recomp.py's list, hashed once before main() runs
  * (recomp_addr_map_init, the runtime's). Every indirect call looks its target up here: a switch over a game's tens of
@@ -96,8 +141,37 @@ typedef uint16_t gow_u16a __attribute__((may_alias, aligned(2)));
 static __attribute__((noinline, unused, cold)) void gow_wr32_bytes(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
 static __attribute__((noinline, unused, cold)) uint32_t gow_rd32_bytes(const volatile uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static __attribute__((noinline, unused, cold)) uint16_t gow_rd16_bytes(const volatile uint8_t *p) { return (uint16_t)(p[0] | (uint16_t)p[1] << 8); }
+#if defined(__PPC__) || defined(__powerpc__)
+/* two instructions Xenia (X360 Mobile, where the XEX is tried before it goes to a console) skips without a word, made of
+ * ones it runs: GCC puts some 2700 of them in a game's 64-bit NEON code */
+__asm__(".macro rldic ra, rs, sh, mb\n"
+	" .if \\mb > 63 - \\sh\n" /* (the mask goes round: the bits it drops are the top ones before the turn) */
+	" rldicl \\ra, \\rs, 0, \\mb + \\sh - 64\n rldicl \\ra, \\ra, \\sh, 0\n .else\n"
+	" rldicl \\ra, \\rs, \\sh, \\mb\n rldicr \\ra, \\ra, 0, 63 - \\sh\n .endif\n .endm\n"
+	".macro mcrf to, from\n"
+	" cror 4 * \\to, 4 * \\from, 4 * \\from\n cror 4 * \\to + 1, 4 * \\from + 1, 4 * \\from + 1\n"
+	" cror 4 * \\to + 2, 4 * \\from + 2, 4 * \\from + 2\n cror 4 * \\to + 3, 4 * \\from + 3, 4 * \\from + 3\n .endm");
+#endif
+#if defined(__PPC__) || defined(__powerpc__)
+/* the PowerPC's byte-reversed loads and stores take any address (the Xenon does a misaligned one in cacheable memory by
+ * itself, as the compiler's own memcpy already relies on): one instruction, where the test of the address and its branch
+ * were two more at each of the games' 300000 accesses */
+typedef struct { uint32_t v; } __attribute__((packed, may_alias)) gow_u32u;
+typedef struct { uint16_t v; } __attribute__((packed, may_alias)) gow_u16u;
+GOW_HOT uint32_t RD32(uint32_t a) { return GOW_LE32(((const gow_u32u *)G(a))->v); }
+GOW_HOT uint16_t RD16(uint32_t a) { return GOW_LE16(((const gow_u16u *)G(a))->v); }
+GOW_HOT void WR32(uint32_t a, uint32_t v) { ((gow_u32u *)G(a))->v = GOW_LE32(v); }
+GOW_HOT void WR16(uint32_t a, uint16_t v) { ((gow_u16u *)G(a))->v = GOW_LE16(v); }
+GOW_HOT uint32_t RD32V(uint32_t a) { return GOW_LE32(((const volatile gow_u32u *)G(a))->v); }
+GOW_HOT uint16_t RD16V(uint32_t a) { return GOW_LE16(((const volatile gow_u16u *)G(a))->v); }
+#else
 GOW_HOT uint32_t RD32(uint32_t a) { const uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 4), 1)) return GOW_LE32(*(const gow_u32a *)p); return gow_rd32_bytes(p); }
 GOW_HOT uint16_t RD16(uint32_t a) { const uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 2), 1)) return GOW_LE16(*(const gow_u16a *)p); return gow_rd16_bytes(p); }
+GOW_HOT void WR32(uint32_t a, uint32_t v) { uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 4), 1)) { *(gow_u32a *)p = GOW_LE32(v); return; } gow_wr32_bytes(p, v); }
+GOW_HOT void WR16(uint32_t a, uint16_t v) { uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 2), 1)) { *(gow_u16a *)p = GOW_LE16(v); return; } p[0] = v; p[1] = v >> 8; }
+GOW_HOT uint32_t RD32V(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 4)) return GOW_LE32(__atomic_load_n((const uint32_t *)p, __ATOMIC_RELAXED)); return gow_rd32_bytes(p); }
+GOW_HOT uint16_t RD16V(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 2)) return GOW_LE16(__atomic_load_n((const uint16_t *)p, __ATOMIC_RELAXED)); return gow_rd16_bytes(p); }
+#endif
 GOW_HOT uint8_t RD8(uint32_t a) { return *G(a); }
 /* ordered loads (recomp.py SYNC_MN: in lock-free code): no later load is satisfied before this one -- an acquire load;
  * misaligned, a plain load and a load fence */
@@ -106,11 +180,7 @@ GOW_HOT uint16_t RD16A(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p,
 GOW_HOT uint8_t RD8A(uint32_t a) { return __atomic_load_n(G(a), __ATOMIC_ACQUIRE); }
 /* a load in a loop that neither stores nor calls (recomp.py spin_loads): relaxed atomic, so the compiler reads it every
  * time round instead of once (a wait on another thread's flag); misaligned, a volatile byte read */
-GOW_HOT uint32_t RD32V(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 4)) return GOW_LE32(__atomic_load_n((const uint32_t *)p, __ATOMIC_RELAXED)); return gow_rd32_bytes(p); }
-GOW_HOT uint16_t RD16V(uint32_t a) { const uint8_t *p = G(a); if (GOW_ALIGNED(p, 2)) return GOW_LE16(__atomic_load_n((const uint16_t *)p, __ATOMIC_RELAXED)); return gow_rd16_bytes(p); }
 GOW_HOT uint8_t RD8V(uint32_t a) { return __atomic_load_n(G(a), __ATOMIC_RELAXED); }
-GOW_HOT void WR32(uint32_t a, uint32_t v) { uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 4), 1)) { *(gow_u32a *)p = GOW_LE32(v); return; } gow_wr32_bytes(p, v); }
-GOW_HOT void WR16(uint32_t a, uint16_t v) { uint8_t *p = G(a); if (__builtin_expect(GOW_ALIGNED(p, 2), 1)) { *(gow_u16a *)p = GOW_LE16(v); return; } p[0] = v; p[1] = v >> 8; }
 GOW_HOT void WR8(uint32_t a, uint8_t v) { *G(a) = v; }
 GOW_HOT uint64_t RD64(uint32_t a) { return (uint64_t)RD32(a) | (uint64_t)RD32(a + 4) << 32; }
 GOW_HOT void WR64(uint32_t a, uint64_t v) { WR32(a, (uint32_t)v); WR32(a + 4, (uint32_t)(v >> 32)); }
@@ -573,8 +643,9 @@ extern void recomp_enter(Cpu *c, uint32_t addr);
 #else
 #define ENTER(c, a) ((void)0)
 #endif
-/* the sampling profiler's marks (tools/prof_marks.py): the function the thread is in, by its guest address */
-#if defined(__PPC__) || defined(__powerpc__)
+/* the sampling profiler's marks (tools/prof_marks.py): the function the thread is in, by its guest address. Only in a
+ * build made to measure (cmake -DGOW_PROFILE=ON): a store after every call, and three registers kept for it */
+#if defined(GOW_PROFILE) && (defined(__PPC__) || defined(__powerpc__))
 /* a word per hardware thread, each on its own cache line, picked by the processor number in the processor control
  * region (r13 + 0x10C, xsdk/src/thread.c): main and Render each have a hardware thread of their own. It was a
  * __thread word, and xsdk's TLS is emulated: every recompiled function called __emutls_get_address on entry (13227

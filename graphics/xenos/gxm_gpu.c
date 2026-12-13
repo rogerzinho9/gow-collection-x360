@@ -21,12 +21,7 @@ static bool g_ready, g_active;
 static uint32_t g_display_w, g_display_h;
 static uint32_t g_frame = 1; /* presented frames */
 #include <time.h>
-static uint64_t now_ns(void)
-{
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
-}
+static inline uint64_t now_ns(void) { return gow_clock_ns(); }
 /* where the time goes: draws (ring writes and state), waits on the ring, texture uploads, presenting */
 static uint64_t g_ns_draw, g_ns_ring_wait, g_ns_upload, g_ns_present, g_uploads, g_tris;
 /* never reset (gxm_soft.c's hitch notes take differences): shader loads and layouts, texture uploads */
@@ -265,7 +260,7 @@ static void tex_drop(GpuTex *t)
 }
 
 enum { BUF_SETS = 1024, BUF_WAYS = 4 };
-static GxmGpuBuf g_buf[BUF_SETS][BUF_WAYS];
+static GxmGpuBuf g_buf[BUF_SETS][BUF_WAYS] __attribute__((aligned(128))); /* (two to a cache line) */
 
 static void buf_drop(GxmGpuBuf *b)
 {
@@ -1936,19 +1931,34 @@ static GxmGpuBuf *buf_slot(const uint32_t key[4], int i)
 	return &g_buf[(set + (uint32_t)(i / BUF_WAYS)) % BUF_SETS][i % BUF_WAYS];
 }
 
+static GxmGpuBuf *buffer_find_locked(const uint32_t key[4])
+{
+	uint32_t set = (uint32_t)(buf_slot(key, 0) - &g_buf[0][0]) / BUF_WAYS;
+	for (uint32_t k = 0; k < BUF_SPAN; ++k) {
+		GxmGpuBuf *b = g_buf[(set + k) % BUF_SETS];
+		for (int w = 0; w < BUF_WAYS; ++w, ++b)
+			if (b->key[0] == key[0] && b->key[1] == key[1] && b->key[2] == key[2] && b->key[3] == key[3] && b->live) {
+				b->used = g_frame;
+				return b;
+			}
+	}
+	return 0;
+}
+
 GxmGpuBuf *gxm_gpu_buffer_find(const uint32_t key[4])
 {
 	gxm_gpu_lock();
-	GxmGpuBuf *found = 0;
-	for (int i = 0; i < BUF_WAYS * BUF_SPAN && !found; ++i) {
-		GxmGpuBuf *b = buf_slot(key, i);
-		if (b->live && !memcmp(b->key, key, sizeof b->key))
-			found = b;
-	}
-	if (found)
-		found->used = g_frame;
+	GxmGpuBuf *found = buffer_find_locked(key);
 	gxm_gpu_unlock();
 	return found;
+}
+
+void gxm_gpu_buffer_find2(const uint32_t ka[4], const uint32_t kb[4], GxmGpuBuf **a, GxmGpuBuf **b)
+{
+	gxm_gpu_lock();
+	*a = buffer_find_locked(ka);
+	*b = buffer_find_locked(kb);
+	gxm_gpu_unlock();
 }
 
 static GxmGpuBuf *buffer_alloc_locked(const uint32_t key[4], uint32_t bytes, uint32_t hash, bool frame);
@@ -2404,15 +2414,7 @@ bool gxm_gpu_shader_samples(const GxmGpuShader *s, unsigned unit) { return s && 
 static XsdkShader *native_vs_make(GxmGpuShader *s, const GxmGpuNative *n, uint32_t key);
 static XsdkShader *native_vs(GxmGpuShader *s, const GxmGpuNative *n)
 {
-	uint32_t key = 2166136261u;
-	for (uint32_t i = 0; i < n->nattrs; ++i) {
-		const GxmGpuAttr *a = &n->attrs[i];
-		uint32_t v[5] = {a->usage, a->usage_index, a->format, a->stream, a->offset};
-		for (int k = 0; k < 5; ++k)
-			key = (key ^ v[k]) * 16777619u;
-	}
-	for (uint32_t i = 0; i < n->nstreams; ++i)
-		key = (key ^ n->strides[i]) * 16777619u;
+	uint32_t key = n->layout_key;
 	for (uint32_t i = 0; i < s->nlay; ++i)
 		if (s->lay[i].key == key)
 			return s->lay[i].ok ? &s->lay[i].sh : 0;

@@ -946,10 +946,10 @@ static void *thread_main(void *arg)
 	*gow_vita_unwind_slot() = &unwind;
 	int how = setjmp(unwind);
 	if (how == 0) {
-		GuestFn f = recomp_lookup(o->entry & ~1u);
+		GuestFnQ f = recomp_lookup(o->entry & ~1u);
 		if (!f)
 			gow_vita_stop("thread %s entry 0x%08X is not recompiled code", o->name, (unsigned)o->entry);
-		f(&c);
+		gow_call_q(&c, f);
 		o->exit_status = c.r[0];
 	} else if (how == 1) {
 		xsdk_log_write("vita: thread %s stopped: %s", o->name, gow_vita_stop_reason());

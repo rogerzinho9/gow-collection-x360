@@ -29,7 +29,7 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Gameplay | ✅ primeira fase testada | ✅ primeira fase testada |
 | Áudio (música, vozes, efeitos) | ✅ | ✅ |
 | Idioma: inglês, português do Brasil ou espanhol (tela de escolha ao iniciar) | ✅ | ✅ |
-| Salvar o progresso | ❓ não testado | ❌ ainda não funciona |
+| Salvar o progresso | ❓ não testado | ⚠️ funciona no teste no PC (criar, gravar, carregar); falta confirmar no console |
 | Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
 | Gráficos no console | ✅ sem glitches; névoa correta | ✅ sem glitches; névoa correta |
 | Desempenho no console ([medições](#velocidade-no-console)) | ⚠️ ~21 fps na maior parte do gameplay; ~17–18 fps nas cenas mais pesadas | ⚠️ ~30 fps em cenas leves e médias; ~17–20 fps nas pesadas |
@@ -70,6 +70,16 @@ com o desenho de volta no Render, ainda não foi medido no console.
 
 ### Mudanças no framerate
 
+- **Código do jogo reescrito para o processador do Xbox** (build de 13/12/2026, ainda sem medição no console). As funções
+  recompiladas passavam todos os registradores pela memória a cada chamada, o que o Xenon paga com dezenas de ciclos
+  por leitura. Agora os argumentos e resultados vão em registradores, as comparações viram comparações diretas e os
+  salvamentos desnecessários na pilha saíram. Num arquivo grande do God of War II, de 358.618 para cerca de 126.000
+  instruções; o XEX do jogo caiu de 38 para 18 MB.
+- **Menos trabalho por desenho.** O formato dos vértices e os shaders de cada programa são resolvidos uma vez, e não a
+  cada desenho; modelos desenhados pelos shaders do jogo pulam a preparação do caminho emulado.
+  Com as duas mudanças, no X360 Mobile, na mesma cena: no God of War I o processo principal foi de 37–42 para ~25 ms
+  por quadro e o desenho de 23–33 para 12–14 ms; no II, de ~45 para ~27 ms e de ~19 para ~14 ms. Lá os fps não mudam,
+  porque o celular passa a esperar pela GPU; no console, onde essa espera é zero, o ganho ainda precisa ser medido.
 - **Menu do God of War II sem a parada ao abrir.** O primeiro desenho 3D lia do pendrive o pacote de shaders inteiro
   (3,8 s parado), e o primeiro texto, a fonte (~1 s). Os dois agora são lidos em segundo plano desde o início, em
   blocos grandes. Confirmado no console: os shaders ficam prontos em 0,9 s, sem parar o jogo.
@@ -99,6 +109,10 @@ com o desenho de volta no Render, ainda não foi medido no console.
 
 ### Corrigido recentemente
 
+- **Salvar no GoW II:** depois de aceitar salvar, o jogo pergunta "Create new God of War II file?" com **No** já marcado;
+  apertar A duas vezes cancelava sem aviso. Agora o port responde Yes e o jogo vai direto à lista de saves.
+- **Tutorial do GoW II:** "Ataque Leve" mostrava B; agora mostra X (o jogo desenha esse quadrado em vermelho).
+- **Data dos saves** (apareciam como 1905): a conversão de data e a data dos arquivos foram corrigidas.
 - **Espanhol:** terceira bandeira na tela de idioma. São os textos, menus e vozes oficiais da edição americana
   (En/Fr/Es): o jogo os carrega sozinho quando o sistema responde "espanhol". As cópias em `es/` trocam os nomes de
   botão do PlayStation pelos do Xbox e corrigem os textos do God of War I, que perdiam letras depois dos acentos.
@@ -139,8 +153,8 @@ com o desenho de volta no Render, ainda não foi medido no console.
   `gow: object lookup without a name` no log; falta confirmar no console e achar a causa.
 - Piscadas de alguns modelos só no X360 Mobile.
 - Mensagem `SndStreamBufferLocationTracker full` no log de áudio do GoW II.
-- **Salvar no GoW II** ainda não funciona: o log (`vita: save watch:`) acompanha o pedido de salvamento para achar
-  onde ele para.
+- **Datas dos saves:** vêm do relógio do Xbox. Com o relógio do console errado (sem bateria ele volta a 2005), os saves
+  saem com a data errada: acerte a hora nas configurações do sistema.
 - No GoW II em português, o "Espartano" da escolha de dificuldade encosta no "(Normal)" ao lado quando selecionado (o
   menu tem colunas fixas para o nome em inglês, mais curto).
 
@@ -215,7 +229,8 @@ cmake --build build-stage1 -j2 && cmake --build build-gow2 -j2
 
 Saídas: `build-stage1/gow_collection.xex` (vira `default.xex`) e `build-gow2/gow_collection.xex` (vira `gow2.xex`).
 O código gerado passa por `tools/vfp_big_endian.py` (registradores VFP no big-endian), `tools/call_protocol.py`
-(protocolo reduzido de chamadas), `tools/neon_locals.py` e `tools/recomp_hooks.py` (trechos trocados por código nativo
+(protocolo reduzido de chamadas), `tools/call_registers.py` (chamadas por registradores), `tools/flags.py`
+(comparações diretas), `tools/neon_locals.py` e `tools/recomp_hooks.py` (trechos trocados por código nativo
 ou por correções) antes de compilar.
 
 ### 4. Montar a pasta do jogo

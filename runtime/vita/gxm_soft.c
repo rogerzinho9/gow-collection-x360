@@ -368,6 +368,7 @@ static struct {
 
 static void inspect_cached(uint32_t gxp, ProgramInfo *pi, bool fragment)
 {
+	static const ProgramInfo none = {-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0, false, -1, -1, -1, -1, false, 0, 0};
 	uint32_t slot = ((gxp >> 4) * 2654435761u) % INSPECT_CACHE;
 	for (uint32_t i = 0; i < INSPECT_CACHE; ++i) {
 		uint32_t k = (slot + i) % INSPECT_CACHE;
@@ -376,6 +377,7 @@ static void inspect_cached(uint32_t gxp, ProgramInfo *pi, bool fragment)
 			return;
 		}
 		if (!g_inspected[k].gxp) {
+			*pi = none;
 			inspect(gxp, pi, fragment);
 			if (gxp) {
 				g_inspected[k].gxp = gxp;
@@ -385,6 +387,7 @@ static void inspect_cached(uint32_t gxp, ProgramInfo *pi, bool fragment)
 			return;
 		}
 	}
+	*pi = none;
 	inspect(gxp, pi, fragment);
 }
 
@@ -1513,7 +1516,6 @@ static uint64_t st_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,
 #endif
 typedef struct {
 	GxmSoftState *s;
-	ProgramInfo vp, fp;
 	bool blend;
 	uint32_t blend_info;
 	float alpha_ref;
@@ -1521,10 +1523,12 @@ typedef struct {
 	const uint32_t *rgba;  /* the bound texture, decoded (once per draw) */
 	uint32_t tw, th;
 	bool clamp;
-	float bonef[16][16];   /* g_transforms, read once per draw */
 	bool bones_loaded;
 	int band, nbands;      /* this thread draws the rows whose 8-row band is band (mod nbands) */
 	bool depth_only;       /* colour mask none: only the depth buffer is written (a depth pre-pass) */
+	/* (from here on not cleared for each draw) */
+	ProgramInfo vp, fp;
+	float bonef[16][16];   /* g_transforms, read once per draw */
 } DrawCtx;
 
 static uint8_t to8(float v)
@@ -2226,7 +2230,9 @@ static int button_of_colour(uint32_t count, const float c[4])
 		if (r >= hi * 0.99f && b > g + 0.1f)
 			return 2; /* pink: the square -> X */
 		if (r >= hi * 0.99f && g < r * 0.6f && b < r * 0.6f)
-			return 1; /* red to orange: the circle -> B */
+			/* red to orange: the circle -> B; but GoW II's tutorial draws the square ("[] LIGHT ATTACK") in red too,
+			 * and the circle is always a ring of many more indices */
+			return count == 36 || count == 24 ? 2 : 1;
 	}
 	return button_of_symbol(count);
 }
@@ -3220,12 +3226,10 @@ static uint64_t g_rb_verts, g_rb_bytes;
 static uint64_t g_t_ns[8], g_t_n[8]; /* 0 whole draw, 1 index check, 2 index convert, 3 vertex check, 4 vertex
                                           convert, 5 fallback (CPU transform), 6 the draw's setup (before the GPU
                                           path), 7 the mesh's state and submission */
-static inline uint64_t tns(void)
-{
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
-}
+static inline uint64_t tns(void) { return gow_clock_ns(); }
+/* a draw's steps are timed in one draw of seven, counted seven times (the whole draw, step 0, in every one) */
+enum { TIMED_EVERY = 7 };
+static bool g_timed;
 void gxm_soft_counters(uint64_t *draw_ns, uint64_t *draws, uint64_t *native)
 {
 	*draw_ns = g_t_ns[0];
@@ -3250,8 +3254,8 @@ void gxm_soft_stats(char *out, unsigned size, double frames)
 	memset(g_rb, 0, sizeof g_rb);
 	g_rb_verts = g_rb_bytes = 0;
 }
-#define TSTART(k) uint64_t t_##k = tns()
-#define TEND(k) (g_t_ns[k] += tns() - t_##k, g_t_n[k]++)
+#define TSTART(k) uint64_t t_##k = (k) == 0 || g_timed ? tns() : 0u
+#define TEND(k) (g_t_ns[k] += (k) == 0 ? tns() - t_##k : g_timed ? (tns() - t_##k) * TIMED_EVERY : 0u, g_t_n[k]++)
 
 /* ---- the GPU path: the draw's triangles, transformed here, rasterized by Xenos (graphics/xenos/gxm_gpu.c) ---- */
 enum { GPU_BATCH_V = 32768, GPU_BATCH_I = 65535 / 3 * 3 };
@@ -4559,6 +4563,148 @@ static uint32_t native_vhash(const struct NativeVtxArg *a, bool full)
 }
 static uint32_t native_vhash_all(const void *arg) { return native_vhash(arg, true); }
 
+/* ---- what a vertex program object means to the native path, worked out once: the objects are interned and never
+ * freed or written again (hle_gxm.c, program_object). Read and hashed anew from the game's memory at every draw, it was
+ * a good part of a draw's cost on the console ---- */
+typedef struct {
+	uint8_t stream, src_bytes, slot, slot_bytes, format, comps;
+	uint16_t offset;
+} NativeAttr;
+typedef struct {
+	uint32_t vp;
+	int fail;                 /* NATIVE_FAIL's number when the path doesn't take it */
+	const GxmGpuShader *vs;
+	uint32_t na, nstreams, out_stride, direct_stream;
+	bool direct;
+	uint32_t lay, key;        /* the converted buffer's layout; the shader's copy for it (gxm_gpu.c's native_vs) */
+	uint32_t strides[4];
+	uint32_t reach[4];        /* a vertex's last byte the attributes read in each stream; 0: a stream not read */
+	NativeAttr at[16];
+	GxmGpuAttr attrs[16];
+} __attribute__((aligned(128))) NativeLayout;
+
+static void native_layout_make(NativeLayout *L, uint32_t vp)
+{
+	memset(L, 0, sizeof *L);
+	L->vs = gxm_gpu_shader(gxp_hash(RD32(vp)));
+	if (!L->vs) {
+		L->fail = 3;
+		return;
+	}
+	/* the attributes: GXM's register index / 4 is the translation's input location, and xost gives location 0
+	 * POSITION, 1 COLOR, then TEXCOORD 0, 1, ... (xenos-toolchain/docs/xsc.md, "Interface conventions"). The game packs
+	 * its vertices to the byte (a colour of four halves at byte 3 of a 19-byte vertex): each attribute is copied into
+	 * a slot of its own on a 4-byte boundary of one stream, its words then in the console's order */
+	uint32_t na = RD32(vp + 4), nstreams = RD32(vp + 8), out_stride = 0;
+	if (na > 16u) {
+		L->fail = 4;
+		return;
+	}
+	for (uint32_t i = 0; i < na; ++i) {
+		uint32_t a = vp + 16u + i * 8u;
+		uint32_t stream = RD16(a), offset = RD16(a + 2), format = RD8(a + 4), comps = RD8(a + 5), reg = RD16(a + 6);
+		uint32_t xf = native_format(format, comps);
+		if (stream >= 4u || stream >= nstreams || xf == ~0u || !comps || comps > 4u) {
+			L->fail = 5;
+			return;
+		}
+		uint32_t esize = format == 9u ? 4u : (format == 8u || (format >= 2u && format <= 3u) || format == 6u || format == 7u) ? 2u : 1u;
+		uint32_t slot_bytes = esize == 4u ? 4u * comps : esize == 2u ? (comps <= 2u ? 4u : 8u) : 4u;
+		L->at[i] = (NativeAttr){.stream = (uint8_t)stream, .offset = (uint16_t)offset, .src_bytes = (uint8_t)(esize * comps),
+			.slot = (uint8_t)out_stride, .slot_bytes = (uint8_t)slot_bytes, .format = (uint8_t)format, .comps = (uint8_t)comps};
+		uint32_t loc = reg / 4u;
+		L->attrs[i] = (GxmGpuAttr){.usage = loc == 0u ? XSDK_USAGE_POSITION : loc == 1u ? XSDK_USAGE_COLOR : XSDK_USAGE_TEXCOORD,
+			.usage_index = loc >= 2u ? loc - 2u : 0u, .format = xf, .stream = 0, .offset = out_stride};
+		if (offset + esize * comps > L->reach[stream])
+			L->reach[stream] = offset + esize * comps;
+		out_stride += slot_bytes;
+	}
+	if (out_stride > 128u) {
+		L->fail = 12;
+		return;
+	}
+	const NativeAttr *at = L->at;
+	/* a stream the GPU can read as it is (one stream, its stride and every attribute on 4-byte boundaries, and none
+	 * whose missing components the fetch would fill other than GXM does): copied word for word, the attributes where
+	 * the game put them */
+	bool direct = na > 0u;
+	uint32_t direct_stream = na ? at[0].stream : 0u, direct_stride = 0;
+	for (uint32_t i = 0; i < na && direct; ++i) {
+		bool whole = at[i].format == 9u || at[i].comps == 4u ||
+			(at[i].comps == 2u && (at[i].format == 8u || (at[i].format >= 2u && at[i].format <= 3u) || at[i].format == 6u ||
+				at[i].format == 7u));
+		direct = at[i].stream == direct_stream && !(at[i].offset & 3u) && whole;
+	}
+	if (direct) {
+		direct_stride = RD16(vp + 16u + 16u * 8u + direct_stream * 4u);
+		direct = direct_stride && !(direct_stride & 3u) && direct_stride <= 256u;
+	}
+	if (direct) {
+		out_stride = direct_stride;
+		for (uint32_t i = 0; i < na; ++i)
+			L->attrs[i].offset = at[i].offset;
+	}
+	L->na = na;
+	L->nstreams = nstreams;
+	L->out_stride = out_stride;
+	L->direct_stream = direct_stream;
+	L->direct = direct;
+	for (uint32_t gs = 0; gs < 4u; ++gs)
+		L->strides[gs] = gs < nstreams ? RD16(vp + 16u + 16u * 8u + gs * 4u) : 0u;
+	uint32_t lay = 2166136261u ^ out_stride ^ (direct ? 0x80000000u : 0u);
+	for (uint32_t i = 0; i < na; ++i) {
+		const uint32_t f[7] = {at[i].stream, at[i].offset, at[i].format, at[i].comps, at[i].slot, at[i].src_bytes,
+			at[i].slot_bytes};
+		for (int k = 0; k < 7; ++k)
+			lay = (lay ^ f[k]) * 16777619u;
+	}
+	L->lay = lay;
+	uint32_t key = 2166136261u;
+	for (uint32_t i = 0; i < na; ++i) {
+		const GxmGpuAttr *a = &L->attrs[i];
+		const uint32_t v[5] = {a->usage, a->usage_index, a->format, a->stream, a->offset};
+		for (int k = 0; k < 5; ++k)
+			key = (key ^ v[k]) * 16777619u;
+	}
+	L->key = (key ^ out_stride) * 16777619u;
+}
+
+static const NativeLayout *native_layout(uint32_t vp)
+{
+	static NativeLayout cache[512] __attribute__((aligned(128))), spare;
+	uint32_t i = ((vp >> 4) * 2654435761u) >> 23;
+	for (uint32_t k = 0; k < 8u; ++k, i = (i + 1u) & 511u) {
+		if (cache[i].vp == vp)
+			return &cache[i];
+		if (!cache[i].vp) {
+			native_layout_make(&cache[i], vp);
+			if (cache[i].fail != 3) /* (a shader not had now may be had later) */
+				cache[i].vp = vp;
+			return &cache[i];
+		}
+	}
+	native_layout_make(&spare, vp);
+	return &spare;
+}
+
+/* the same for a fragment program object's shader */
+static const GxmGpuShader *native_pixel(uint32_t fp)
+{
+	static struct {
+		uint32_t fp;
+		const GxmGpuShader *ps;
+	} cache[1024];
+	uint32_t i = ((fp >> 4) * 2654435761u) >> 22;
+	if (cache[i].fp == fp)
+		return cache[i].ps;
+	const GxmGpuShader *ps = gxm_gpu_shader(gxp_hash(RD32(fp)));
+	if (ps) {
+		cache[i].fp = fp;
+		cache[i].ps = ps;
+	}
+	return ps;
+}
+
 static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive, uint32_t index_type, uint32_t indices,
 	uint32_t count)
 {
@@ -4588,70 +4734,22 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	uint32_t prim = primitive >> 26;
 	if (count < 3u || !(prim == 0u || prim == 3u || (prim == 4u && count <= 65535u)))
 		NATIVE_FAIL(2);
-	const GxmGpuShader *vs = gxm_gpu_shader(gxp_hash(RD32(vp))), *ps = vs ? gxm_gpu_shader(gxp_hash(RD32(fp))) : 0;
-	if (!vs || !ps)
+	const NativeLayout *L = native_layout(vp);
+	if (L->fail)
+		NATIVE_FAIL(L->fail);
+	const GxmGpuShader *vs = L->vs, *ps = native_pixel(fp);
+	if (!ps)
 		NATIVE_FAIL(3);
 	GxmGpuNative n;
 	memset(&n, 0, sizeof n);
 	n.vs = vs;
 	n.ps = ps;
-	/* the attributes: GXM's register index / 4 is the translation's input location, and xost gives location 0
-	 * POSITION, 1 COLOR, then TEXCOORD 0, 1, ... (xenos-toolchain/docs/xsc.md, "Interface conventions"). The game packs
-	 * its vertices to the byte (a colour of four halves at byte 3 of a 19-byte vertex): each attribute is copied into
-	 * a slot of its own on a 4-byte boundary of one stream, its words then in the console's order */
-	uint32_t na = RD32(vp + 4), nstreams = RD32(vp + 8);
-	struct {
-		uint32_t stream, offset, src_bytes, slot, slot_bytes, format, comps;
-	} at[16];
-	uint32_t out_stride = 0;
-	if (na > 16u)
-		NATIVE_FAIL(4);
-	for (uint32_t i = 0; i < na; ++i) {
-		uint32_t a = vp + 16u + i * 8u;
-		uint32_t stream = RD16(a), offset = RD16(a + 2), format = RD8(a + 4), comps = RD8(a + 5), reg = RD16(a + 6);
-		uint32_t xf = native_format(format, comps);
-		if (stream >= 4u || stream >= nstreams || xf == ~0u || !comps || comps > 4u)
-			NATIVE_FAIL(5);
-		uint32_t esize = format == 9u ? 4u : (format == 8u || (format >= 2u && format <= 3u) || format == 6u || format == 7u) ? 2u : 1u;
-		uint32_t slot_bytes = esize == 4u ? 4u * comps : esize == 2u ? (comps <= 2u ? 4u : 8u) : 4u;
-		at[i].stream = stream;
-		at[i].offset = offset;
-		at[i].src_bytes = esize * comps;
-		at[i].slot = out_stride;
-		at[i].slot_bytes = slot_bytes;
-		at[i].format = format;
-		at[i].comps = comps;
-		uint32_t loc = reg / 4u;
-		GxmGpuAttr *g = &n.attrs[n.nattrs++];
-		g->usage = loc == 0u ? XSDK_USAGE_POSITION : loc == 1u ? XSDK_USAGE_COLOR : XSDK_USAGE_TEXCOORD;
-		g->usage_index = loc >= 2u ? loc - 2u : 0u;
-		g->format = xf;
-		g->stream = 0;
-		g->offset = out_stride;
-		out_stride += slot_bytes;
-	}
-	if (out_stride > 128u)
-		NATIVE_FAIL(12);
-	/* a stream the GPU can read as it is (one stream, its stride and every attribute on 4-byte boundaries, and none
-	 * whose missing components the fetch would fill other than GXM does): copied word for word, the attributes where
-	 * the game put them */
-	bool direct = na > 0u;
-	uint32_t direct_stream = na ? at[0].stream : 0u, direct_stride = 0;
-	for (uint32_t i = 0; i < na && direct; ++i) {
-		bool whole = at[i].format == 9u || at[i].comps == 4u ||
-			(at[i].comps == 2u && (at[i].format == 8u || (at[i].format >= 2u && at[i].format <= 3u) || at[i].format == 6u ||
-				at[i].format == 7u));
-		direct = at[i].stream == direct_stream && !(at[i].offset & 3u) && whole;
-	}
-	if (direct) {
-		direct_stride = RD16(vp + 16u + 16u * 8u + direct_stream * 4u);
-		direct = direct_stride && !(direct_stride & 3u) && direct_stride <= 256u;
-	}
-	if (direct) {
-		out_stride = direct_stride;
-		for (uint32_t i = 0; i < na; ++i)
-			n.attrs[i].offset = at[i].offset;
-	}
+	const uint32_t na = L->na, nstreams = L->nstreams, out_stride = L->out_stride, direct_stream = L->direct_stream;
+	const bool direct = L->direct;
+	const NativeAttr *at = L->at;
+	n.attrs = L->attrs;
+	n.nattrs = na;
+	n.layout_key = L->key;
 	n.nstreams = 1;
 	n.strides[0] = out_stride;
 	/* the indices, as gpu_mesh's */
@@ -4659,9 +4757,11 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	uint32_t frame = gxm_gpu_frame();
 	bool u32 = index_type == 0x01000000u;
 	uint32_t ikey[4] = {indices, count, index_type, 0x49445821u};
-	GxmGpuBuf *ib = gxm_gpu_buffer_find(ikey);
+	uint32_t vkey[4] = {s->streams[0], s->streams[1] * 3u ^ s->streams[2] * 7u ^ s->streams[3] * 11u, L->lay, 0x4E415456u};
+	GxmGpuBuf *ib, *vb;
+	gxm_gpu_buffer_find2(ikey, vkey, &ib, &vb);
 	bool ring_stale = ib && ib->ring && ib->checked != frame; /* (as gpu_mesh's) */
-	const uint8_t *ihp = u32 || (indices & 3u) || count * 2u > 16384u ? 0
+	const uint8_t *ihp = !ring_stale || u32 || (indices & 3u) || count * 2u > 16384u ? 0
 		: (const uint8_t *)gow_guest_host_ptr(indices, count * 2u);
 	if (ring_stale && ihp && ib->stable < 4u) {
 		/* (as gpu_mesh's: a strip rewritten each frame straight into the ring, hashed in the same pass) */
@@ -4710,36 +4810,24 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	/* the vertices: the streams' bytes, each attribute into its slot */
 	/* keyed by the layout the program wants, not by the program: a model's passes (each its own program, the same
 	 * attributes) share one converted buffer, so vertices the game writes anew each frame are converted once */
-	uint32_t lay = 2166136261u ^ out_stride ^ (direct ? 0x80000000u : 0u);
-	for (uint32_t i = 0; i < na; ++i) {
-		const uint32_t f[7] = {at[i].stream, at[i].offset, at[i].format, at[i].comps, at[i].slot, at[i].src_bytes,
-			at[i].slot_bytes};
-		for (int k = 0; k < 7; ++k)
-			lay = (lay ^ f[k]) * 16777619u;
-	}
-	uint32_t vkey[4] = {s->streams[0], s->streams[1] * 3u ^ s->streams[2] * 7u ^ s->streams[3] * 11u, lay, 0x4E415456u};
-	uint32_t sbase[4], sstride[4];
+	uint32_t sbase[4];
+	const uint32_t *sstride = L->strides;
 	for (uint32_t gs = 0; gs < 4u; ++gs) {
 		sbase[gs] = s->streams[gs];
-		sstride[gs] = gs < nstreams ? RD16(vp + 16u + 16u * 8u + gs * 4u) : 0u;
-	}
-	for (uint32_t i = 0; i < na; ++i) {
-		uint32_t gs = at[i].stream, last = sbase[gs] + (need - 1u) * sstride[gs] + at[i].offset + at[i].src_bytes;
-		if (!sbase[gs] || !gow_guest_range_valid(sbase[gs], last - sbase[gs]))
+		if (L->reach[gs] && (!sbase[gs] || !gow_guest_range_valid(sbase[gs], (need - 1u) * sstride[gs] + L->reach[gs])))
 			NATIVE_FAIL(6);
 	}
 	TSTART(3);
-	GxmGpuBuf *vb = gxm_gpu_buffer_find(vkey);
+	if (vb && (!vb->live || vb->key[0] != vkey[0] || vb->key[1] != vkey[1] || vb->key[2] != vkey[2]))
+		vb = 0; /* (the index buffer just made took its place) */
 	/* draws of the same streams reach different vertices: the buffer holds the most any of them reached, and its hash
 	 * is over those (over each draw's own, the draws undid each other's buffer every frame) */
 	uint32_t have = vb ? vb->user : 0u;
 	bool rebuild = !vb || have < need;
 	if (have > need) {
 		bool ok = true;
-		for (uint32_t i = 0; i < na && ok; ++i) {
-			uint32_t gs = at[i].stream;
-			ok = gow_guest_range_valid(sbase[gs], (have - 1u) * sstride[gs] + at[i].offset + at[i].src_bytes);
-		}
+		for (uint32_t gs = 0; gs < 4u && ok; ++gs)
+			ok = !L->reach[gs] || gow_guest_range_valid(sbase[gs], (have - 1u) * sstride[gs] + L->reach[gs]);
 		if (ok)
 			need = have;
 	}
@@ -4979,6 +5067,70 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 }
 #endif
 
+/* what the paths that work the vertices out themselves read of a draw: the alpha test's reference, the matrix (m; false
+ * none) and the constant colour. A model drawn by the game's own shaders needs none of it: its uniforms go to the GPU */
+static bool emulated_setup(DrawCtx *d, float m[16], float ucol[4])
+{
+	GxmSoftState *s = d->s;
+	bool have = false;
+	ucol[0] = ucol[1] = ucol[2] = ucol[3] = 1.f;
+	if (d->vp.bones >= 0)
+		memset(d->bonef, 0, sizeof d->bonef);
+	d->atest = 0;
+	d->alpha_ref = d->fp.alpha_test >= 0 && s->fragment_uniforms
+		? f32_of(RD32(s->fragment_uniforms + (uint32_t)d->fp.alpha_test * 4u)) : 0.f;
+	if (d->fp.alpha_test >= 0 && (d->alpha_ref != d->alpha_ref || d->alpha_ref > 1.f))
+		d->alpha_ref = 0.f;
+	if (d->fp.alpha_test < 0 && d->vp.alpha_test >= 0 && s->vertex_uniforms) {
+		/* GoW's vertex programs carry the PS2's alpha test (gps_alphatest) to the fragment program */
+		float v[4];
+		for (int k = 0; k < 4; ++k)
+			v[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d->vp.alpha_test + (uint32_t)k) * 4u));
+		static float seen[16][4];
+		static int nseen;
+		bool known = false;
+		for (int i = 0; i < nseen; ++i)
+			known |= !memcmp(seen[i], v, sizeof v);
+		if (!known && nseen < 16) {
+			memcpy(seen[nseen++], v, sizeof v);
+			xsdk_log_write("vita: GXM: gps_alphatest %.4f %.4f %.4f %.4f (vertex program %08X, blend %08X, depth write %d)",
+				v[0], v[1], v[2], v[3], (unsigned)RD32(s->vertex_program), (unsigned)d->blend_info, s->depth_write);
+		}
+		/* x the PS2's test (ATST: 0 never, 1 always, 2 less, 3 lequal, 4 equal, 5 gequal, 6 greater, 7 notequal), y
+		 * the reference: the passes it cuts (the fire around the blades, the ropes and nets of the scenery) were drawn
+		 * whole without it. The shader discards alpha <= ref (greater); gequal a hair under; the rest are left. */
+		int func = (int)(v[0] + 0.5f);
+		float ref = v[1];
+		if (d->fp.ftest && !(gxm_gpu_debug & 0x8000u) && ref == ref && ref >= 0.f && ref <= 1.f) {
+			/* the fragment program tests itself, against y whatever x says (the Android port's translations): >= ref,
+			 * or < ref (a model's second, translucent pass) */
+			d->fp.alpha_test = 0;
+			d->alpha_ref = ref;
+			d->atest = d->fp.ftest;
+		} else if (!(gxm_gpu_debug & 0x8000u) && ref == ref && ref > 0.f && ref < 1.f && (func == 5 || func == 6)) {
+			d->fp.alpha_test = 0;
+			d->alpha_ref = func == 5 ? ref - 1.f / 512.f : ref;
+		}
+	}
+	if (d->vp.matrix >= 0 && s->vertex_uniforms) {
+		for (int k = 0; k < 16; ++k)
+			m[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d->vp.matrix + (uint32_t)k) * 4u));
+		have = true;
+	}
+	if (d->vp.color_uniform >= 0 && s->vertex_uniforms)
+		for (int k = 0; k < 4; ++k)
+			ucol[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d->vp.color_uniform + (uint32_t)k) * 4u));
+
+	/* a fragment program's constant colour (the menu's clear and fade quads take theirs from gps_vColor) or alpha
+	 * multiplies what the vertices bring; fragment uniform buffers hold f32 here */
+	if (d->fp.frag_color >= 0 && s->fragment_uniforms)
+		for (int k = 0; k < 4; ++k)
+			ucol[k] *= f32_of(RD32(s->fragment_uniforms + ((uint32_t)d->fp.frag_color + (uint32_t)k) * 4u));
+	if (d->fp.frag_alpha >= 0 && s->fragment_uniforms)
+		ucol[3] *= f32_of(RD32(s->fragment_uniforms + (uint32_t)d->fp.frag_alpha * 4u));
+	return have;
+}
+
 static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count)
 {
 #ifdef GOW_GPU
@@ -4988,9 +5140,9 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 		return;
 	if (s->target_stride == 0 || s->target_width == 0)
 		return;
-	DrawCtx d = {.s = s};
-	d.vp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0, false, -1, -1, -1, -1, false, 0, 0};
-	d.fp = (ProgramInfo){-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0, false, -1, -1, -1, -1, false, 0, 0};
+	DrawCtx d;
+	memset(&d, 0, offsetof(DrawCtx, vp));
+	d.s = s;
 	uint32_t vp = s->vertex_program, fp = s->fragment_program;
 	uint32_t vgxp = RD32(vp), fgxp = RD32(fp);
 	inspect_cached(vgxp, &d.vp, false);
@@ -5143,60 +5295,11 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	 * surface (the sky's mask), then painted that surface white and Upsample the whole screen with it */
 	if (d.blend && (d.blend_info & 0xFFFFFF00u) == 0x01011100u && (d.blend_info & 0xFu) == 0xFu)
 		d.blend = false;
-	d.atest = 0;
-	d.alpha_ref = d.fp.alpha_test >= 0 && s->fragment_uniforms
-		? f32_of(RD32(s->fragment_uniforms + (uint32_t)d.fp.alpha_test * 4u)) : 0.f;
-	if (d.fp.alpha_test >= 0 && (d.alpha_ref != d.alpha_ref || d.alpha_ref > 1.f))
-		d.alpha_ref = 0.f;
-	if (d.fp.alpha_test < 0 && d.vp.alpha_test >= 0 && s->vertex_uniforms) {
-		/* GoW's vertex programs carry the PS2's alpha test (gps_alphatest) to the fragment program */
-		float v[4];
-		for (int k = 0; k < 4; ++k)
-			v[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d.vp.alpha_test + (uint32_t)k) * 4u));
-		static float seen[16][4];
-		static int nseen;
-		bool known = false;
-		for (int i = 0; i < nseen; ++i)
-			known |= !memcmp(seen[i], v, sizeof v);
-		if (!known && nseen < 16) {
-			memcpy(seen[nseen++], v, sizeof v);
-			xsdk_log_write("vita: GXM: gps_alphatest %.4f %.4f %.4f %.4f (vertex program %08X, blend %08X, depth write %d)",
-				v[0], v[1], v[2], v[3], (unsigned)RD32(vp), (unsigned)d.blend_info, s->depth_write);
-		}
-		/* x the PS2's test (ATST: 0 never, 1 always, 2 less, 3 lequal, 4 equal, 5 gequal, 6 greater, 7 notequal), y
-		 * the reference: the passes it cuts (the fire around the blades, the ropes and nets of the scenery) were drawn
-		 * whole without it. The shader discards alpha <= ref (greater); gequal a hair under; the rest are left. */
-		int func = (int)(v[0] + 0.5f);
-		float ref = v[1];
-		if (d.fp.ftest && !(gxm_gpu_debug & 0x8000u) && ref == ref && ref >= 0.f && ref <= 1.f) {
-			/* the fragment program tests itself, against y whatever x says (the Android port's translations): >= ref,
-			 * or < ref (a model's second, translucent pass) */
-			d.fp.alpha_test = 0;
-			d.alpha_ref = ref;
-			d.atest = d.fp.ftest;
-		} else if (!(gxm_gpu_debug & 0x8000u) && ref == ref && ref > 0.f && ref < 1.f && (func == 5 || func == 6)) {
-			d.fp.alpha_test = 0;
-			d.alpha_ref = func == 5 ? ref - 1.f / 512.f : ref;
-		}
-	}
+	/* a model of any size but a prompt's (replace_button_icon): nothing here looks at its vertices, and the game's own
+	 * shaders draw it (else it's set up below, before the other paths) */
+	bool later = GPU_ON() && d.vp.model && count > 288u && !gxm_gpu_debug && !g_debug_value;
 	float m[16], ucol[4] = {1, 1, 1, 1};
-	const float *mp = 0;
-	if (d.vp.matrix >= 0 && s->vertex_uniforms) {
-		for (int k = 0; k < 16; ++k)
-			m[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d.vp.matrix + (uint32_t)k) * 4u));
-		mp = m;
-	}
-	if (d.vp.color_uniform >= 0 && s->vertex_uniforms)
-		for (int k = 0; k < 4; ++k)
-			ucol[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d.vp.color_uniform + (uint32_t)k) * 4u));
-
-	/* a fragment program's constant colour (the menu's clear and fade quads take theirs from gps_vColor) or alpha
-	 * multiplies what the vertices bring; fragment uniform buffers hold f32 here */
-	if (d.fp.frag_color >= 0 && s->fragment_uniforms)
-		for (int k = 0; k < 4; ++k)
-			ucol[k] *= f32_of(RD32(s->fragment_uniforms + ((uint32_t)d.fp.frag_color + (uint32_t)k) * 4u));
-	if (d.fp.frag_alpha >= 0 && s->fragment_uniforms)
-		ucol[3] *= f32_of(RD32(s->fragment_uniforms + (uint32_t)d.fp.frag_alpha * 4u));
+	const float *mp = later ? 0 : emulated_setup(&d, m, ucol) ? m : 0;
 	bool u32 = index_type == 0x01000000u;
 	(void)u32; /* the trace build's */
 #ifdef GOW_GXM_TRACE
@@ -5242,7 +5345,8 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 #endif
 	if (replace_button_icon(&d, vp, index_type, indices, count, mp, ucol))
 		return;
-	ui_dump(&d, vp, index_type, indices, count, mp, ucol);
+	if (!later)
+		ui_dump(&d, vp, index_type, indices, count, mp, ucol);
 #ifdef GOW_GXM_TRACE
 	{
 		/* triangles by vertex program, per frame: where the work is */
@@ -5295,8 +5399,13 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 #endif
 #ifdef GOW_GPU
 	if (GPU_ON()) {
-		g_t_ns[6] += tns() - t_0;
+		if (g_timed)
+			g_t_ns[6] += (tns() - t_0) * TIMED_EVERY;
 		gpu_debug_update();
+		if (later && (gxm_gpu_debug || g_debug_value)) {
+			mp = emulated_setup(&d, m, ucol) ? m : 0;
+			later = false;
+		}
 		if (g_debug_value == 0xFFFFFFFFu) {
 			/* diagnostics (FFFFFFFF, every switch bit being taken): nothing drawn, how fast the game runs without the
 			 * draws' cost */
@@ -5421,6 +5530,8 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 			TEND(0);
 			return;
 		}
+		if (later)
+			mp = emulated_setup(&d, m, ucol) ? m : 0;
 		bool on_gpu = !(gxm_gpu_debug & 2u) && !small2d && gpu_mesh(&d, vp, primitive, index_type, indices, count, mp, ucol);
 		if (!on_gpu && d.vp.model && !small2d) {
 			static unsigned said;
@@ -5592,6 +5703,8 @@ void gxm_soft_draw(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uin
 #ifdef GOW_GPU
 	uint64_t c0[11], t0 = tns(), rb0 = g_rb_bytes;
 	gxm_gpu_hitch_counters(c0);
+	static unsigned turn;
+	g_timed = ++turn % TIMED_EVERY == 0u;
 #endif
 	gxm_soft_draw_body(s, primitive, index_type, indices, count);
 #ifdef GOW_GPU

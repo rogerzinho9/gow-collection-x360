@@ -37,7 +37,7 @@ void gow_vita_status_get(char *out, unsigned size)
 /* ---- modules ---- */
 typedef struct {
 	const char *name;
-	GuestFn (*lookup)(uint32_t);
+	GuestFnQ (*lookup)(uint32_t);
 	const char *(*import_name)(uint32_t);
 	int (*is_arm)(uint32_t);
 } Module;
@@ -46,7 +46,7 @@ typedef struct {
 static Module g_modules[MAX_MODULES];
 static int g_module_count;
 
-void recomp_register_module(const char *name, GuestFn (*lookup)(uint32_t), const char *(*import_name)(uint32_t),
+void recomp_register_module(const char *name, GuestFnQ (*lookup)(uint32_t), const char *(*import_name)(uint32_t),
 	int (*is_arm)(uint32_t))
 {
 	if (g_module_count < MAX_MODULES)
@@ -82,21 +82,17 @@ bool gow_vita_select_program(const char *name)
 /* rt.h's lookups, across every linked module (each table holds only its own addresses) */
 /* the functions found, by address: the games call through pointers all the time, and each call walked the modules
  * (a name compared for each). An entry is written once and never changed, so a reader sees all of it or none */
-typedef struct { uint32_t address; GuestFn f; const char *program; } Found;
+typedef struct { uint32_t address; GuestFnQ f; const char *program; } Found;
 enum { FOUND_SLOTS = 8192 };
 static const Found *g_found[FOUND_SLOTS];
-GuestFn recomp_lookup(uint32_t address)
+static __attribute__((noinline)) GuestFnQ find_function(uint32_t address, const Found **slot, bool taken)
 {
-	const Found **slot = &g_found[(address >> 1) & (FOUND_SLOTS - 1u)];
-	const Found *hit = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-	if (hit && hit->address == address && hit->program == g_program)
-		return hit->f;
 	for (int i = 0; i < g_module_count; ++i) {
 		if (!module_active(i))
 			continue;
-		GuestFn f = g_modules[i].lookup(address);
+		GuestFnQ f = g_modules[i].lookup(address);
 		if (f) {
-			if (!hit) { /* (a slot taken by another address stays its: nothing is freed under a reader) */
+			if (!taken) { /* (a slot taken by another address stays its: nothing is freed under a reader) */
 				Found *n = malloc(sizeof *n);
 				if (n) {
 					*n = (Found){address, f, g_program};
@@ -109,6 +105,42 @@ GuestFn recomp_lookup(uint32_t address)
 		}
 	}
 	return 0;
+}
+
+/* (relaxed: what is read next is read through the pointer, which every processor keeps in order; an acquire load cost
+ * an isync, the Xenon's pipeline emptied, at each call through a pointer) */
+GuestFnQ recomp_lookup(uint32_t address)
+{
+	const Found **slot = &g_found[(address >> 1) & (FOUND_SLOTS - 1u)];
+	const Found *hit = __atomic_load_n(slot, __ATOMIC_RELAXED);
+	if (__builtin_expect(hit && hit->address == address && hit->program == g_program, 1))
+		return hit->f;
+	return find_function(address, slot, hit != 0);
+}
+
+uint64_t gow_call_pointer(Cpu *c, uint32_t t, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint32_t sp)
+{
+	GuestFnQ f = recomp_lookup(t & ~1u);
+	if (__builtin_expect(f != 0, 1))
+		return f(c, r0, r1, r2, r3, sp);
+	c->r[0] = r0;
+	c->r[1] = r1;
+	c->r[2] = r2;
+	c->r[3] = r3;
+	c->r[13] = sp;
+	if (t < 0x10000u) {
+		/* a method that isn't there: the object it was asked of, for the log (the stop follows) */
+		char line[300];
+		size_t n = 0;
+		const uint32_t at[2] = {r0, gow_guest_range_valid(r0, 4u) ? RD32(r0) : 0u};
+		for (int k = 0; k < 2; ++k)
+			for (uint32_t i = 0; i < 12u && gow_guest_range_valid(at[k], 48u); ++i)
+				n += (size_t)snprintf(line + n, sizeof line - n, "%s%08X", i ? " " : k ? " | " : "", (unsigned)RD32(at[k] + 4u * i));
+		xsdk_log_write("vita: call to %08X: r0 %08X r1 %08X r2 %08X r3 %08X: %s", (unsigned)t, (unsigned)r0, (unsigned)r1,
+			(unsigned)r2, (unsigned)r3, n ? line : "not an address");
+	}
+	recomp_call_external(c, t);
+	return GOW_RET(c->r[0], c->r[1]);
 }
 
 const char *recomp_import_name(uint32_t address)
@@ -1348,6 +1380,22 @@ void gow_vita_stop(const char *format, ...)
 	vsnprintf(t_reason, sizeof t_reason, format, ap);
 	va_end(ap);
 	xsdk_log_write("vita: STOP: %s", t_reason);
+#if defined(__PPC__) && defined(__BIG_ENDIAN__)
+	{
+		/* who called: the return addresses up the stack (powerpc-xsdk-elf-nm on the build's executable names them) */
+		const uint32_t *sp = __builtin_frame_address(0);
+		char line[200];
+		size_t n = 0;
+		for (int i = 0; i < 16 && sp && !((uintptr_t)sp & 15u) && n < sizeof line - 10u; ++i) {
+			const uint32_t *up = (const uint32_t *)(uintptr_t)sp[0];
+			if (up <= sp || up - sp > (1 << 18))
+				break;
+			n += (size_t)snprintf(line + n, sizeof line - n, " %08X", (unsigned)up[1]);
+			sp = up;
+		}
+		xsdk_log_write("vita: STOP: called from%s", n ? line : " ?");
+	}
+#endif
 	ring_dump();
 	gow_vita_status_set("STOP: %.150s", t_reason);
 	if (t_unwind)
@@ -1393,7 +1441,7 @@ static struct {
 	const char *name;
 	GowHleFn fn;
 	uint32_t target;
-	GuestFn direct; /* recompiled code to call straight away: an export's, or a function reached by pointer */
+	GuestFnQ direct; /* recompiled code to call straight away: an export's, or a function reached by pointer */
 	bool known, said;
 } g_resolved[RESOLVE_SLOTS];
 
@@ -1483,7 +1531,7 @@ static void prof_log(const char *thread, ProfTable *t)
 	memset(t, 0, sizeof *t);
 }
 
-static uint32_t prof_main(void *unused)
+static __attribute__((unused)) uint32_t prof_main(void *unused)
 {
 	(void)unused;
 	uint32_t ticks = 0;
@@ -1504,6 +1552,7 @@ static uint32_t prof_main(void *unused)
 
 static void prof_register(void)
 {
+#if defined(GOW_PROFILE)
 	const char *name = gow_hle_thread_name();
 	int which = !strcmp(name, "main") ? 0 : !strcmp(name, "Render") ? 1 : -1;
 	if (which < 0)
@@ -1515,6 +1564,7 @@ static void prof_register(void)
 		if (NT_SUCCESS(xsdk_thread_create_on(&t, 64u * 1024u, prof_main, 0, 5u)))
 			xsdk_log_write("gow: sampling profiler started (main and Render, about 1000 samples a second)");
 	}
+#endif
 }
 
 void gow_vita_log_main_calls(double frames)
@@ -1553,6 +1603,21 @@ void gow_vita_log_main_calls(double frames)
 	xsdk_log_write("%s", line);
 }
 
+/* is the slot's entry written? (*h then reads it whole.) On the PowerPC the index is made to depend on the flag, which
+ * orders the loads without the isync (the pipeline emptied) of an acquire load at every call */
+static inline bool resolved_at(uint32_t *h)
+{
+#if defined(__PPC__) || defined(__powerpc__)
+	uint32_t known = __atomic_load_n(&g_resolved[*h].known, __ATOMIC_RELAXED), zero;
+	__asm__("xor %0,%1,%1" : "=r"(zero) : "r"(known));
+	*h += zero;
+	return known != 0;
+#else
+	return __atomic_load_n(&g_resolved[*h].known, __ATOMIC_ACQUIRE);
+#endif
+}
+
+
 void recomp_call_external(Cpu *c, uint32_t stub)
 {
 	/* the stub's resolution, cached: names were looked up on every call (a twelfth of the game's time) */
@@ -1560,11 +1625,11 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 	{
 		uint32_t h = (stub >> 1) & (RESOLVE_SLOTS - 1u);
 		for (unsigned probe = 0; probe < 8u; ++probe, h = (h + 1u) & (RESOLVE_SLOTS - 1u)) {
-			if (!__atomic_load_n(&g_resolved[h].known, __ATOMIC_ACQUIRE))
+			if (!resolved_at(&h))
 				break;
 			if (g_resolved[h].stub == stub && g_resolved[h].direct) {
 				COUNT_MAIN_CALL(h);
-				g_resolved[h].direct(c);
+				gow_call_q(c, g_resolved[h].direct);
 				return;
 			}
 			if (g_resolved[h].stub == stub && g_resolved[h].name) {
@@ -1585,7 +1650,7 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 	name = recomp_import_name(stub);
 	if (!name) {
 		/* another module's function, reached through a pointer */
-		GuestFn f = recomp_lookup(stub & ~1u);
+		GuestFnQ f = recomp_lookup(stub & ~1u);
 		if (f) {
 			pthread_mutex_lock(&g_resolve_lock);
 			uint32_t h = (stub >> 1) & (RESOLVE_SLOTS - 1u);
@@ -1597,7 +1662,7 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 				__atomic_store_n(&g_resolved[h].known, true, __ATOMIC_RELEASE);
 			}
 			pthread_mutex_unlock(&g_resolve_lock);
-			f(c);
+			gow_call_q(c, f);
 			return;
 		}
 		gow_vita_stop("call to 0x%08X: neither recompiled code nor an import (lr 0x%08X)", (unsigned)stub,
@@ -1646,10 +1711,10 @@ resolved:;
 	if ((k & 0x3FFu) == 0)
 		gow_vita_status_set("Menu running: %u system calls, last %.60s", (unsigned)k, name);
 	if (g_resolved[h].target) {
-		GuestFn f = recomp_lookup(g_resolved[h].target & ~1u);
+		GuestFnQ f = recomp_lookup(g_resolved[h].target & ~1u);
 		if (!f)
 			gow_vita_stop("%s: export 0x%08X is not recompiled code", name, (unsigned)g_resolved[h].target);
-		f(c);
+		gow_call_q(c, f);
 		return;
 	}
 	{
@@ -1721,7 +1786,7 @@ void recomp_trace(Cpu *c, uint32_t address)
 
 uint32_t gow_vita_call(Cpu *parent, uint32_t address, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
 {
-	GuestFn f = recomp_lookup(address & ~1u);
+	GuestFnQ f = recomp_lookup(address & ~1u);
 	if (!f)
 		gow_vita_stop("guest call to 0x%08X: not recompiled code", (unsigned)address);
 	Cpu n = *parent;
@@ -1731,7 +1796,7 @@ uint32_t gow_vita_call(Cpu *parent, uint32_t address, uint32_t a0, uint32_t a1, 
 	n.r[3] = a3;
 	n.r[13] = (parent->r[13] - 512u) & ~7u;
 	n.r[14] = 0xfffffffeu;
-	f(&n);
+	gow_call_q(&n, f);
 	return n.r[0];
 }
 
@@ -1748,7 +1813,7 @@ static Cpu g_main;
 
 static uint32_t run_entry(const char *what, uint32_t entry, uint32_t stack_bytes)
 {
-	GuestFn f = recomp_lookup(entry & ~1u);
+	GuestFnQ f = recomp_lookup(entry & ~1u);
 	if (!f)
 		gow_vita_stop("%s 0x%08X is not recompiled code", what, (unsigned)entry);
 	uint32_t stack = gow_guest_alloc(stack_bytes, 4096);
@@ -1767,7 +1832,7 @@ static uint32_t run_entry(const char *what, uint32_t entry, uint32_t stack_bytes
 	t_unwind = &here;
 	int how = setjmp(here);
 	if (how == 0) {
-		f(&c);
+		gow_call_q(&c, f);
 	} else if (how == 1) {
 		t_unwind = outer;
 		longjmp(*outer, 1);

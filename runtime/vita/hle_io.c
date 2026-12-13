@@ -424,6 +424,17 @@ static void h_pwrite(Cpu *c)
 }
 
 /* SceIoStat: mode, attr, int64 size (+8), three SceDateTime (+16, +32, +48), private[6] (+64): 88 bytes */
+static void put_date(uint32_t a, time_t t)
+{
+	struct tm tm;
+	if (!gmtime_r(&t, &tm))
+		return;
+	const int f[6] = {tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec};
+	for (uint32_t i = 0; i < 6u; ++i)
+		WR16(a + 2u * i, (uint16_t)f[i]);
+	WR32(a + 12, 0);
+}
+
 static void fill_stat(uint32_t st, bool dir, uint64_t size)
 {
 	for (uint32_t i = 0; i < 88; i += 4)
@@ -448,6 +459,9 @@ static void h_getstat(Cpu *c)
 		return;
 	}
 	fill_stat(A1, S_ISDIR(s.st_mode), (uint64_t)s.st_size);
+	if (!strncmp(shown, "savedata0:", 10)) /* the load menu shows this date (UTC; the game makes it local) */
+		for (uint32_t t = 16; t < 64; t += 16)
+			put_date(A1 + t, s.st_mtime);
 	RET(0);
 }
 
@@ -623,6 +637,27 @@ static void h_savedata_remove(Cpu *c)
 	RET(0);
 }
 
+/* sceAppUtilSaveDataSlotGetParam(slot, SceAppUtilSaveDataSlotParam *, mount *): after a save or a load, the game takes
+ * the save's date from it (modifiedTime, +0x30C): the newest file's of this game's saves. Nothing was filled before */
+static void h_savedata_slot_param(Cpu *c)
+{
+	char dir[300];
+	snprintf(dir, sizeof dir, "%.250s%c%s", g_save, SEP, !strcmp(gow_vita_program(), "gow2") ? "GOW2" : "GOW1");
+	time_t newest = 0;
+	for (int i = 0; i < 10; ++i) {
+		char path[340];
+		struct stat s;
+		snprintf(path, sizeof path, "%s%cDATA%02d.BIN", dir, SEP, i);
+		if (!stat(path, &s) && s.st_mtime > newest)
+			newest = s.st_mtime;
+	}
+	if (A1) {
+		WR32(A1, 0); /* (status: whole) */
+		put_date(A1 + 0x30Cu, newest ? newest : time(0));
+	}
+	RET(0);
+}
+
 static void h_remove(Cpu *c)
 {
 	char path[300], shown[300];
@@ -644,7 +679,7 @@ const GowHleEntry gow_hle_io[] = {
 	{"sceIoMkdir", h_mkdir},
 	{"sceAppUtilSaveDataDataSave", h_savedata_save},
 	{"sceAppUtilSaveDataDataRemove", h_savedata_remove},
-	{"sceAppUtilSaveDataSlotGetParam", h_ok},
+	{"sceAppUtilSaveDataSlotGetParam", h_savedata_slot_param},
 	{"sceIoRemove", h_remove},
 	{"sceIoSync", h_ok},
 	{"sceIoSyncByFd", h_ok},

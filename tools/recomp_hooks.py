@@ -111,19 +111,27 @@ def loop_hooks(text):
         text = text[:at] + code + text[at:]
     if edits:  # (declared before the first function that uses it)
         head = [h.start() for h in HEAD.finditer(text) if h.start() < edits[0][0]][-1]
+        head = before_macros(text, head)
         text = text[:head] + XFORM_DECL + text[head:]
     return text, len(edits)
 
 HEAD = re.compile(r"^((?:__attribute__\(\(\w+\(\"\w+\"\)\)\) )?void (\w+)\(Cpu \*c\) \{\n)", re.M)
 
 
+def before_macros(text, at):
+    """where the declarations for the function at `at` go: before the macros just above it, which must stay next to it
+    (tools/call_registers.py reads them there)"""
+    while at and text.startswith("#", text.rfind("\n", 0, at - 1) + 1):
+        at = text.rfind("\n", 0, at - 1) + 1
+    return at
+
+
 def apply(text):
-    def one(m):
-        code = HOOKS.get(m.group(2))
-        if not code:
-            return m.group(0)
-        return DECLS + m.group(1) + "\t" + code + "\n"
-    return loop_hooks(HEAD.sub(one, text))[0]
+    hooked = [(m, HOOKS[m.group(2)]) for m in HEAD.finditer(text) if m.group(2) in HOOKS]
+    for m, code in reversed(hooked):
+        at = before_macros(text, m.start())
+        text = text[:at] + DECLS + text[at:m.end()] + "\t" + code + "\n" + text[m.end():]
+    return loop_hooks(text)[0]
 
 
 if __name__ == "__main__":

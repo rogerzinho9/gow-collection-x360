@@ -834,6 +834,21 @@ static void save_watch(void)
 		"message 0x%X", v[0], (int)v[1], v[2], v[3], v[4], v[5], v[8], v[7], v[6]);
 }
 
+/* GoW II's first save asks twice: "save the game?" (Yes marked), then, as there is no save file yet, "Create new God of
+ * War II file?" with No marked: pressing A twice went back to the game with nothing saved and nothing said. The second
+ * question is answered Yes (the slot list comes next, and it has a Cancel). The save machine's state 3 waits for the
+ * answer at 0x812D792C (-1 none, 1 yes, 0 no); message 0x10 is that question. */
+static void save_create_answer(void)
+{
+	if (strcmp(gow_vita_program(), "gow2") || RD32(0x812D7930u) != 3u || RD32(0x812EC498u) != 20u)
+		return;
+	uint32_t game = RD32(0x812CB1B8u);
+	if (game < 0x81000000u || game >= 0x98000000u || RD32(0x812D792Cu) != ~0u)
+		return;
+	WR32(0x812D792Cu, 1u);
+	xsdk_log_write("vita: save: \"create new file?\" answered yes");
+}
+
 /* heavy scenes held at 25 fps (the user: "lock it at 25 in the heavy scenes"): a frame the console can't make in 1/30
  * s came out after 2 or 3 vblanks at random (20 to 30 fps, the motion jerking); when the frames' own work (from the
  * last wait's end to this wait) averages over 36 ms, each frame lasts 40 ms, shown 2, 2, 3, 2, 3 vblanks at 60 Hz,
@@ -877,6 +892,7 @@ static void wait_vblanks(uint32_t n)
 {
 	fixed_step(n);
 	save_watch();
+	save_create_answer();
 	uint32_t period;
 	pthread_mutex_lock(&g_clock_lock);
 	uint64_t now = gow_hle_now_us();
@@ -986,11 +1002,21 @@ static void h_rtc_tick_resolution(Cpu *c)
 	RET(1000000u);
 }
 
+/* sceRtcGetTime64_t(const SceDateTime *, uint64 *): seconds since 1970 of a date {year, month, day, hour, minute, second:
+ * 16 bits each, microsecond: 32}. The date was taken for a tick count before: the saves' dates came out as 1906 */
 static void h_rtc_get_time64(Cpu *c)
 {
-	/* (tick*, time64 out*) -> seconds since 1970 */
-	uint64_t t = RD64(A0);
-	WR64(A1, (t - 62135596800ull * 1000000u) / 1000000u);
+	int y = RD16(A0), m = RD16(A0 + 2), d = RD16(A0 + 4);
+	if (y < 1 || m < 1 || m > 12 || d < 1) { /* an empty date */
+		WR64(A1, 0);
+		RET(0);
+		return;
+	}
+	/* days from 1970-01-01, the years starting in March (the leap day last) */
+	y -= m <= 2;
+	int era = y / 400, yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+	int64_t days = (int64_t)era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+	WR64(A1, (uint64_t)(days * 86400 + (int64_t)RD16(A0 + 6) * 3600 + (int64_t)RD16(A0 + 8) * 60 + RD16(A0 + 10)));
 	RET(0);
 }
 

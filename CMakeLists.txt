@@ -97,6 +97,10 @@ file(GLOB GOW_LIBATRAC9_SOURCES "${CMAKE_SOURCE_DIR}/third_party/libatrac9/*.c")
 target_sources(gow_collection PRIVATE ${GOW_LIBATRAC9_SOURCES})
 set_source_files_properties(${GOW_LIBATRAC9_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-O2;-D_GNU_SOURCE")
 # Etapa 4: GXM draws rasterized by Xenos (graphics/xenos/gxm_gpu.c); off, the CPU rasterizer draws everything.
+option(GOW_PROFILE "Sample which recompiled function main and Render are in (slower: for measuring)" OFF)
+if(GOW_PROFILE)
+	target_compile_definitions(gow_collection PRIVATE GOW_PROFILE=1)
+endif()
 option(GOW_GPU "Draw GXM scenes on the Xbox 360's GPU" ON)
 if(GOW_GPU)
 	target_sources(gow_collection PRIVATE graphics/xenos/gxm_gpu.c)
@@ -151,7 +155,7 @@ if(GOW_MENU_RECOMP_DIR)
 	add_custom_command(OUTPUT ${GOW_MENU_OUTPUTS}
 		COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/vfp_big_endian.py" "${GOW_MENU_RECOMP_DIR}"
 			"${GOW_MENU_BE}" ${GOW_MENU_ORIGINALS}
-		DEPENDS "${CMAKE_SOURCE_DIR}/tools/vfp_big_endian.py" "${CMAKE_SOURCE_DIR}/tools/neon_locals.py" "${CMAKE_SOURCE_DIR}/tools/call_protocol.py" "${CMAKE_SOURCE_DIR}/tools/recomp_hooks.py" "${CMAKE_SOURCE_DIR}/tools/vfp_scalar.py" "${CMAKE_SOURCE_DIR}/tools/prof_marks.py" ${GOW_MENU_INPUTS}
+		DEPENDS "${CMAKE_SOURCE_DIR}/tools/vfp_big_endian.py" "${CMAKE_SOURCE_DIR}/tools/neon_locals.py" "${CMAKE_SOURCE_DIR}/tools/call_protocol.py" "${CMAKE_SOURCE_DIR}/tools/call_registers.py" "${CMAKE_SOURCE_DIR}/tools/flags.py" "${CMAKE_SOURCE_DIR}/tools/recomp_hooks.py" "${CMAKE_SOURCE_DIR}/tools/vfp_scalar.py" "${CMAKE_SOURCE_DIR}/tools/prof_marks.py" ${GOW_MENU_INPUTS}
 		COMMENT "Fixing the VFP register view of the menu's recompiled C for big-endian")
 	target_sources(gow_collection PRIVATE ${GOW_MENU_SOURCES})
 	set_source_files_properties(${GOW_MENU_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-O1"
