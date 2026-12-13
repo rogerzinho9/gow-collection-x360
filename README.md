@@ -16,7 +16,7 @@ No console, os gráficos aparecem corretos, inclusive a névoa.
 | | Jogável (estimativa) | Situação |
 |---|---|---|
 | **God of War** | **~55%** | Menu da coleção, menus, cutscenes e gameplay funcionam; no console, jogado do navio até Atenas |
-| **God of War II** | **~35%** | Inicia pelo menu da coleção, cutscenes e gameplay da primeira fase (Rodes) funcionam |
+| **God of War II** | **~50%** | Inicia pelo menu da coleção, cutscenes e gameplay funcionam; no console, jogado de Rodes até os Corcéis do Tempo |
 
 A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, não do código:
 
@@ -26,7 +26,7 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Menus do jogo (título, pausa, opções, Power-Up) | ✅ | ✅ (menos testado) |
 | Cutscenes (vídeos Bink) com cores corretas | ✅ | ✅ |
 | Cutscenes sem travar (vídeos convertidos para MPEG-1, `movies_x360/`) | ✅ | ✅ |
-| Gameplay | ✅ testado do navio até Atenas | ✅ primeira fase testada |
+| Gameplay | ✅ testado do navio até Atenas | ✅ testado de Rodes até os Corcéis do Tempo |
 | Áudio (música, vozes, efeitos) | ✅ | ✅ |
 | Idioma: inglês, português do Brasil ou espanhol (tela de escolha ao iniciar) | ✅ | ✅ |
 | Salvar o progresso | ✅ o save feito no console carrega | ⚠️ altar, gravar e carregar funcionam no teste no PC; falta confirmar no console |
