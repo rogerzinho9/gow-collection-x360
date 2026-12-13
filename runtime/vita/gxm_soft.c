@@ -28,6 +28,14 @@
 #else
 #define GPU_ON() false
 #endif
+/* the PlayStation buttons drawn as the Xbox ones: by the GPU, or by the CPU in the tests on a PC (soft_ui.inc) */
+#if defined(GOW_GPU)
+#define UI_XBOX 1
+#define UI_ON() GPU_ON()
+#elif defined(GOW_SOFT_UI)
+#define UI_XBOX 1
+#define UI_ON() true
+#endif
 
 /* ---- palettes beside texture structures ---- */
 #define MAX_PALETTES 256
@@ -2115,6 +2123,10 @@ static bool vertex(DrawCtx *d, uint32_t vp, uint32_t index, const float m[16], c
 	return g_vok[index];
 }
 
+#if defined(GOW_SOFT_UI) && !defined(GOW_GPU)
+#include "soft_ui.inc"
+#endif
+
 /* ---- Xbox 360 button icons in place of the PlayStation ones ----
  * GoW draws a button icon as three small meshes in one spot: a dark disc, a gloss layer (textured), then the white
  * symbol, whose index count tells which one it is. The disc and gloss are held back; at the symbol, an Xbox button
@@ -2166,8 +2178,8 @@ void gxm_soft_button_image(int button, uint32_t *rgba, int size)
 
 static void draw_xbox_button(GxmSoftState *s, float x0, float y0, float x1, float y1, int button, float alpha)
 {
-#ifdef GOW_GPU
-	if (GPU_ON()) {
+#ifdef UI_XBOX
+	if (UI_ON()) {
 		GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
 		gxm_gpu_button(x0, y0, x1, y1, button, alpha, &st);
 		return;
@@ -2237,7 +2249,7 @@ static int button_of_colour(uint32_t count, const float c[4])
 	return button_of_symbol(count);
 }
 
-#ifdef GOW_GPU
+#ifdef UI_XBOX
 /* ---- the controls screen (Pause > Options > Controls) redrawn for the Xbox 360 pad ----
  * The game draws a PS Vita (flat-coloured meshes over a 4x4 white texture), leader lines and labels in its font. The
  * screen is known by the Vita's body (a mesh of thousands of indices in its tan colour); while it shows, those draws
@@ -2305,7 +2317,7 @@ static bool controls_screen(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32
 }
 #endif
 
-#ifdef GOW_GPU
+#ifdef UI_XBOX
 /* ---- the Vita's L / R keys, and the PS TV's L1 / R1 / L2 / R2, as the Xbox LB / RB / LT / RT ----
  * GoW draws the key as a dark rounded box (69 indices over the 4x4 white texture), a grey bevel (63 indices, a 64x8
  * texture) and its label in the font on top: the Vita's "L" / "R" in a box under 48x24, the PS TV's "R2" (the chest's,
@@ -2313,6 +2325,8 @@ static bool controls_screen(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32
  * shadow, are read by their place in the font (key_of_uv: L or R; digit_of_uv: 1 or 2) and the Xbox button is drawn
  * when the label ends (the next draw that is not one of its letters). A label not read stays as the game draws it. */
 static struct {
+	bool big;             /* the PS TV's wide key (62x27): the game's own box stays, under the button */
+	bool tap;             /* the key pressed again and again (R2ButtonPress) */
 	bool held, label;     /* held: a box (and bevel) taken; label: its letters being read */
 	int letter, digit;    /* letter: 0 L, 1 R, -1 not read yet; digit: 0 none, 1, 2 */
 	float x0, y0, x1, y1, alpha, u, v;
@@ -2348,6 +2362,8 @@ static void key_emit(GxmSoftState *s, const char *why)
 {
 	bool label = g_key.label;
 	g_key.held = g_key.label = false;
+	if (!label && g_key.big)
+		return;
 	if (!label) {
 		static unsigned said;
 		if (said++ < 8u)
@@ -2369,6 +2385,14 @@ static void key_emit(GxmSoftState *s, const char *why)
 			g_key.letter < 0 ? "" : chest || g_key.digit == 2 ? "T" : "B", chest ? " (GoW II's chest key)" : why);
 	if (g_key.letter < 0 || g_key.target != s->target)
 		return;
+	if (g_key.tap) { /* the game's own press: its box goes from about half as high as wide to a sixth */
+		float w = g_key.x1 - g_key.x0, half = w * 0.55f;
+		float press = 1.f - fminf(fmaxf(((g_key.y1 - g_key.y0) / w - 0.15f) / 0.35f, 0.f), 1.f);
+		float ry = half * (1.f - 0.22f * press);
+		gxm_gpu_icon((g_key.x0 + g_key.x1) * 0.5f, g_key.y1 - ry * 0.9f, half, ry, 1, g_key.letter, 0.85f, 0.f, 0.f,
+			&g_key.st);
+		return;
+	}
 	float cx = (g_key.x0 + g_key.x1) * 0.5f, cy = (g_key.y0 + g_key.y1) * 0.5f, h = g_key.y1 - g_key.y0;
 	if (h > 22.f)
 		h = 22.f; /* the PS TV's wider key: the button as large as the Vita's */
@@ -2376,18 +2400,24 @@ static void key_emit(GxmSoftState *s, const char *why)
 		float t = h < 14.f ? 14.f : h; /* the Vita's key (12 high): the trigger as tall as the box's width */
 		gxm_gpu_trigger(cx - t, cy - t, cx + t, cy + t, 1, g_key.alpha, &g_key.st);
 	} else if (g_key.digit == 2)
-		gxm_gpu_trigger(cx - h * 0.65f, cy - h * 0.65f, cx + h * 0.65f, cy + h * 0.65f, g_key.letter, g_key.alpha,
-			&g_key.st);
-	else
+		/* (the trigger's art fills less of its square than the shoulder button's: as high as LB / RB beside it) */
+		gxm_gpu_trigger(cx - h, cy - h, cx + h, cy + h, g_key.letter, g_key.alpha, &g_key.st);
+	else {
+		if (g_key.digit && !g_key.big)
+			h *= 0.85f; /* (two of them side by side in a message touched) */
 		gxm_gpu_key(cx - h, cy - h * 0.5f, cx + h, cy + h * 0.5f, g_key.letter, g_key.alpha, &g_key.st);
+	}
 }
+
+static bool g_wide_ps; /* the wide key's label was the PlayStation's the last time */
 
 /* true when the draw is part of a key and was replaced */
 static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
 	const float *mp, const float ucol[4])
 {
 	GxmSoftState *s = d->s;
-	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || (count == 6u && g_key.held))) {
+	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || count == 51u || (count == 81u && g_key.held) ||
+		(count == 6u && g_key.held))) {
 		if (g_key.held)
 			key_emit(s, "");
 		return false;
@@ -2409,11 +2439,31 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
 	bool in_box = g_key.held && g_key.target == s->target && lx >= g_key.x0 - 3.f && hx <= g_key.x1 + 3.f &&
 		ly >= g_key.y0 - 3.f && hy <= g_key.y1 + 3.f;
-	if (count == 63u && tw == 64u && th == 8u && in_box && !g_key.label)
+	if ((count == 63u || count == 81u) && tw == 64u && th == 8u && g_key.held && !g_key.label &&
+		(in_box || (g_key.tap && lx >= g_key.x0 - 3.f && hx <= g_key.x1 + 3.f))) {
+		if (g_key.big)
+			return g_wide_ps;
+		if (g_key.tap) { /* the pressed key's face, over its side */
+			g_key.y0 = fminf(g_key.y0, ly);
+			g_key.y1 = fmaxf(g_key.y1, hy);
+		}
 		return true;
+	}
 	if (count == 6u && in_box && tw >= 128u) {
 		float u = su / (float)count, v = sv / (float)count;
 		int letter = key_of_uv(u, v), digit = digit_of_uv(u, v);
+		/* the wide key's label: the letter, then "1" or "2" (the game's) or "T" (God of War's translation, left as the
+		 * game draws it). Which of the two it is, is known from the last time it was drawn */
+		if (g_key.big && !g_key.label && !g_wide_ps) {
+			if (digit)
+				g_wide_ps = true;
+			else if (letter >= 0)
+				return false; /* held: the next one tells */
+			g_key.held = false;
+			return false;
+		}
+		if (g_key.big && g_key.label && letter < 0 && !digit)
+			g_wide_ps = false;
 		if (!g_key.label && letter < 0 && !digit) {
 			/* not a key's label: the box is lost, the text drawn */
 			static unsigned said;
@@ -2444,15 +2494,18 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 		key_emit(s, "");
 	bool grey = fabsf(ucol[0] - ucol[1]) < 0.02f && fabsf(ucol[1] - ucol[2]) < 0.02f;
 	float w = hx - lx, h = hy - ly;
-	/* the Vita's key under 48x24. The PS TV's wider one (GoW I's chest, 62x27) writes its label as the HUD's own text,
-	 * "RT" in the translation, not in the font's letters: it stays as the game draws it (the user: "leave just the
-	 * name RT instead of the icon") */
-	if (count == 69u && tw == 4u && th == 4u && grey && ucol[0] < 0.2f && w > 0.f && w < 48.f && h < 24.f) {
+	/* the Vita's key under 48x24. The PS TV's wider one (the chests', doors' and altars', 62x27) keeps its box; its
+	 * label "R2" or "R1" becomes the Xbox button on it, while God of War's translation, which has
+	 * "RT" there, stays in letters (the user: "leave just the name RT instead of the icon") */
+	bool tap = count == 51u && ucol[0] > 0.05f && ucol[3] < 0.95f && w > h && w < 128.f;
+	if (tw == 4u && th == 4u && grey && ucol[0] < 0.2f && w > 0.f && ((count == 69u && w < 100.f && h < 48.f) || tap)) {
 		g_key.held = true;
+		g_key.big = !tap && (w >= 48.f || h >= 24.f);
+		g_key.tap = tap;
 		g_key.label = false;
 		g_key.x0 = lx; g_key.y0 = ly; g_key.x1 = hx; g_key.y1 = hy;
 		g_key.target = s->target;
-		return true;
+		return !g_key.big || g_wide_ps; /* (its corners showed round the button) */
 	}
 	return false;
 }
@@ -2461,15 +2514,15 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 /* sceGxmEndScene: a key still held (the scene's last draws) drawn now, in its scene */
 void gxm_soft_end_scene(GxmSoftState *s)
 {
-#ifdef GOW_GPU
-	if (g_key.held && GPU_ON())
+#ifdef UI_XBOX
+	if (g_key.held && UI_ON())
 		key_emit(s, " (at the scene's end)");
 #else
 	(void)s;
 #endif
 }
 
-#ifdef GOW_GPU
+#ifdef UI_XBOX
 /* ---- GoW II's menu header ("L1 POWER UP R1") as LB / RB ----
  * GoW II draws the header as two halves of a 128x64 texture (136x58 on a 720x408 target, the balls in the art) and the
  * labels in the font on the balls: each letter's shadow, then the letter ("L", then "1"). The letters on the halves'
@@ -2549,7 +2602,7 @@ static bool replace_header_label(DrawCtx *d, uint32_t vp, uint32_t index_type, u
 }
 #endif
 
-#ifdef GOW_GPU
+#ifdef UI_XBOX
 /* ---- the menu headers' L / R balls ("L POWER-UP R") as LB / RB ----
  * GoW draws each ball as a quad of a 64x64 texture (the ball and its spike, about 75x34 on a 720x408 target, white),
  * then a letter of its font on it and the letter's shadow. The letter and shadow are held back and the Xbox shoulder
@@ -2698,17 +2751,23 @@ static void symbol_seen(DrawCtx *d, uint32_t count, float lx, float ly, float hx
 	(void)d;
 }
 
-#ifdef GOW_GPU
+#ifdef UI_XBOX
 /* ---- the quick time events' prompts (PS TV), as animated Xbox buttons seen through ----
  * GoW II draws a quick time event's symbol large over the scene (about 60x44 on a 720x408 target) in layers of flat
  * pieces, each frame, shrinking as it pulses: the square pink (36 and 24 indices), the cross blue (87, a black 51,
  * blue 48s), the triangle green (36, a black 36, 33s); the circle red. Each layer had become an opaque Xbox button (the
  * user: "the QTE buttons cover too much") or stayed a PlayStation symbol. Now the first coloured layer draws one Xbox
  * button, 60% opaque, at its place and size (the game's pulse kept), and the layers after it on the same spot in
- * that frame are left out. The circle's B turns round with a ring of dots going round it (the user: "the ball that
- * should be the B, animated, turning").
- * The HUD's [R2Button] clip (the PS TV's "press R2 repeatedly": a grey key of 96 indices with its "R2" of 57, 90%
- * opaque, going red and round as it is pressed) becomes an RT pressed in and out, with the ring. */
+ * that frame are left out. Every button is pressed in and out with a ring of dots going round it; the circle's B also
+ * turns round (the user: "the ball that should be the B, animated, turning").
+ * God of War's clips (the HUD's XButtonGreek, CircleButtonGreek, ...: their symbols in one layer each, the cross 78
+ * indices, the circle 204, the triangle and the square 36) lie on a stone disc, a 64x64 picture at 50%, whose size the
+ * button takes. (GoW II's lie on one too, white, and its circle has three layers: 204, a black 228, 207 indices.)
+ * Its XButtonPress ("tap the circle": the ring of 288 indices in orange, pressed flat and back) is a B
+ * pressed as the ring is. The analog stick (WiggleStick: a head of 96 indices with 57 inside, grey to red as it leans,
+ * and a stem) and the arrows to turn it (gold: 198, 102, GoW II's 9 to 84) are no PlayStation signs: left as they are
+ * (the stick had been taken for an R2 key and became an RT). The R2 key pressed again and again (R2ButtonPress) is
+ * replace_key_icon's. */
 uint64_t gow_hle_now_us(void);
 
 static struct {
@@ -2716,6 +2775,12 @@ static struct {
 	float x0, y0, x1, y1;
 	uint32_t frame, target;
 } g_qte;
+
+static struct { /* the stone disc drawn last */
+	float x0, y0, x1, y1;
+	bool gow2; /* GoW II's: a white 64x64 picture, so said of any such; only its size is used */
+	uint32_t frame, target;
+} g_stone;
 
 /* a layer's colour: 0 A (blue), 1 B (red), 2 X (pink), 3 Y (green); 4 dark (a shadow layer); -1 other */
 static int qte_colour(const float c[4])
@@ -2746,41 +2811,40 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 {
 	float bw = hx - lx, bh = hy - ly, cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f;
 	GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
-	/* the [R2Button] clip */
-	if ((count == 96u || count == 57u) && ucol[3] > 0.8f && ucol[3] < 0.95f && fabsf(ucol[1] - ucol[2]) < 0.04f &&
-		ucol[0] > 0.3f && ucol[0] >= ucol[1] - 0.02f && bw < 100.f && bh < 100.f && bw > 12.f && bh > 12.f) {
-		if (count == 96u) {
-			float red = (ucol[0] - ucol[1]) / ucol[0]; /* 0 grey, 1 red: pressed */
-			float press = fmodf(qte_turns(5.f), 1.f) < 0.5f ? 1.f : 0.f, h = 19.f * (1.f + 0.15f * red) - 1.5f * press;
-			gxm_gpu_icon(cx, cy + 1.5f * press, h, h, 1, 1, 0.85f, h * 1.25f, qte_turns(1.5f), &st);
-			static unsigned said;
-			if (said++ < 4u)
-				xsdk_log_write("vita: GXM: the [R2Button] clip at %.0f,%.0f as an animated RT", cx, cy);
-		}
-		return true;
-	}
 	float big = fmaxf(bw, bh);
-	if (big < 30.f || big > 128.f || bw > bh * 1.9f || bh > bw * 1.9f)
+	/* the circle: orange-red and a ring of many indices; other red pieces are gauges filling up (the rage meter bottom
+	 * right, an upgrade's while its button is held: 90 indices at most), which had a B drawn over them */
+	int button = qte_colour(ucol);
+	bool ring_shape = count >= 100u, tapped = button == 1 && count == 288u;
+	bool on_stone = g_stone.frame == g_frame && g_stone.target == s->target && cx > g_stone.x0 && cx < g_stone.x1 &&
+		cy > g_stone.y0 && cy < g_stone.y1 && bw < (g_stone.x1 - g_stone.x0) * 1.1f;
+	if (big < ((on_stone && !g_stone.gow2) || tapped ? 10.f : 30.f) || big > 160.f || (!tapped && (bw > bh * 1.9f || bh > bw * 1.9f)))
 		return false;
 	if (g_qte.on && g_qte.frame == g_frame && g_qte.target == s->target && cx >= g_qte.x0 - 8.f &&
 		cx <= g_qte.x1 + 8.f && cy >= g_qte.y0 - 8.f && cy <= g_qte.y1 + 8.f)
 		return true; /* a layer under or over the prompt drawn */
-	int button = qte_colour(ucol);
-	if (button < 0 || button > 3 || ucol[3] < 0.05f)
+	if (button < 0 || button > 3 || ucol[3] < 0.05f || (button == 1) != ring_shape)
 		return false;
 	g_qte.on = true;
 	g_qte.x0 = lx; g_qte.y0 = ly; g_qte.x1 = hx; g_qte.y1 = hy;
 	g_qte.frame = g_frame;
 	g_qte.target = s->target;
-	float r = bh * 0.62f, rx = r, ring = 0.f, spin = 0.f;
-	if (button == 1) {
-		/* B turning round: its width follows the turn, never thinner than a fifth */
-		float c = cosf(qte_turns(0.8f) * 6.2831853f);
-		rx = r * fmaxf(fabsf(c), 0.2f);
-		ring = r * 1.35f;
-		spin = qte_turns(1.2f);
+	float r = bh * 0.62f, press = fmodf(qte_turns(1.8f), 1.f);
+	if (on_stone)
+		r = (g_stone.y1 - g_stone.y0) * (g_stone.gow2 ? 0.4f : 0.5f);
+	/* pressed in and out: down and back in the first 40% of each turn, then at rest */
+	press = press < 0.4f ? sinf(press * 2.5f * 3.14159265f) : 0.f;
+	if (tapped) { /* the game's own press: the ring at rest is about 1.4 as wide as high, pressed over twice */
+		r = bw * 0.5f;
+		press = 1.f - fminf(fmaxf((bh / bw - 0.35f) / 0.35f, 0.f), 1.f);
 	}
-	gxm_gpu_icon(cx, cy, rx, r, 0, button, ucol[3] * 0.6f, ring, spin, &st);
+	float ring = r * 1.35f;
+	r *= 1.f - 0.18f * press;
+	cy += r * 0.12f * press;
+	float rx = r;
+	if (button == 1 && !tapped) /* B turning round: its width follows the turn, never thinner than a fifth */
+		rx = r * fmaxf(fabsf(cosf(qte_turns(0.8f) * 6.2831853f)), 0.2f);
+	gxm_gpu_icon(cx, cy, rx, r, 0, button, ucol[3] * 0.6f, ring, qte_turns(1.2f), &st);
 	static unsigned said;
 	if (said++ < 6u)
 		xsdk_log_write("vita: GXM: quick time event's prompt %.0fx%.0f at %.0f,%.0f (%u indices) as %c, seen through",
@@ -2789,12 +2853,58 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 }
 #endif
 
+#if defined(GOW_SOFT_UI) && !defined(GOW_GPU)
+/* the tests' "pieces" file: the small 2D draws of the next frame, said in the log in their order */
+static void ui_piece(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count, const float *mp,
+	const float ucol[4])
+{
+	static uint32_t frame, on, all, n;
+	if (frame != g_frame) {
+		frame = g_frame;
+		on = remove("pieces") == 0;
+		all = remove("draws") == 0;
+		n = 0;
+	}
+	++n;
+	if (all) { /* "draws": every draw of the frame */
+		float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f, c[4] = {0.f};
+		uint32_t k = count < 3000u ? count : 3000u;
+		for (uint32_t i = 0; i < k; ++i) {
+			Vtx t;
+			if (!vertex(d, vp, index_type == 0x01000000u ? RD32(indices + i * 4u) : RD16(indices + i * 2u), mp, ucol, &t))
+				continue;
+			lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
+			c[0] += t.r / (float)k; c[1] += t.g / (float)k; c[2] += t.b / (float)k; c[3] += t.a / (float)k;
+		}
+		xsdk_log_write("draw #%u %08X/%08X target %08X %u idx %.0f,%.0f-%.0f,%.0f ucol %.2f %.2f %.2f %.2f vcol %.2f %.2f %.2f %.2f tex %08X %ux%u "
+			"blend %08X depth %u/%d model %d tf %d fog %d ds %d", (unsigned)n, (unsigned)d->s->vertex_program, (unsigned)d->s->fragment_program,
+			(unsigned)d->s->target, (unsigned)count, lx, ly, hx, hy, ucol[0], ucol[1], ucol[2], ucol[3], c[0], c[1], c[2], c[3],
+			(unsigned)d->s->textures[0][1], (unsigned)d->tw, (unsigned)d->th, (unsigned)d->blend_info, (unsigned)(d->s->depth_func >> 22),
+			d->s->depth_write, d->vp.model, d->fp.textured, d->fp.fog, d->fp.depth_sampler);
+	}
+	if (!on || count > 2000u || d->vp.bone_idx_reg >= 0)
+		return;
+	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f, su = 0.f, sv = 0.f;
+	for (uint32_t i = 0; i < count; ++i) {
+		Vtx t;
+		if (!vertex(d, vp, index_type == 0x01000000u ? RD32(indices + i * 4u) : RD16(indices + i * 2u), mp, ucol, &t))
+			return;
+		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
+		su += t.u; sv += t.v;
+	}
+	if (hx - lx < 200.f && hy - ly < 200.f)
+		xsdk_log_write("piece %u idx %.0fx%.0f at %.0f,%.0f col %.2f %.2f %.2f %.2f tex %ux%u uv %.3f,%.3f skinned %d model %d",
+			(unsigned)count, hx - lx, hy - ly, lx, ly, ucol[0], ucol[1], ucol[2], ucol[3], (unsigned)d->tw, (unsigned)d->th,
+			su / (float)count, sv / (float)count, d->vp.skinned, d->vp.model);
+}
+#endif
+
 /* true when the draw is part of a PlayStation button icon and was replaced */
 static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
 	const float *mp, const float ucol[4])
 {
 	GxmSoftState *s = d->s;
-	if (!d->vp.skinned || d->vp.bone_idx_reg >= 0 || (count > 96 && count != 288u))
+	if (!d->vp.skinned || d->vp.bone_idx_reg >= 0 || (count > 96 && count != 288u && count != 204u && count != 207u && count != 228u))
 		return false;
 	bool u32 = index_type == 0x01000000u;
 	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f;
@@ -2806,17 +2916,37 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
 	}
 	bool flat = !d->fp.textured || (d->tw <= 8u && d->th <= 8u);
+#ifdef UI_XBOX
+	if (count == 6u && d->tw == 64u && d->th == 64u && fabsf(ucol[0] - 0.3f) < 0.02f && fabsf(ucol[1] - 0.3f) < 0.02f &&
+		fabsf(ucol[2] - 0.3f) < 0.02f && ucol[3] < 0.55f) { /* the stone disc under God of War's prompts */
+		g_stone.x0 = lx; g_stone.y0 = ly; g_stone.x1 = hx; g_stone.y1 = hy;
+		g_stone.frame = g_frame;
+		g_stone.target = s->target;
+		g_stone.gow2 = false;
+		return false;
+	}
+	if (count == 6u && d->tw == 64u && d->th == 64u && fminf(ucol[0], fminf(ucol[1], fminf(ucol[2], ucol[3]))) > 0.95f &&
+		hx - lx > 40.f && hx - lx < 160.f && hy - ly > 24.f && hy - ly < 160.f) {
+		g_stone.x0 = lx; g_stone.y0 = ly; g_stone.x1 = hx; g_stone.y1 = hy;
+		g_stone.frame = g_frame;
+		g_stone.target = s->target;
+		g_stone.gow2 = true;
+		return false;
+	}
+#endif
 	if (hx - lx < 160.f && hy - ly < 160.f && hx - lx > 4.f)
 		symbol_seen(d, count, lx, ly, hx, hy, ucol, flat, g_icon.held && g_icon.target == s->target);
 	/* up to 128 pixels: the prompts over the enemies (quick time events) are larger than the menus' (under 48); a
 	 * symbol or disc is about as wide as high (a white bar of the HUD, 71x8, is not one) */
 	float bw = hx - lx, bh = hy - ly;
 	bool squarish = bw > 4.f && bh > 4.f && bw < bh * 1.7f && bh < bw * 1.7f;
-#ifdef GOW_GPU
-	if (GPU_ON() && flat && !(g_icon.held && g_icon.target == s->target && lx >= g_icon.x0 - 2.f &&
+#ifdef UI_XBOX
+	if (UI_ON() && flat && !(g_icon.held && g_icon.target == s->target && lx >= g_icon.x0 - 2.f &&
 		hx <= g_icon.x1 + 2.f && ly >= g_icon.y0 - 2.f && hy <= g_icon.y1 + 2.f) &&
 		replace_qte(s, count, lx, ly, hx, hy, ucol))
 		return true;
+	if (count == 207u || count == 228u)
+		return false; /* the circle's inner layers: no other sign's */
 #endif
 	if (!(bw < 128.f && bh < 128.f && bw > 4.f) || (!(bw < 48.f && bh < 48.f) && !(squarish && flat)))
 		return false;
@@ -2856,7 +2986,10 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 		ly >= g_icon.y0 - 2.f && hy <= g_icon.y1 + 2.f;
 	/* the symbols are flat (flat above): no texture, or the 4x4 white one. The combat's sparks and trails (small white or coloured
 	 * meshes of 24, 36 or 288 indices with textures of their own) were drawn as X and B buttons on Kratos */
-	if ((white || coloured) && flat && !in_disc && (count <= 36u || count == 288u) && button_of_symbol(count) >= 0 &&
+	/* (nor a gauge filling up in red: see replace_qte; a red square, the tutorials', is under 24 pixels) */
+	bool gauge = count != 288u && ucol[1] < ucol[0] * 0.6f && ucol[2] < ucol[0] * 0.6f && ucol[2] <= ucol[1] + 0.1f &&
+		fmaxf(bw, bh) >= 24.f;
+	if ((white || coloured) && flat && !in_disc && !gauge && (count <= 36u || count == 288u) && button_of_symbol(count) >= 0 &&
 		((hx - lx < 24.f && hy - ly < 24.f) || (squarish && hx - lx < 96.f && hy - ly < 96.f))) {
 		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, r = fmaxf(hx - lx, hy - ly) * 0.6f;
 		draw_xbox_button(s, cx - r, cy - r, cx + r, cy + r, button_of_colour(count, ucol), ucol[3]);
@@ -5247,12 +5380,19 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	}
 	/* GoW's fog composite reads the scene's depth as a texture (format 0x15000000), which isn't emulated: drawn
 	 * from a white depth it covered the whole scene (Kratos included) in fog colour. Left out until it is. */
+#ifdef GOW_SOFT_UI
+	bool fog_only = (d.fp.fog && !fog_layer(&d)) || (d.vp.fog_params >= 0 && !fog_pass(&d)); /* (logged, not drawn) */
+	if (!fog_only)
+#endif
 	if (d.fp.fog && !fog_layer(&d)) {
 		ST(st_skip[1]++);
 		return;
 	}
 	/* a draw reading the scene's depth as a texture (format 0x15000000: soft particles and the like) isn't emulated;
 	 * drawn with a white texture it left white blobs */
+#ifdef GOW_SOFT_UI
+	if (!fog_only)
+#endif
 	if (d.fp.textured && (s->textures[0][1] & 0xFF000000u) == 0x15000000u && !fog_pass(&d)) {
 		ST(st_skip[1]++);
 		return;
@@ -5322,7 +5462,8 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 		g_vgen = 1;
 	}
 	/* on the GPU, a large draw reads only the bones its vertices use (gpu_mesh); the CPU's paths read them all */
-	if (d.vp.bones >= 0 && s->vertex_uniforms && (!GPU_ON() || count <= 96u || count == 288u)) {
+	if (d.vp.bones >= 0 && s->vertex_uniforms && (!GPU_ON() || count <= 96u || count == 288u || count == 204u ||
+		count == 207u || count == 228u)) { /* (the circle's layers: replace_qte) */
 		uint32_t B = s->vertex_uniforms + (uint32_t)d.vp.bones * 4u;
 		for (int b = 0; b < 16; ++b)
 			for (int k = 0; k < 16; ++k)
@@ -5332,19 +5473,40 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	if (getenv("GOW_SKIP_COUNT") && count == (uint32_t)atoi(getenv("GOW_SKIP_COUNT")))
 		return;
 #endif
-	safe_area(&d, vp, index_type, indices, count, mp, ucol);
-#ifdef GOW_GPU
-	if (GPU_ON() && controls_screen(&d, vp, index_type, indices, count, mp, ucol))
+#if defined(GOW_SOFT_UI) && !defined(GOW_GPU)
+	g_ui_s = s;
+	ui_piece(&d, vp, index_type, indices, count, mp, ucol);
+	if (fog_only) {
+		if (d.vp.fog_params >= 0)
+			xsdk_log_write("draw # fogparams %f %f %f %f", f32_of(RD32(s->vertex_uniforms + (uint32_t)d.vp.fog_params * 4u)),
+				f32_of(RD32(s->vertex_uniforms + (uint32_t)d.vp.fog_params * 4u + 4u)),
+				f32_of(RD32(s->vertex_uniforms + (uint32_t)d.vp.fog_params * 4u + 8u)),
+				f32_of(RD32(s->vertex_uniforms + (uint32_t)d.vp.fog_params * 4u + 12u)));
 		return;
-	if (GPU_ON() && replace_key_icon(&d, vp, index_type, indices, count, mp, ucol))
-		return;
-	if (GPU_ON() && replace_header_label(&d, vp, index_type, indices, count, mp, ucol))
-		return;
-	if (GPU_ON() && replace_header_ball(&d, vp, index_type, indices, count, mp, ucol))
-		return;
+	}
 #endif
-	if (replace_button_icon(&d, vp, index_type, indices, count, mp, ucol))
-		return;
+	safe_area(&d, vp, index_type, indices, count, mp, ucol);
+#if defined(GOW_SOFT_UI) && !defined(GOW_GPU)
+	if (d.vp.skinned && !d.vp.model && d.vp.bone_idx_reg < 0 && ui_test_files()) { /* moved up: worked out again */
+		g_safe_dy = -120.f;
+		++g_vgen;
+	}
+	if (!g_ui_raw)
+#endif
+	{
+#ifdef UI_XBOX
+		if (UI_ON() && controls_screen(&d, vp, index_type, indices, count, mp, ucol))
+			return;
+		if (UI_ON() && replace_key_icon(&d, vp, index_type, indices, count, mp, ucol))
+			return;
+		if (UI_ON() && replace_header_label(&d, vp, index_type, indices, count, mp, ucol))
+			return;
+		if (UI_ON() && replace_header_ball(&d, vp, index_type, indices, count, mp, ucol))
+			return;
+#endif
+		if (replace_button_icon(&d, vp, index_type, indices, count, mp, ucol))
+			return;
+	}
 	if (!later)
 		ui_dump(&d, vp, index_type, indices, count, mp, ucol);
 #ifdef GOW_GXM_TRACE

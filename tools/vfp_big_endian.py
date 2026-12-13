@@ -64,7 +64,20 @@ def hot_neon(text):
 GUARD = "(0xfff0u << 16)"
 
 
+# newer recomp.py: a cache at each computed call, and a computed jump's unknown target looked up (both as before here)
+NEW_HEADER = re.compile(r"^static inline GuestFn recomp_lookup_here\(.*\n#undef RECOMP_IC_MISS\n#define RECOMP_IC_MISS recomp_lookup_here\n", re.M)
+NEW_JUMP = re.compile(r"^(\tdefault: )\{ GuestFn f = recomp_lookup_here\(c->r\[15\]\); if \(f\) .*(?:(\{ RSO return; \})|(?<=1\); )return;)$", re.M)
+
+
+def old_calls(text):
+    text = text.replace("GuestFn f = RECOMP_LOOKUP_IC(t & ~1u);", "GuestFn f = recomp_lookup(t & ~1u);")
+    text = NEW_HEADER.sub("", text)
+    return NEW_JUMP.sub(lambda m: m.group(1) + ("{ RSO recomp_unimplemented(c, c->r[15]); } { RSO return; }" if m.group(2)
+                                                else "recomp_unimplemented(c, c->r[15]); return;"), text)
+
+
 def convert(text, host=False, memory=None):
+    text = old_calls(text)
     text = text.replace(GUARD, "(0x80f0u << 16)")
     text = call_protocol.transform(text, False)
     # first, on the Vita's view: NEON-heavy functions keep their registers in locals (tools/neon_locals.py)

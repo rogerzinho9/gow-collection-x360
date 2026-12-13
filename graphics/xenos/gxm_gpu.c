@@ -1093,8 +1093,9 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 		xsdk_log_write("gow: GPU: uniform blocks %s", g_uniform_off ? "set by the CPU (uniform_cpu.txt)" : "loaded by the GPU where they can be");
 	}
 	/* 48 MB first: 32 filled in fights (each time a stall of 100-400 ms). 64 with the rest once left the console short,
-	 * before the game's memory got RAM only when touched (~200 MB stay free in play now) */
-	static const uint32_t pools[] = {64u << 20, 56u << 20, 48u << 20, 40u << 20, 32u << 20, 24u << 20, 16u << 20};
+	 * before the game's memory got RAM only when touched (~200 MB stay free in play now).
+	 * 80: 64 still filled on the console at the magics and in fights, with 110 MB (GoW II) and 140 MB free */
+	static const uint32_t pools[] = {80u << 20, 64u << 20, 56u << 20, 48u << 20, 40u << 20, 32u << 20, 24u << 20, 16u << 20};
 	for (unsigned i = 0; i < sizeof pools / sizeof pools[0] && !g_pool; ++i) {
 		g_pool = xsdk_gpu_alloc(pools[i]);
 		g_pool_bytes = g_pool ? pools[i] : 0;
@@ -1405,7 +1406,10 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 		GxmGpuDraw o = *d;
 		o.fog = 0;
 		o.blend = true;
-		o.blend_info = 9u << 20 | 8u << 16 | 1u << 8 | 0xEu; /* DST_ALPHA, 1 - DST_ALPHA, add; red, green, blue */
+		/* DST_ALPHA, 1 - DST_ALPHA, add; red, green, blue. The magics' fog (GoW I's Poseidon's Rage) is ONE, ONE, reverse
+		 * subtract: it darkens what is far; drawn as the usual one it laid its colour over the whole screen */
+		uint32_t fn = d->blend ? (d->blend_info >> 8) & 15u : 1u, cd = d->blend ? (d->blend_info >> 20) & 15u : 5u;
+		o.blend_info = (cd == 1u ? 1u : 9u) << 20 | 8u << 16 | (fn ? fn : 1u) << 8 | 0xEu;
 		o.premultiply = false;
 		o.alpha_ref = -1.f;
 		bool ok = apply_state_of(prog, &o, tex, us, vs);

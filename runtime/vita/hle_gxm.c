@@ -15,6 +15,7 @@
 #endif
 #include "gxm_soft.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -408,9 +409,11 @@ static void h_ok(Cpu *c) { RET(GXM_OK); }
  *    drawn the scene (its notification, written by this thread in turn).
  * Every frame ends with the queue empty (sceGxmDisplayQueueAddEntry), before it's shown. Only one thread runs
  * gxm_soft.c at a time: a scene drawn the old way waits for the queue first.
- * Off unless draw_thread.txt is beside the XEX, with the hardware thread to use (3 or 5) in it. On the console, on 5, the
- * draw path took about twice as long (21.6 -> 46.6 ms a frame in God of War II's 600-800 mesh scenes, 19.8 -> 16.2
- * fps): that core's other thread is the particles'. 3 is Render's own core: not measured yet. */
+ * On the console, on 5, the draw path took about twice as long (21.6 -> 46.6 ms a frame in God of War II's 600-800 mesh
+ * scenes, 19.8 -> 16.2 fps): that core's other thread is the particles'. 3 (Render's own core) and 1 (the main thread's)
+ * share theirs too, so whether either gains depends on the scene: dq_tune tries them where the game runs under 30 fps
+ * and keeps what is quicker. draw_thread.txt beside the XEX fixes it: 1, 3 or 5 in it is the hardware thread to use, 0
+ * leaves the draws on Render. */
 typedef struct {
 	enum { DQ_BEGIN, DQ_DRAW, DQ_END } kind;
 	uint32_t a[4];     /* begin: depth key, load; draw: primitive, index type, indices, count; end: 2 x address, value */
@@ -421,6 +424,7 @@ typedef struct {
 enum { DQ_SIZE = 1024, DQ_SNAP_BYTES = 4 << 20 };
 static DrawCmd *g_dq;
 static int g_dq_on = -1;                       /* -1 not started, 0 off, 1 on */
+static bool g_dq_started, g_dq_auto;           /* the thread is there; dq_tune decides */
 static unsigned g_dq_hw;                       /* the console's hardware thread for it */
 static bool g_scene_queued;
 static uint32_t g_dq_head, g_dq_tail;          /* commands queued and done (running counts) */
@@ -470,7 +474,8 @@ static void *dq_main(void *arg)
 {
 	(void)arg;
 #if defined(__PPC__) || defined(__powerpc__)
-	xsdk_thread_move(g_dq_hw);
+	unsigned hw = __atomic_load_n(&g_dq_hw, __ATOMIC_ACQUIRE);
+	xsdk_thread_move(hw);
 	/* under the sound (5) and the files (3), which must not wait */
 	xsdk_thread_set_priority(XSDK_CURRENT_THREAD, -2, 0);
 #endif
@@ -489,6 +494,13 @@ static void *dq_main(void *arg)
 			__atomic_store_n(&g_dq_sleeping, 0u, __ATOMIC_SEQ_CST);
 			pthread_mutex_unlock(&g_dq_lock);
 		}
+#if defined(__PPC__) || defined(__powerpc__)
+		unsigned want = __atomic_load_n(&g_dq_hw, __ATOMIC_ACQUIRE);
+		if (want != hw) {
+			hw = want;
+			xsdk_thread_move(hw);
+		}
+#endif
 		const DrawCmd *q = &g_dq[tail % DQ_SIZE];
 		uint64_t t0 = dq_now_ns();
 		dq_run(q);
@@ -538,34 +550,114 @@ static void dq_drain(void)
 		dq_wait(__atomic_load_n(&g_dq_head, __ATOMIC_ACQUIRE));
 }
 
-static void dq_start(void)
+static bool dq_make(void)
 {
-	g_dq_on = 0;
-	FILE *f = fopen("draw_thread.txt", "rb");
-	if (!f) {
-		xsdk_log_write("vita: GXM: draws on the Render thread");
-		return;
-	}
-	g_dq_hw = fgetc(f) == '5' ? 5u : 3u;
-	fclose(f);
-	g_dq = calloc(DQ_SIZE, sizeof *g_dq);
-	g_snap = gow_guest_alloc(DQ_SNAP_BYTES, 4096);
+	if (g_dq_started)
+		return true;
+	if (!g_dq)
+		g_dq = calloc(DQ_SIZE, sizeof *g_dq);
+	if (!g_snap)
+		g_snap = gow_guest_alloc(DQ_SNAP_BYTES, 4096);
 	if (!g_dq || !g_snap || !gow_guest_host_ptr(g_snap, DQ_SNAP_BYTES)) {
 		xsdk_log_write("vita: GXM: no memory for the draw thread: draws on the Render thread");
-		return;
+		return false;
 	}
 	pthread_t t;
 	pthread_attr_t at;
 	pthread_attr_init(&at);
 	pthread_attr_setstacksize(&at, 1u << 20);
 	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-	if (pthread_create(&t, &at, dq_main, 0) == 0)
-		g_dq_on = 1;
+	g_dq_started = pthread_create(&t, &at, dq_main, 0) == 0;
 	pthread_attr_destroy(&at);
+	if (!g_dq_started)
+		xsdk_log_write("vita: GXM: the draw thread didn't start: draws on the Render thread");
+	return g_dq_started;
+}
+
+static void dq_start(void)
+{
+	g_dq_on = 0;
+	g_dq_hw = 3u;
+	FILE *f = fopen("draw_thread.txt", "rb");
+	if (!f) {
+		g_dq_auto = true;
+		xsdk_log_write("vita: GXM: draws on the Render thread, a thread of their own tried in heavy scenes");
+		return;
+	}
+	int at = fgetc(f);
+	fclose(f);
+	if (at == '1' || at == '3' || at == '5')
+		g_dq_hw = (unsigned)(at - '0');
+	if (at != '0' && dq_make())
+		g_dq_on = 1;
 	if (g_dq_on)
 		xsdk_log_write("vita: GXM: draws on a thread of their own, hardware thread %u (draw_thread.txt)", g_dq_hw);
 	else
-		xsdk_log_write("vita: GXM: the draw thread didn't start: draws on the Render thread");
+		xsdk_log_write("vita: GXM: draws on the Render thread (draw_thread.txt)");
+}
+
+/* Where the draws are quickest, measured as the game runs: called between two frames, the queue empty. While frames
+ * take over 35 ms, now and then the present place (a), another (b) and the present one again are timed over 30 frames
+ * each; b is kept when its frames are 4% shorter than both. A scene that changed meanwhile (the two a's apart) says
+ * nothing. */
+static void dq_tune(uint64_t now)
+{
+	enum { SKIP = 5, TIMED = 30 };
+	static const unsigned places[3] = {0u, 3u, 1u}; /* 0 Render itself */
+	static uint64_t last, next;
+	static unsigned at, trying, step, n, pause_s = 10, turn;
+	static float avg = 33.f, sum[3];
+	if (!g_dq_auto || g_dq_on < 0)
+		return;
+	float ms = last ? (float)(now - last) * 0.001f : 33.f;
+	last = now;
+	if (ms > 120.f) { /* something loading: start over */
+		if (step)
+			goto back;
+		return;
+	}
+	avg += (ms - avg) * 0.05f;
+	if (!step) {
+		if (avg < 35.f || now < next)
+			return;
+		if (!dq_make()) {
+			g_dq_auto = false;
+			return;
+		}
+		trying = (at + 1u + turn++ % 2u) % 3u;
+		step = 1, n = 0;
+		sum[0] = sum[1] = sum[2] = 0.f;
+		return;
+	}
+	if (++n > SKIP)
+		sum[step - 1u] += ms;
+	if (n < SKIP + TIMED)
+		return;
+	n = 0;
+	if (step < 3u) {
+		unsigned p = places[step == 1u ? trying : at];
+		++step;
+		if (p)
+			__atomic_store_n(&g_dq_hw, p, __ATOMIC_RELEASE);
+		g_dq_on = p != 0;
+		return;
+	}
+	{
+		float a0 = sum[0] / TIMED, b = sum[1] / TIMED, a1 = sum[2] / TIMED;
+		bool same = fabsf(a0 - a1) < 0.12f * a0, better = same && b < 0.96f * fminf(a0, a1);
+		xsdk_log_write("vita: GXM: draws on %u: %.1f and %.1f ms a frame, on %u: %.1f: %s (0 is Render, 1 and 3 the hardware threads)",
+			places[at], a0, a1, places[trying], b, !same ? "the scene changed" : better ? "moved" : "stays");
+		if (better)
+			at = trying;
+		if (same)
+			pause_s = better ? 10u : pause_s < 120u ? pause_s * 2u : 120u;
+	}
+back:
+	step = 0;
+	next = now + pause_s * 1000000ull;
+	if (places[at])
+		__atomic_store_n(&g_dq_hw, places[at], __ATOMIC_RELEASE);
+	g_dq_on = places[at] != 0;
 }
 
 /* the next command's place, its state filled in; waits while the queue is full */
@@ -994,6 +1086,9 @@ static void h_mid_scene_flush(Cpu *c)
 static void h_display_queue_add(Cpu *c)
 {
 	dq_drain(); /* (the callback shows the frame) */
+#ifdef GOW_GPU
+	dq_tune(gow_hle_now_us());
+#endif
 	if (g_display_callback && A2) {
 		uint32_t size = g_display_data_size ? g_display_data_size : 4u;
 		uint32_t copy = reserve_uniforms();

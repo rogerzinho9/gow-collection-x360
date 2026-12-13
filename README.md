@@ -29,48 +29,34 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Gameplay | ✅ primeira fase testada | ✅ primeira fase testada |
 | Áudio (música, vozes, efeitos) | ✅ | ✅ |
 | Idioma: inglês, português do Brasil ou espanhol (tela de escolha ao iniciar) | ✅ | ✅ |
-| Salvar o progresso | ❓ não testado | ⚠️ funciona no teste no PC (criar, gravar, carregar); falta confirmar no console |
+| Salvar o progresso | ✅ o save feito no console carrega | ⚠️ altar, gravar e carregar funcionam no teste no PC; falta confirmar no console |
 | Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
 | Gráficos no console | ✅ sem glitches; névoa correta | ✅ sem glitches; névoa correta |
-| Desempenho no console ([medições](#velocidade-no-console)) | ⚠️ ~21 fps na maior parte do gameplay; ~17–18 fps nas cenas mais pesadas | ⚠️ ~30 fps em cenas leves e médias; ~17–20 fps nas pesadas |
+| Desempenho no console ([medições](#velocidade-no-console)) | ⚠️ ~30 fps em cenas leves e médias; ~23–25 fps nas pesadas | ⚠️ ~30 fps em cenas leves e médias; ~22–25 fps nas pesadas |
 | Desempenho no celular (X360 Mobile) | ⚠️ 17–20 fps em combate no navio | ⚠️ 13–18 fps em Rodes (~700 modelos) |
 | Console Xbox 360 real | ✅ roda | ✅ roda (ver tela branca abaixo) |
 | Jogo inteiro do começo ao fim | ❌ não testado | ❌ não testado |
 
 ### Velocidade no console
 
-Medida num Xbox 360 real, pelas linhas `gow: times:` que o port grava a cada 5 segundos (308 medições em duas sessões,
-com os builds de 10 e 11/12/2026). O jogo tem o limite de 30 fps do Vita. Cada linha traz a mediana e, entre parênteses,
-a faixa em que ficam 80% das medições; "modelos" são os desenhos 3D por quadro.
+Medida num Xbox 360 real, pelas linhas `gow: times:` que o port grava a cada 5 segundos. O jogo tem o limite de 30 fps
+do Vita. Cada linha traz a mediana antes (builds de 10 e 11/12/2026, 308 medições) e no build de 13/12/2026 (1.433
+medições) e, entre parênteses, a faixa em que ficam 80% das medições desse build; "modelos" são os desenhos 3D por quadro.
 
 | Cena | God of War | God of War II |
 |---|---|---|
-| Leve (100–300 modelos: menus, salas pequenas) | 30,0 fps (28,9–30,2) | 30,0 fps (29,2–30,1) |
-| Média (300–600) | 21,0 fps (18,3–27,1) | 29,6 fps (23,6–30,0) |
-| Pesada (600–800) | 18,2 fps (14,3–20,1) | 19,8 fps (15,7–22,0) |
-| Muito pesada (800+) | 17,4 fps (15,4–18,2) | 16,9 fps (15,2–19,2) |
+| Leve (100–300 modelos: menus, salas pequenas) | 30,0 → 30,0 fps (29,9–30,1) | 30,0 → 30,0 fps (28,5–30,1) |
+| Média (300–600) | 21,0 → 30,0 fps (25,0–30,1) | 29,6 → 29,9 fps (23,8–30,1) |
+| Pesada (600–800) | 18,2 → 25,1 fps (22,9–30,0) | 19,8 → 24,7 fps (20,1–29,7) |
+| Muito pesada (800+) | 17,4 → 22,9 fps (21,6–24,6) | 16,9 → 22,1 fps (18,0–23,8) |
 
-Para comparar: em 1º/12/2026 o combate do God of War II rodava a 8–10 fps no console.
-
-**Desenho numa thread própria: testado no console e desligado.** O build de 12/12/2026 passou a traduzir os desenhos
-numa thread no terceiro núcleo. A sessão seguinte no console (241 medições) mostrou que as cenas pesadas ficaram mais
-lentas:
-
-| Cena (modelos) | God of War: antes → com a thread | God of War II: antes → com a thread |
-|---|---|---|
-| Leve (100–300) | 30,0 → 29,9 fps | 30,0 → 30,0 fps |
-| Média (300–600) | 21,0 → 20,9 fps | 29,6 → 25,2 fps |
-| Pesada (600–800) | 18,2 → 16,7 fps | 19,8 → 16,2 fps |
-| Muito pesada (800+) | 17,4 → 16,0 fps | 16,9 → 17,9 fps (só 2 medições) |
-
-Nesse núcleo, cada desenho levou cerca do dobro do tempo (21,6 → 46,6 ms por quadro nas cenas pesadas do God of War
-II). A causa provável é a divisão do núcleo com a thread de partículas. O desenho voltou à thread Render, como na
-primeira tabela. As sessões não passam pelas mesmas cenas, então diferenças pequenas não dizem muito. O build atual,
-com o desenho de volta no Render, ainda não foi medido no console.
+Para comparar: em 1º/12/2026 o combate do God of War II rodava a 8–10 fps no console. As sessões não passam pelas mesmas
+cenas, então diferenças pequenas não dizem muito. O build de 13/12 ainda prendia as cenas pesadas em 25 fps; a trava
+saiu depois, e essa versão ainda não foi medida no console.
 
 ### Mudanças no framerate
 
-- **Código do jogo reescrito para o processador do Xbox** (build de 13/12/2026, ainda sem medição no console). As funções
+- **Código do jogo reescrito para o processador do Xbox** (build de 13/12/2026). As funções
   recompiladas passavam todos os registradores pela memória a cada chamada, o que o Xenon paga com dezenas de ciclos
   por leitura. Agora os argumentos e resultados vão em registradores, as comparações viram comparações diretas e os
   salvamentos desnecessários na pilha saíram. Num arquivo grande do God of War II, de 358.618 para cerca de 126.000
@@ -79,7 +65,7 @@ com o desenho de volta no Render, ainda não foi medido no console.
   cada desenho; modelos desenhados pelos shaders do jogo pulam a preparação do caminho emulado.
   Com as duas mudanças, no X360 Mobile, na mesma cena: no God of War I o processo principal foi de 37–42 para ~25 ms
   por quadro e o desenho de 23–33 para 12–14 ms; no II, de ~45 para ~27 ms e de ~19 para ~14 ms. Lá os fps não mudam,
-  porque o celular passa a esperar pela GPU; no console, onde essa espera é zero, o ganho ainda precisa ser medido.
+  porque o celular passa a esperar pela GPU; no console, onde essa espera é zero, o ganho está na tabela acima.
 - **Menu do God of War II sem a parada ao abrir.** O primeiro desenho 3D lia do pendrive o pacote de shaders inteiro
   (3,8 s parado), e o primeiro texto, a fonte (~1 s). Os dois agora são lidos em segundo plano desde o início, em
   blocos grandes. Confirmado no console: os shaders ficam prontos em 0,9 s, sem parar o jogo.
@@ -88,8 +74,9 @@ com o desenho de volta no Render, ainda não foi medido no console.
 - **Locks do jogo mais baratos.** Travar e destravar sem disputa não acorda mais a fila nem consulta oito variáveis de
   thread (2 a 6% da thread principal, por volta de mil chamadas por quadro).
 - **Texturas e parâmetros.** Níveis de mip calculados dois canais por vez, parâmetros de shader copiados em bloco.
-- **Cenas pesadas presas em 25 fps**, com quadros regulares em vez de oscilar entre 20 e 30 (`no_pace_25.txt`
-  desliga). Um quadro longo isolado, como o de um menu abrindo, não prende mais o jogo em 25 fps.
+- **30 fps como alvo em todas as cenas**: a trava de 25 fps das cenas pesadas saiu.
+- **O desenho escolhe o núcleo mais rápido.** Nas cenas acima de 35 ms por quadro, o jogo mede o desenho na thread
+  Render e numa thread própria em outros núcleos, e fica com o que for mais rápido naquele console. Ainda sem medição.
 
 ### God of War
 
@@ -125,7 +112,7 @@ com o desenho de volta no Render, ainda não foi medido no console.
   de botão. A escolha fica em `language.txt` e passa para o `gow2.xex`.
 - **Controles como no PS2:** o port se apresenta ao jogo como um PS TV, que tem L2/R2/L3/R3 próprios e não usa os
   painéis de toque: LB defender, RB agarrar/interagir, LT magia, RT abrir baús, portas e mecanismos, LS + RS Fúria
-  dos Deuses. Os ícones dos menus aparecem como botões do Xbox. `handheld.txt` ao lado do XEX volta ao modo do Vita.
+  dos Deuses. No GoW II o RT também interage, como no GoW I. Os ícones dos menus aparecem como botões do Xbox. `handheld.txt` ao lado do XEX volta ao modo do Vita.
 - **Cutscenes mais fluidas e nítidas:** o MPEG é decodificado numa thread própria, alguns quadros à frente, e enviado
   à GPU já pronto (antes caía para ~18 fps no console). Durante os vídeos, a imagem é ampliada para a tela com filtro
   bicúbico e um leve realce de nitidez, em vez do bilinear.
@@ -135,6 +122,19 @@ com o desenho de volta no Render, ainda não foi medido no console.
 - **Queda do GoW II no console:** uma otimização de chamadas de função regravava valores antigos nos registradores
   depois de alguns saltos internos, e o interpretador de scripts lia um nome nulo. Agora ela vale só para chamadas
   normais; conferido com 1,7 bilhão de registradores verificados num build de teste no PC.
+- **Baús, altares de save e inimigos que não apareciam:** a análise do código cortava em dois algumas funções dos dois
+  jogos, e a segunda metade perdia o endereço de retorno. Com isso, objetos criados pela fase ficavam sem tipo: no GoW II
+  os baús e o altar não existiam, nem o aviso do botão. `tools/join_functions.py` junta essas funções antes de gerar o
+  código. No teste no PC, o baú abre, o altar grava e o save volta no altar; no GoW I, o jogo segue depois dos dois
+  ciclopes com bolas de ferro de Atenas até a área seguinte.
+- **Ícone da Fúria:** o desenho do medidor não recebe mais o botão B por cima.
+- **Botões dos quick time events:** A, B, X e Y aparecem animados (apertando, com um anel de pontos girando) sobre o
+  disco de pedra do jogo, e o B também gira. O "aperte sem parar" segue o ritmo do jogo, e as teclas L1, R1, L2 e R2
+  viram LB, RB, LT e RT também nas mensagens. O analógico e as setas continuam com o desenho do jogo.
+- **Magia do God of War I:** durante a Fúria de Poseidon a tela ficava alaranjada. O jogo troca a névoa por uma que
+  subtrai cor, e o port a somava; agora o cenário escurece e os raios o iluminam.
+- **Memória da GPU:** a reserva de texturas e malhas passou de 64 para 80 MiB. Ela enchia nas lutas e nas magias e
+  descartava centenas de itens de uma vez. Ainda sem medição no console.
 - **Glitches gráficos e névoa:** no console não aparecem mais. As piscadas que restam acontecem só no X360 Mobile.
 - **Desempenho:** sem frameskip, threads do jogo distribuídas nos três núcleos, memória do jogo
   numa janela linear, chamadas de função mais baratas e vértices copiados para a GPU 8 bytes por vez.
@@ -146,8 +146,8 @@ com o desenho de volta no Render, ainda não foi medido no console.
 
 ### Problemas conhecidos
 
-- **As cenas pesadas ainda não chegam a 30 fps.** Nelas a lógica do jogo (thread principal) leva 43–50 ms por quadro no
-  console, e 30 fps pedem 33 ms. Com o desenho numa thread própria, ela passa a ser o limite: é o próximo trabalho.
+- **As cenas pesadas ainda não chegam a 30 fps.** Acima de 600 modelos a thread Render leva 35–46 ms por
+  quadro no console, e 30 fps pedem 33 ms; a lógica do jogo (thread principal) leva 30–36 ms.
 - **Escada do GoW II (console):** a tela branca foi corrigida (o efeito de céu SkyboxBloom); logo depois o script da fase
   procura um objeto sem nome e o jogo caía. Agora a busca responde "não encontrado" e registra
   `gow: object lookup without a name` no log; falta confirmar no console e achar a causa.
@@ -179,9 +179,8 @@ God Of War Collection/
   language.txt     (criado pelo jogo) o idioma escolhido: en, pt-BR ou es
   handheld.txt     (opcional, vazio) controles do Vita (L/R e painéis de toque) em vez dos do PS TV / PS2
   movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
-  draw_thread.txt  (opcional) desenho numa thread própria, para experimentar: "3" dentro do arquivo usa o núcleo da
-                   Render (ainda não medido no console), "5" o das partículas (mais lento, ver "Velocidade no console")
-  no_pace_25.txt   (opcional, vazio) cenas pesadas sem o limite de 25 fps
+  draw_thread.txt  (opcional) fixa onde o desenho roda, em vez de o jogo escolher: "0" na thread Render, "1", "3" ou
+                   "5" numa thread própria nessa thread do processador
   old_cores.txt    (opcional, vazio) threads nos núcleos como antes, para comparar o desempenho
   no_lazy_memory.txt (opcional, vazio) volta a entregar de uma vez toda a memória que o jogo reserva
   frameskip.txt    (opcional, vazio) volta ao passo de tempo original do jogo, que pula quadros quando está lento
@@ -208,6 +207,15 @@ localmente a partir da sua cópia do God of War Collection do Vita (PCSA00126) e
 ```
 ../xsdk/          o SDK
 ../gow_recomp/    a recompilação do jogo: eboot/, libc/, libfios2/, gow1_linked/, gow2_linked/, img/
+```
+
+O C de cada jogo sai do `recomp.py` do Nativ, depois de juntar as funções que a análise cortou em dois (sem isso, os
+baús e os altares do GoW II não aparecem):
+
+```sh
+python3 tools/join_functions.py ../gow_recomp/gow2_linked/gow2.data.json ../gow_recomp/gow2_linked/gow2.joined.json
+python3 <nativ>/recompiler/recomp.py gow2.joined.json gow2.c --split 16 --module gow2
+python3 tools/namespace_module.py gow2_ ...     # o mesmo para o gow1
 ```
 
 ### 3. Compilar os dois XEX
