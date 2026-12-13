@@ -15,7 +15,7 @@ No console, os gráficos aparecem corretos, inclusive a névoa.
 
 | | Jogável (estimativa) | Situação |
 |---|---|---|
-| **God of War** | **~55%** | Menu da coleção, menus, cutscenes e gameplay funcionam; dá para jogar o navio do começo |
+| **God of War** | **~55%** | Menu da coleção, menus, cutscenes e gameplay funcionam; no console, jogado do navio até Atenas |
 | **God of War II** | **~35%** | Inicia pelo menu da coleção, cutscenes e gameplay da primeira fase (Rodes) funcionam |
 
 A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, não do código:
@@ -26,7 +26,7 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Menus do jogo (título, pausa, opções, Power-Up) | ✅ | ✅ (menos testado) |
 | Cutscenes (vídeos Bink) com cores corretas | ✅ | ✅ |
 | Cutscenes sem travar (vídeos convertidos para MPEG-1, `movies_x360/`) | ✅ | ✅ |
-| Gameplay | ✅ primeira fase testada | ✅ primeira fase testada |
+| Gameplay | ✅ testado do navio até Atenas | ✅ primeira fase testada |
 | Áudio (música, vozes, efeitos) | ✅ | ✅ |
 | Idioma: inglês, português do Brasil ou espanhol (tela de escolha ao iniciar) | ✅ | ✅ |
 | Salvar o progresso | ✅ o save feito no console carrega | ⚠️ altar, gravar e carregar funcionam no teste no PC; falta confirmar no console |
@@ -34,7 +34,7 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Gráficos no console | ✅ sem glitches; névoa correta | ✅ sem glitches; névoa correta |
 | Desempenho no console ([medições](#velocidade-no-console)) | ⚠️ ~30 fps em cenas leves e médias; ~23–25 fps nas pesadas | ⚠️ ~30 fps em cenas leves e médias; ~22–25 fps nas pesadas |
 | Desempenho no celular (X360 Mobile) | ⚠️ 17–20 fps em combate no navio | ⚠️ 13–18 fps em Rodes (~700 modelos) |
-| Console Xbox 360 real | ✅ roda | ✅ roda (ver tela branca abaixo) |
+| Console Xbox 360 real | ✅ roda | ✅ roda |
 | Jogo inteiro do começo ao fim | ❌ não testado | ❌ não testado |
 
 ### Velocidade no console
@@ -148,9 +148,6 @@ saiu depois, e essa versão ainda não foi medida no console.
 
 - **As cenas pesadas ainda não chegam a 30 fps.** Acima de 600 modelos a thread Render leva 35–46 ms por
   quadro no console, e 30 fps pedem 33 ms; a lógica do jogo (thread principal) leva 30–36 ms.
-- **Escada do GoW II (console):** a tela branca foi corrigida (o efeito de céu SkyboxBloom); logo depois o script da fase
-  procura um objeto sem nome e o jogo caía. Agora a busca responde "não encontrado" e registra
-  `gow: object lookup without a name` no log; falta confirmar no console e achar a causa.
 - Piscadas de alguns modelos só no X360 Mobile.
 - Mensagem `SndStreamBufferLocationTracker full` no log de áudio do GoW II.
 - **Datas dos saves:** vêm do relógio do Xbox. Com o relógio do console errado (sem bateria ele volta a 2005), os saves
