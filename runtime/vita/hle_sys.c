@@ -31,6 +31,7 @@ typedef struct {
 	char name[32];
 	int32_t count, max;   /* semaphore */
 	uint32_t bits;        /* event flag */
+	char by[16];          /* the thread that last set or signalled it */
 } Sync;
 
 #define MAX_SYNCS 256
@@ -63,6 +64,69 @@ static Sync *sync_new(bool is_flag, uint32_t name)
 			return s;
 		}
 	gow_vita_stop("out of semaphores/event flags");
+}
+
+/* whom the main thread waits for: its time blocked on each semaphore or event flag, by the thread that let it go on
+ * (under g_lock). Logged every ~5 s, to know what holds the frames back besides its own work */
+const char *gow_hle_thread_name(void);
+uint64_t gow_hle_now_us(void);
+static struct {
+	char name[32], by[16];
+	uint64_t us;
+	uint32_t n;
+} g_main_waits[12];
+
+static bool on_main(void)
+{
+	static __thread int t_main = -1;
+	if (t_main < 0)
+		t_main = !strcmp(gow_hle_thread_name(), "main");
+	return t_main > 0;
+}
+
+static void main_waited(const Sync *s, uint64_t since_us)
+{
+	uint64_t us = gow_hle_now_us() - since_us;
+	for (size_t i = 0; i < sizeof g_main_waits / sizeof g_main_waits[0]; ++i) {
+		if (g_main_waits[i].n && (strcmp(g_main_waits[i].name, s->name) || strcmp(g_main_waits[i].by, s->by)))
+			continue;
+		if (!g_main_waits[i].n) {
+			memcpy(g_main_waits[i].name, s->name, sizeof s->name);
+			memcpy(g_main_waits[i].by, s->by, sizeof s->by);
+		}
+		g_main_waits[i].us += us;
+		g_main_waits[i].n++;
+		return;
+	}
+}
+
+static void set_by(Sync *s)
+{
+	snprintf(s->by, sizeof s->by, "%s", gow_hle_thread_name());
+}
+
+/* once a frame, from Render */
+void gow_hle_log_main_waits(uint64_t now)
+{
+	static uint64_t said;
+	static uint32_t frames;
+	++frames;
+	if (now - said < 5000000u)
+		return;
+	char line[512];
+	int at = 0;
+	pthread_mutex_lock(&g_lock);
+	for (size_t i = 0; i < sizeof g_main_waits / sizeof g_main_waits[0] && g_main_waits[i].n; ++i)
+		if (g_main_waits[i].us / frames >= 100u && at < (int)sizeof line - 90)
+			at += snprintf(line + at, sizeof line - (size_t)at, " %s by %s %.1f ms (%.1f times)", g_main_waits[i].name,
+				g_main_waits[i].by[0] ? g_main_waits[i].by : "nobody", (double)g_main_waits[i].us / 1e3 / frames,
+				(double)g_main_waits[i].n / frames);
+	memset(g_main_waits, 0, sizeof g_main_waits);
+	pthread_mutex_unlock(&g_lock);
+	if (at && said)
+		xsdk_log_write("gow: main thread waits per frame:%s", line);
+	said = now;
+	frames = 0;
 }
 
 static Sync *sync_get(uint32_t uid, bool is_flag)
@@ -125,6 +189,7 @@ static void h_wait_sema(Cpu *c)
 	pthread_mutex_lock(&g_lock);
 	Sync *s = sync_get(A0, false);
 	uint32_t r = 0;
+	uint64_t since = s && s->count < need && on_main() ? gow_hle_now_us() : 0;
 	while (s && s->count < need) {
 		if (!wait_until(dl)) {
 			r = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
@@ -136,6 +201,8 @@ static void h_wait_sema(Cpu *c)
 		r = SCE_KERNEL_ERROR_UNKNOWN_UID;
 	else if (!r)
 		s->count -= need;
+	if (s && since)
+		main_waited(s, since);
 	pthread_mutex_unlock(&g_lock);
 	RET(r);
 }
@@ -145,6 +212,7 @@ static void h_signal_sema(Cpu *c)
 	pthread_mutex_lock(&g_lock);
 	Sync *s = sync_get(A0, false);
 	if (s) {
+		set_by(s);
 		s->count += (int32_t)A1;
 		if (s->max > 0 && s->count > s->max)
 			s->count = s->max;
@@ -181,6 +249,7 @@ static void h_set_evf(Cpu *c)
 	pthread_mutex_lock(&g_lock);
 	Sync *s = sync_get(A0, true);
 	if (s) {
+		set_by(s);
 		s->bits |= A1;
 		pthread_cond_broadcast(&g_changed);
 	}
@@ -207,6 +276,7 @@ static void h_wait_evf(Cpu *c)
 	pthread_mutex_lock(&g_lock);
 	Sync *s = sync_get(uid, true);
 	uint32_t r = 0;
+	uint64_t since = 0;
 	for (;;) {
 		if (!s) {
 			r = SCE_KERNEL_ERROR_UNKNOWN_UID;
@@ -215,12 +285,16 @@ static void h_wait_evf(Cpu *c)
 		bool hit = (mode & 1u) ? (s->bits & pattern) != 0 : (s->bits & pattern) == pattern;
 		if (hit)
 			break;
+		if (!since && on_main())
+			since = gow_hle_now_us();
 		if (!wait_until(dl)) {
 			r = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
 			break;
 		}
 		s = sync_get(uid, true);
 	}
+	if (s && since)
+		main_waited(s, since);
 	if (s && result)
 		WR32(result, s->bits);
 	if (s && !r) {

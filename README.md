@@ -52,19 +52,27 @@ a faixa em que ficam 80% das medições; "modelos" são os desenhos 3D por quadr
 
 Para comparar: em 1º/12/2026 o combate do God of War II rodava a 8–10 fps no console.
 
-**O build atual é mais novo que esta tabela.** As mudanças abaixo foram testadas no X360 Mobile, onde a imagem sai
-certa nos dois jogos, mas o framerate não subiu (o celular tem só dois núcleos rápidos). O ganho no console ainda será
-medido, e a tabela, atualizada.
+**Desenho numa thread própria: testado no console e desligado.** O build de 12/12/2026 passou a traduzir os desenhos
+numa thread no terceiro núcleo. A sessão seguinte no console (241 medições) mostrou que as cenas pesadas ficaram mais
+lentas:
+
+| Cena (modelos) | God of War: antes → com a thread | God of War II: antes → com a thread |
+|---|---|---|
+| Leve (100–300) | 30,0 → 29,9 fps | 30,0 → 30,0 fps |
+| Média (300–600) | 21,0 → 20,9 fps | 29,6 → 25,2 fps |
+| Pesada (600–800) | 18,2 → 16,7 fps | 19,8 → 16,2 fps |
+| Muito pesada (800+) | 17,4 → 16,0 fps | 16,9 → 17,9 fps (só 2 medições) |
+
+Nesse núcleo, cada desenho levou cerca do dobro do tempo (21,6 → 46,6 ms por quadro nas cenas pesadas do God of War
+II). A causa provável é a divisão do núcleo com a thread de partículas. O desenho voltou à thread Render, como na
+primeira tabela. As sessões não passam pelas mesmas cenas, então diferenças pequenas não dizem muito. O build atual,
+com o desenho de volta no Render, ainda não foi medido no console.
 
 ### Mudanças no framerate
 
-- **Desenho numa thread própria, no terceiro núcleo.** Nas cenas pesadas, a lógica do jogo leva 43–50 ms por quadro e a
-  thread Render, 41–52 ms; cerca de 22 ms desta são a tradução dos desenhos para a GPU. Essa parte agora roda ao lado
-  do jogo, como a GPU do Vita fazia: cada desenho entra numa fila com uma cópia do seu estado e dos seus parâmetros, e
-  a fila esvazia antes de o quadro ir para a tela. `no_draw_thread.txt` volta ao modo anterior, para comparar.
 - **Menu do God of War II sem a parada ao abrir.** O primeiro desenho 3D lia do pendrive o pacote de shaders inteiro
   (3,8 s parado), e o primeiro texto, a fonte (~1 s). Os dois agora são lidos em segundo plano desde o início, em
-  blocos grandes.
+  blocos grandes. Confirmado no console: os shaders ficam prontos em 0,9 s, sem parar o jogo.
 - **Log em segundo plano.** Cada linha era gravada no pendrive pela própria thread do jogo, o que custava alguns
   milissegundos justamente quando algo novo aparecia na cena.
 - **Locks do jogo mais baratos.** Travar e destravar sem disputa não acorda mais a fila nem consulta oito variáveis de
@@ -157,7 +165,8 @@ God Of War Collection/
   language.txt     (criado pelo jogo) o idioma escolhido: en, pt-BR ou es
   handheld.txt     (opcional, vazio) controles do Vita (L/R e painéis de toque) em vez dos do PS TV / PS2
   movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
-  no_draw_thread.txt (opcional, vazio) desenho na thread Render, como antes, para comparar o desempenho
+  draw_thread.txt  (opcional) desenho numa thread própria, para experimentar: "3" dentro do arquivo usa o núcleo da
+                   Render (ainda não medido no console), "5" o das partículas (mais lento, ver "Velocidade no console")
   no_pace_25.txt   (opcional, vazio) cenas pesadas sem o limite de 25 fps
   old_cores.txt    (opcional, vazio) threads nos núcleos como antes, para comparar o desempenho
   no_lazy_memory.txt (opcional, vazio) volta a entregar de uma vez toda a memória que o jogo reserva

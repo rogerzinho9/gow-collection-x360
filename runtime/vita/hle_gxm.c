@@ -407,8 +407,10 @@ static void h_ok(Cpu *c) { RET(GXM_OK); }
  *  - vertices, indices and textures: read from the game's memory, which a GXM game leaves alone until the GPU has
  *    drawn the scene (its notification, written by this thread in turn).
  * Every frame ends with the queue empty (sceGxmDisplayQueueAddEntry), before it's shown. Only one thread runs
- * gxm_soft.c at a time: a scene drawn the old way waits for the queue first. no_draw_thread.txt beside the XEX: all on
- * Render, as before. */
+ * gxm_soft.c at a time: a scene drawn the old way waits for the queue first.
+ * Off unless draw_thread.txt is beside the XEX, with the hardware thread to use (3 or 5) in it. On the console, on 5, the
+ * draw path took about twice as long (21.6 -> 46.6 ms a frame in God of War II's 600-800 mesh scenes, 19.8 -> 16.2
+ * fps): that core's other thread is the particles'. 3 is Render's own core: not measured yet. */
 typedef struct {
 	enum { DQ_BEGIN, DQ_DRAW, DQ_END } kind;
 	uint32_t a[4];     /* begin: depth key, load; draw: primitive, index type, indices, count; end: 2 x address, value */
@@ -419,6 +421,7 @@ typedef struct {
 enum { DQ_SIZE = 1024, DQ_SNAP_BYTES = 4 << 20 };
 static DrawCmd *g_dq;
 static int g_dq_on = -1;                       /* -1 not started, 0 off, 1 on */
+static unsigned g_dq_hw;                       /* the console's hardware thread for it */
 static bool g_scene_queued;
 static uint32_t g_dq_head, g_dq_tail;          /* commands queued and done (running counts) */
 static uint32_t g_snap, g_snap_head, g_snap_tail; /* uniform copies: guest memory, running byte counts */
@@ -467,8 +470,8 @@ static void *dq_main(void *arg)
 {
 	(void)arg;
 #if defined(__PPC__) || defined(__powerpc__)
-	/* the core of the particles (4) and the sound (5): under the sound, which must not wait */
-	xsdk_thread_move(5u);
+	xsdk_thread_move(g_dq_hw);
+	/* under the sound (5) and the files (3), which must not wait */
 	xsdk_thread_set_priority(XSDK_CURRENT_THREAD, -2, 0);
 #endif
 	uint32_t tail = 0;
@@ -538,12 +541,13 @@ static void dq_drain(void)
 static void dq_start(void)
 {
 	g_dq_on = 0;
-	FILE *f = fopen("no_draw_thread.txt", "rb");
-	if (f) {
-		fclose(f);
-		xsdk_log_write("vita: GXM: draws on the Render thread (no_draw_thread.txt)");
+	FILE *f = fopen("draw_thread.txt", "rb");
+	if (!f) {
+		xsdk_log_write("vita: GXM: draws on the Render thread");
 		return;
 	}
+	g_dq_hw = fgetc(f) == '5' ? 5u : 3u;
+	fclose(f);
 	g_dq = calloc(DQ_SIZE, sizeof *g_dq);
 	g_snap = gow_guest_alloc(DQ_SNAP_BYTES, 4096);
 	if (!g_dq || !g_snap || !gow_guest_host_ptr(g_snap, DQ_SNAP_BYTES)) {
@@ -558,8 +562,10 @@ static void dq_start(void)
 	if (pthread_create(&t, &at, dq_main, 0) == 0)
 		g_dq_on = 1;
 	pthread_attr_destroy(&at);
-	xsdk_log_write("vita: GXM: %s", g_dq_on ? "draws on a thread of their own (no_draw_thread.txt: on Render)" :
-		"the draw thread didn't start: draws on the Render thread");
+	if (g_dq_on)
+		xsdk_log_write("vita: GXM: draws on a thread of their own, hardware thread %u (draw_thread.txt)", g_dq_hw);
+	else
+		xsdk_log_write("vita: GXM: the draw thread didn't start: draws on the Render thread");
 }
 
 /* the next command's place, its state filled in; waits while the queue is full */
@@ -1015,6 +1021,10 @@ static void h_display_queue_add(Cpu *c)
 	static uint64_t last_us;
 	uint64_t us = gow_hle_now_us();
 	static uint64_t last_shown;
+	{
+		extern void gow_hle_log_main_waits(uint64_t now_us);
+		gow_hle_log_main_waits(us);
+	}
 	if (shown == 1 || (shown % 60u) == 0 || us - last_us > 5000000u) {
 		uint64_t frames = shown - last_shown ? shown - last_shown : 1u;
 		xsdk_log_write("vita: GXM: frame %u (%u draws so far, %.1f fps, raster %.1f ms/frame, %u skipped, heap %u KiB)",
