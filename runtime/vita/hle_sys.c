@@ -785,7 +785,9 @@ static uint32_t frame_period_us(uint32_t n, uint64_t now)
 		 * going in and out every few seconds */
 		static uint64_t since;
 		float ms = (float)(now - last_end) * 0.001f;
-		avg_ms += ((ms > 150.f ? 150.f : ms) - avg_ms) * 0.05f;
+		/* (a lone long frame, a menu opening or something loading, counts as 50 ms: counted whole, a few of them held
+		 * God of War II's menu at 25 fps for seconds, its own work 15 ms a frame) */
+		avg_ms += ((ms > 50.f ? 50.f : ms) - avg_ms) * 0.05f;
 		bool was = capped;
 		capped = capped ? avg_ms > 28.f || now - since < 3000000u : avg_ms > 36.f;
 		if (capped && !was)

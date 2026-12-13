@@ -19,6 +19,7 @@ const uint32_t xsdk_sbrk_max_bytes = 80u << 20;
 #include "../memory/guest_memory.h"
 #include "../memory/host_pages.h"
 #include "../runtime/vita/vita_runtime.h"
+#include "../runtime/vita/gxm_soft.h"
 
 /* Etapa 3: the collection's menu (eboot.bin) with libc and libfios2, recompiled and linked into the XEX; their
  * images (eboot.img, libc.img, libfios2.img) and System.psarc sit beside the .xex. */
@@ -136,6 +137,7 @@ static void *menu_thread(void *arg)
 		return 0;
 	}
 	gow_vita_load_exec_hook = relaunch;
+	gxm_soft_preload();
 	const char *const images[] = {program_images[game], "libc.img", "libfios2.img"};
 	for (unsigned i = 0; i < 3; ++i) {
 		if (!gow_vita_load_image(images[i])) {
@@ -155,6 +157,8 @@ static void *menu_thread(void *arg)
 int main(void)
 {
 	xsdk_log_write("gow: Xbox 360 port bootstrap started");
+	/* each line held the thread that logged it for milliseconds (the USB stick), several as a scene first shows */
+	xsdk_log_set_async(true);
 	const GowGameProfile *game = 0;
 #if defined(GOW_ACTIVE_GAME_GOW2)
 	game = gow2_profile();

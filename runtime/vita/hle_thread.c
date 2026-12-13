@@ -53,6 +53,7 @@ typedef struct {
 	 * first (the Vita's kernel does), so no thread that comes later takes it in between */
 	uint32_t q_id[32], q_n[32];
 	uint32_t q_head, q_len;
+	uint32_t sleepers;    /* mutexes: threads asleep on cond (under g_mx) */
 	bool delete_on_exit;  /* thread: deleted (or ExitDeleteThread): its stack goes back when it ends */
 } Obj;
 
@@ -126,15 +127,25 @@ static void guest_name(uint32_t address, char *out, size_t size)
  * waiters sleeping on the object's condition. Bink unlocks mutexes its thread doesn't own; glibc refused that, but
  * the Xbox 360's pthreads let it through and left the mutex held for good (the intro movie froze). */
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
-static __thread uint32_t t_mutex_id;
+/* what a lock reads of its thread, in one variable: each __thread variable is a call on this toolchain (an emulated
+ * TLS lookup), and a lock and unlock made eight, ~1000 times a frame on the main thread in fights */
+typedef struct {
+	uint32_t id; /* mutex_self's */
+	int held;    /* locks (lightweight and kernel mutexes) this thread owns */
+	bool fios;   /* one of FIOS's threads (they take turns: see the Vita's scheduling, below) */
+} MxThread;
+static __thread MxThread t_mx;
+#define t_held t_mx.held
+#define t_fios t_mx.fios
 static uint32_t g_next_mutex_id;
 
-static uint32_t mutex_self(void)
+static uint32_t mutex_self_of(MxThread *t)
 {
-	if (!t_mutex_id)
-		t_mutex_id = __atomic_add_fetch(&g_next_mutex_id, 1u, __ATOMIC_RELAXED);
-	return t_mutex_id;
+	if (!t->id)
+		t->id = __atomic_add_fetch(&g_next_mutex_id, 1u, __ATOMIC_RELAXED);
+	return t->id;
 }
+static uint32_t mutex_self(void) { return mutex_self_of(&t_mx); }
 
 static void mx_init(Obj *o, uint32_t count)
 {
@@ -144,8 +155,6 @@ static void mx_init(Obj *o, uint32_t count)
 	o->q_head = o->q_len = 0;
 }
 
-static __thread int t_held; /* locks (lightweight and kernel mutexes) this thread owns */
-static __thread bool t_fios; /* one of FIOS's threads (they take turns: see the Vita's scheduling, below) */
 /* diagnostics: each thread's last lock operations (op, work area, the import call they were at), dumped with the
  * mutexes held when the game stops drawing */
 static struct {
@@ -154,9 +163,8 @@ static struct {
 	uint64_t k;
 } g_lockhist[32][24];
 static uint32_t g_lockhist_n[32];
-static void lock_note(char op, uint32_t work)
+static void lock_note_of(uint32_t me, char op, uint32_t work)
 {
-	uint32_t me = mutex_self();
 	if (me >= 32u)
 		return;
 	uint32_t i = g_lockhist_n[me]++ % 24u;
@@ -164,6 +172,7 @@ static void lock_note(char op, uint32_t work)
 	g_lockhist[me][i].work = work;
 	g_lockhist[me][i].k = gow_vita_import_calls();
 }
+static void lock_note(char op, uint32_t work) { lock_note_of(mutex_self(), op, work); }
 static void gow_hle_block_begin_from(uint32_t prefer, void *from);
 #define gow_hle_block_begin_for(p) gow_hle_block_begin_from((p), __builtin_return_address(0))
 
@@ -188,17 +197,18 @@ static void mx_dequeue(Obj *o, uint32_t me)
 /* o let go by the current thread: handed to the first thread waiting when the current thread isn't one of FIOS's (on
  * the Vita it runs on another core: its unlock gives the lock to the waiting thread), else free, for whoever has the
  * turn (on the Vita's one core the running thread may take it again before the waiting one runs) */
-static void mx_release_locked(Obj *o)
+static void mx_release_locked(Obj *o, const MxThread *t)
 {
 	o->mowner = 0;
 	o->mcount = 0;
-	if (o->q_len && !t_fios) {
+	if (o->q_len && !t->fios) {
 		o->mowner = o->q_id[o->q_head];
 		o->mcount = o->q_n[o->q_head];
 		o->q_head = (o->q_head + 1u) % 32u;
 		o->q_len--;
 	}
-	pthread_cond_broadcast(&o->cond);
+	if (o->sleepers)
+		pthread_cond_broadcast(&o->cond);
 }
 
 /* a lock held by another thread is waited for, in o's queue; the owner locks again (recursion). The two ways a lock
@@ -206,6 +216,14 @@ static void mx_release_locked(Obj *o)
  * SceFiosScheduler and waited for the SceFiosChunk the main thread held; let go free, SceFiosCallback, which had the
  * turn, took SceFiosChunk and then waited for SceFiosScheduler. Handed over always, SceFiosIO let SceFiosChunk go to
  * SceFiosCallback, took SceFiosScheduler and wanted SceFiosChunk back. */
+/* asleep on o's condition until it's let go (or the deadline): counted, so an unlock with no one asleep wakes no one */
+static int mx_sleep(Obj *o, const struct timespec *deadline)
+{
+	o->sleepers++;
+	int r = deadline ? pthread_cond_timedwait(&o->cond, &g_mx, deadline) : pthread_cond_wait(&o->cond, &g_mx);
+	o->sleepers--;
+	return r;
+}
 static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline);
 static void mx_lock(Obj *o, uint32_t n) { mx_lock_until(o, n, 0); }
 
@@ -214,14 +232,15 @@ static void mx_lock(Obj *o, uint32_t n) { mx_lock_until(o, n, 0); }
  * SceFiosIO and SceFiosCallback waited for each other (the boot's deadlock) */
 static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 {
-	uint32_t me = mutex_self();
+	MxThread *t = &t_mx; /* (looked up once) */
+	uint32_t me = mutex_self_of(t);
 	pthread_mutex_lock(&g_mx);
 	/* a thread not of FIOS's (another core on the Vita) takes a free lock only if no one waits for it: it waited behind
 	 * them (it took SceFiosChunk ahead of the FIOS thread waiting for it and, letting it go, handed it to that thread,
 	 * which then waited for the SceFiosScheduler the next one held) */
-	bool busy = (o->mcount && o->mowner != me) || (!o->mcount && !t_fios && o->q_len);
+	bool busy = (o->mcount && o->mowner != me) || (!o->mcount && !t->fios && o->q_len);
 	if (busy) {
-		lock_note('w', o->work);
+		lock_note_of(me, 'w', o->work);
 		bool queued = o->q_len < 32u;
 		if (queued) {
 			uint32_t at = (o->q_head + o->q_len++) % 32u;
@@ -235,27 +254,27 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 		bool have_turn = false, timed_out = false;
 		for (;;) {
 			if (o->mowner == me) {
-				t_held++; /* handed over, with its count */
+				t->held++; /* handed over, with its count */
 				break;
 			}
-			if (!o->mcount && !t_fios) {
+			if (!o->mcount && !t->fios) {
 				/* free, and no FIOS turn: taken at the queue's head (or with no queue) */
 				if (!queued || (o->q_len && o->q_id[o->q_head] == me)) {
 					if (queued)
 						mx_dequeue(o, me);
 					o->mowner = me;
 					o->mcount = n;
-					t_held++;
+					t->held++;
 					break;
 				}
-				if (deadline && pthread_cond_timedwait(&o->cond, &g_mx, deadline) == ETIMEDOUT && o->mowner != me) {
+				if (deadline && mx_sleep(o, deadline) == ETIMEDOUT && o->mowner != me) {
 					if (queued)
 						mx_dequeue(o, me);
 					timed_out = true;
 					break;
 				}
 				if (!deadline)
-					pthread_cond_wait(&o->cond, &g_mx);
+					mx_sleep(o, 0);
 				continue;
 			}
 			if (!o->mcount) {
@@ -271,7 +290,7 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 					mx_dequeue(o, me);
 				o->mowner = me;
 				o->mcount = n;
-				t_held++;
+				t->held++;
 				break;
 			}
 			if (have_turn) {
@@ -284,14 +303,14 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 				continue;
 			}
 			if (deadline) {
-				if (pthread_cond_timedwait(&o->cond, &g_mx, deadline) == ETIMEDOUT && o->mowner != me && o->mcount) {
+				if (mx_sleep(o, deadline) == ETIMEDOUT && o->mowner != me && o->mcount) {
 					if (queued)
 						mx_dequeue(o, me);
 					timed_out = true;
 					break;
 				}
 			} else {
-				pthread_cond_wait(&o->cond, &g_mx);
+				mx_sleep(o, 0);
 			}
 		}
 		if (!have_turn) {
@@ -300,37 +319,38 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 			pthread_mutex_lock(&g_mx);
 		}
 		if (timed_out) {
-			lock_note('x', o->work);
+			lock_note_of(me, 'x', o->work);
 			/* (handed over while the turn was being taken back: kept) */
 			if (o->mowner != me) {
 				pthread_mutex_unlock(&g_mx);
 				return false;
 			}
-			t_held++;
+			t->held++;
 		}
 	} else {
 		if (!o->mcount)
-			t_held++;
+			t->held++;
 		o->mowner = me;
 		o->mcount += n;
 	}
-	lock_note('L', o->work);
+	lock_note_of(me, 'L', o->work);
 	pthread_mutex_unlock(&g_mx);
 	return true;
 }
 
 static bool mx_trylock(Obj *o, uint32_t n)
 {
-	uint32_t me = mutex_self();
+	MxThread *t = &t_mx; /* (looked up once) */
+	uint32_t me = mutex_self_of(t);
 	pthread_mutex_lock(&g_mx);
-	bool ok = (!o->mcount && (t_fios || !o->q_len)) || (o->mcount && o->mowner == me);
+	bool ok = (!o->mcount && (t->fios || !o->q_len)) || (o->mcount && o->mowner == me);
 	if (ok) {
 		if (!o->mcount)
-			t_held++;
+			t->held++;
 		o->mowner = me;
 		o->mcount += n;
 	}
-	lock_note(ok ? 'T' : 't', o->work);
+	lock_note_of(me, ok ? 'T' : 't', o->work);
 	pthread_mutex_unlock(&g_mx);
 	return ok;
 }
@@ -338,16 +358,17 @@ static bool mx_trylock(Obj *o, uint32_t n)
 /* false: not the owner, or more unlocks than locks */
 static bool mx_unlock(Obj *o, uint32_t n)
 {
-	uint32_t me = mutex_self();
+	MxThread *t = &t_mx; /* (looked up once) */
+	uint32_t me = mutex_self_of(t);
 	pthread_mutex_lock(&g_mx);
 	bool ok = o->mcount >= n && o->mowner == me;
 	if (ok) {
 		o->mcount -= n;
 		if (!o->mcount) {
-			t_held--;
-			mx_release_locked(o);
+			t->held--;
+			mx_release_locked(o, t);
 		}
-		lock_note('U', o->work);
+		lock_note_of(me, 'U', o->work);
 	}
 	pthread_mutex_unlock(&g_mx);
 	return ok;
@@ -597,7 +618,7 @@ static void h_wait_lwcond(Cpu *c)
 	if (m->mowner == me && m->mcount)
 		t_held--;
 	lock_note('C', m->work);
-	mx_release_locked(m);
+	mx_release_locked(m, &t_mx);
 	int r = 0;
 	if (A1) {
 		uint32_t us = RD32(A1);

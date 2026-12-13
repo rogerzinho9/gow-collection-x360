@@ -1167,6 +1167,7 @@ bool gow_vita_load_image(const char *path)
 		xsdk_log_write("vita: can't open image %s", path);
 		return false;
 	}
+	setvbuf(f, 0, _IOFBF, 64u << 10); /* (stdio's own buffer is a trip to the USB stick every KB or so) */
 	char magic[4];
 	uint32_t count;
 	if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "VRIM", 4) || !read_u32(f, &count)) {

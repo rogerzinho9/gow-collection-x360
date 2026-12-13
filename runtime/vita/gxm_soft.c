@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
+#if defined(__PPC__) || defined(__powerpc__)
+#include "xsdk/thread.h"
+#endif
 #include <stdlib.h>
 
 #include "vita_runtime.h"
@@ -1015,8 +1018,9 @@ bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *
 		if (fast_state == 1)
 			return decode_fast(tex, palette, rgba) || (decode_slow(tex, palette, rgba), true);
 		if (decode_fast(tex, palette, rgba)) {
-			/* only small ones are checked: texel() on a 512x512 one stalled ~250 ms as a level began */
-			if (w * h > 128u * 128u)
+			/* only small ones are checked: texel() on a 512x512 one stalled ~250 ms as a level began, and on the
+			 * 128x128 ones ~10 ms each as God of War II's menu opened */
+			if (w * h > 64u * 64u)
 				return true;
 			uint32_t bad = 0, at = 0;
 			for (uint32_t y = 0; y < h; ++y)
@@ -1057,7 +1061,8 @@ static struct {
 #else
 #define SEP_CHAR '/'
 #endif
-static void pack_load(void)
+static pthread_mutex_t g_pack_lock = PTHREAD_MUTEX_INITIALIZER; /* the preload thread's and the Render thread's */
+static void pack_load_locked(void)
 {
 	const char *program = gow_vita_program();
 	if (g_pack.loaded && !strcmp(g_pack.program, program))
@@ -1080,6 +1085,7 @@ static void pack_load(void)
 	xsdk_log_write("vita: font: %s%s", name, f ? "" : " (none)");
 	if (!f)
 		return;
+	setvbuf(f, 0, _IOFBF, 64u << 10); /* (4 MB: newlib's own buffer is a trip to the USB stick every KB or so) */
 	uint8_t head[20];
 	if (fread(head, 1, sizeof head, f) == sizeof head && !memcmp(head, "XTEX", 4)) {
 		uint32_t w = head[4] | head[5] << 8 | head[6] << 16 | (uint32_t)head[7] << 24;
@@ -1130,6 +1136,45 @@ static void pack_load(void)
 		}
 	}
 	fclose(f);
+}
+
+static void pack_load(void)
+{
+	pthread_mutex_lock(&g_pack_lock);
+	pack_load_locked();
+	pthread_mutex_unlock(&g_pack_lock);
+}
+
+/* the font and the game's shaders read on a thread of their own from the program's start: read by the Render thread as
+ * they were first drawn, they froze the game ~1 s at its first text and ~3.8 s at its first 3D scene (the console, from
+ * a USB stick). A first text before the font is in waits for what is left of it; shaders come one by one from the file
+ * until the pack is in. */
+static void *preload_main(void *arg)
+{
+	(void)arg;
+#if defined(__PPC__) || defined(__powerpc__)
+	xsdk_thread_move(3u); /* (it starts where it was made, on the main thread's; 3 is the file threads' own) */
+#endif
+	pack_load();
+#ifdef GOW_GPU
+	char path[320];
+	if (strcmp(gow_vita_program(), "eboot") && gow_hle_app0_path("shaders_x360.pack", path, sizeof path) &&
+		gxm_gpu_shader_pack_open(path))
+		gxm_gpu_shader_pack_fill(path);
+#endif
+	return 0;
+}
+
+void gxm_soft_preload(void)
+{
+	pthread_attr_t at;
+	pthread_t t;
+	pthread_attr_init(&at);
+	pthread_attr_setstacksize(&at, 128u * 1024u);
+	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&t, &at, preload_main, 0) != 0)
+		xsdk_log_write("vita: preload: no thread: the font and the shaders are read as they're drawn");
+	pthread_attr_destroy(&at);
 }
 
 bool gxm_soft_texture_pack(const uint32_t tex[4], const uint32_t **rgba, uint32_t *w, uint32_t *h)

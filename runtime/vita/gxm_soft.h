@@ -33,6 +33,8 @@ typedef struct {
 } GxmSoftState;
 
 void gxm_soft_init(GxmSoftState *s);
+/* starts reading the font and the game's shaders, in the background; once the program is selected */
+void gxm_soft_preload(void);
 /* sceGxmBeginScene: the depth buffer of the scene's depth surface (key: its data address; 0 none), cleared to
  * background unless the surface loads what the last scene left (force load) */
 void gxm_soft_begin_depth(GxmSoftState *s, uint32_t key, bool load, float background);

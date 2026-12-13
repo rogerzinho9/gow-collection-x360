@@ -146,6 +146,8 @@ void gxm_gpu_draw_mesh(const GxmGpuMesh *mesh);
 typedef struct GxmGpuShader GxmGpuShader;
 /* the pack at path (once; false: none, the game's draws keep the emulated shaders) */
 bool gxm_gpu_shader_pack_open(const char *path);
+/* reads the whole pack into memory (the preload thread, gxm_soft_preload); until it's done shaders come from the file */
+void gxm_gpu_shader_pack_fill(const char *path);
 /* the program whose .gxp's FNV-1a 64 is hash; NULL when the pack hasn't it (or its container didn't load) */
 const GxmGpuShader *gxm_gpu_shader(uint64_t hash);
 /* its uniform block's registers (the default uniform buffer's words, 4 a register), 0 none */

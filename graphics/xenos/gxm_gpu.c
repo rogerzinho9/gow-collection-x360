@@ -1,6 +1,8 @@
 #include "gxm_gpu.h"
 
+#include <fcntl.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -589,18 +591,21 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 		st_up += now_ns() - u0;
 	}
 	for (uint32_t level = 1, lw = w, lh = h; level < nt.levels; ++level) {
-		/* each level a 2x2 box of the one above, in place (each written texel lies before those still to read) */
+		/* each level a 2x2 box of the one above, in place (each written texel lies before those still to read); two
+		 * channels at a time, 16 bits each (levels are only made for powers of two: a side is 1 or even) */
 		uint32_t nw = lw > 1u ? lw / 2u : 1u, nh = lh > 1u ? lh / 2u : 1u;
-		for (uint32_t y = 0; y < nh; ++y)
-			for (uint32_t x = 0; x < nw; ++x) {
-				uint32_t x0 = x * 2u < lw ? x * 2u : lw - 1u, x1 = x * 2u + 1u < lw ? x * 2u + 1u : x0;
-				uint32_t y0 = y * 2u < lh ? y * 2u : lh - 1u, y1 = y * 2u + 1u < lh ? y * 2u + 1u : y0;
-				uint32_t a = g_upload[y0 * lw + x0], b = g_upload[y0 * lw + x1], c = g_upload[y1 * lw + x0],
-					d = g_upload[y1 * lw + x1], o = 0;
-				for (int sh = 0; sh < 32; sh += 8)
-					o |= (((a >> sh & 255u) + (b >> sh & 255u) + (c >> sh & 255u) + (d >> sh & 255u) + 2u) / 4u) << sh;
-				g_upload[y * nw + x] = o;
+		uint32_t right = lw > 1u ? 1u : 0u, down = lh > 1u ? lw : 0u;
+		uint32_t *out = g_upload;
+		for (uint32_t y = 0; y < nh; ++y) {
+			const uint32_t *in = g_upload + (size_t)y * 2u * lw;
+			for (uint32_t x = 0; x < nw; ++x, in += 2) {
+				uint32_t a = in[0], b = in[right], c = in[down], d = in[down + right];
+				const uint32_t m = 0x00FF00FFu;
+				uint32_t lo = (a & m) + (b & m) + (c & m) + (d & m) + 0x00020002u;
+				uint32_t hi = (a >> 8 & m) + (b >> 8 & m) + (c >> 8 & m) + (d >> 8 & m) + 0x00020002u;
+				*out++ = (lo >> 2 & m) | (hi >> 2 & m) << 8;
 			}
+		}
 		lw = nw;
 		lh = nh;
 		uint64_t u0 = now_ns();
@@ -2135,7 +2140,8 @@ typedef struct {
 } PackEntry;
 static FILE *g_pack;
 static PackEntry *g_pack_index;
-static uint8_t *g_pack_mem; /* the whole pack, read once at the start */
+static uint8_t *g_pack_mem; /* the whole pack, read once in the background (gxm_gpu_shader_pack_fill) */
+static pthread_mutex_t g_pack_lock = PTHREAD_MUTEX_INITIALIZER; /* opening it */
 static uint32_t g_pack_mem_size;
 static uint32_t g_pack_count;
 
@@ -2171,7 +2177,7 @@ static float lef_at(const uint8_t *p)
 	return f;
 }
 
-bool gxm_gpu_shader_pack_open(const char *path)
+static bool pack_open_locked(const char *path)
 {
 	if (g_pack)
 		return true;
@@ -2201,23 +2207,53 @@ bool gxm_gpu_shader_pack_open(const char *path)
 	g_pack = f;
 	g_pack_index = ix;
 	g_pack_count = n;
+	xsdk_log_write("gow: GPU: the game's shaders: %u in %s", (unsigned)n, path);
+	return true;
+}
+
+bool gxm_gpu_shader_pack_open(const char *path)
+{
+	pthread_mutex_lock(&g_pack_lock);
+	bool ok = pack_open_locked(path);
+	pthread_mutex_unlock(&g_pack_lock);
+	return ok;
+}
+
+void gxm_gpu_shader_pack_fill(const char *path)
+{
+	if (g_pack_mem)
+		return;
 	/* the whole pack in memory: a shader first drawn mid-game was read from the USB stick then (a seek and a read on
 	 * the Render thread, the GPU's lock held), and the frame stalled for it (the hitches when a new enemy or effect
-	 * first showed up) */
+	 * first showed up). In the background, 128 KB a read: the game's own reads get their turn, and stdio's
+	 * small buffer (a trip to the USB stick for each) isn't in the way; read at the first 3D draw it froze the game ~3.8 s as God of War II's menu opened */
 	uint64_t t0 = now_ns();
-	if (fseek(f, 0, SEEK_END) == 0) {
-		long size = ftell(f);
-		uint8_t *mem = size > 0 && size < (64l << 20) ? malloc((size_t)size) : 0;
-		if (mem && fseek(f, 0, SEEK_SET) == 0 && fread(mem, 1, (size_t)size, f) == (size_t)size) {
-			g_pack_mem = mem;
+	int f = open(path, O_RDONLY);
+	if (f < 0)
+		return;
+	bool ok = false;
+	off_t size = lseek(f, 0, SEEK_END);
+	if (size > 0 && size < (64l << 20) && lseek(f, 0, SEEK_SET) == 0) {
+		uint8_t *mem = malloc((size_t)size);
+		size_t got = 0;
+		while (mem && got < (size_t)size) {
+			size_t left = (size_t)size - got;
+			ssize_t n = read(f, mem + got, left > 131072u ? 131072u : left);
+			if (n <= 0)
+				break;
+			got += (size_t)n;
+		}
+		ok = mem && got == (size_t)size;
+		if (ok) {
 			g_pack_mem_size = (uint32_t)size;
+			__atomic_store_n(&g_pack_mem, mem, __ATOMIC_RELEASE);
 		} else {
 			free(mem);
 		}
 	}
-	xsdk_log_write("gow: GPU: the game's shaders: %u in %s%s (%.0f ms)", (unsigned)n, path,
-		g_pack_mem ? ", all in memory" : "", (double)(now_ns() - t0) / 1e6);
-	return true;
+	close(f);
+	xsdk_log_write("gow: GPU: the game's shaders %s (%.0f ms, in the background)",
+		ok ? "all in memory" : "not in memory: read from the file one by one", (double)(now_ns() - t0) / 1e6);
 }
 
 static bool native_load(GxmGpuShader *s)
@@ -2236,12 +2272,13 @@ static bool native_load(GxmGpuShader *s)
 	uint8_t *b = malloc((size + 3u) & ~3u);
 	if (!b)
 		return false;
-	if (g_pack_mem) {
+	const uint8_t *mem = __atomic_load_n(&g_pack_mem, __ATOMIC_ACQUIRE);
+	if (mem) {
 		if (size < 12u || g_pack_index[lo].off > g_pack_mem_size || size > g_pack_mem_size - g_pack_index[lo].off) {
 			free(b);
 			return false;
 		}
-		memcpy(b, g_pack_mem + g_pack_index[lo].off, size);
+		memcpy(b, mem + g_pack_index[lo].off, size);
 	} else if (fseek(g_pack, (long)g_pack_index[lo].off, SEEK_SET) != 0 || fread(b, 1, size, g_pack) != size || size < 12u) {
 		free(b);
 		return false;

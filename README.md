@@ -28,14 +28,50 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Cutscenes sem travar (vídeos convertidos para MPEG-1, `movies_x360/`) | ✅ | ✅ |
 | Gameplay | ✅ primeira fase testada | ✅ primeira fase testada |
 | Áudio (música, vozes, efeitos) | ✅ | ✅ |
-| Idioma: inglês ou português do Brasil (tela de escolha ao iniciar) | ✅ | ✅ |
+| Idioma: inglês, português do Brasil ou espanhol (tela de escolha ao iniciar) | ✅ | ✅ |
 | Salvar o progresso | ❓ não testado | ❌ ainda não funciona |
 | Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
 | Gráficos no console | ✅ sem glitches; névoa correta | ✅ sem glitches; névoa correta |
-| Desempenho no console | ❓ gameplay ainda não medido | ⚠️ 17–19 fps no começo de Rodes; 10–13 fps em cenas com 700–800+ modelos |
-| Desempenho no celular (X360 Mobile) | ⚠️ 14–19 fps em combate no navio | ⚠️ 14–18 fps em Rodes (~700 modelos) |
+| Desempenho no console ([medições](#velocidade-no-console)) | ⚠️ ~21 fps na maior parte do gameplay; ~17–18 fps nas cenas mais pesadas | ⚠️ ~30 fps em cenas leves e médias; ~17–20 fps nas pesadas |
+| Desempenho no celular (X360 Mobile) | ⚠️ 17–20 fps em combate no navio | ⚠️ 13–18 fps em Rodes (~700 modelos) |
 | Console Xbox 360 real | ✅ roda | ✅ roda (ver tela branca abaixo) |
 | Jogo inteiro do começo ao fim | ❌ não testado | ❌ não testado |
+
+### Velocidade no console
+
+Medida num Xbox 360 real, pelas linhas `gow: times:` que o port grava a cada 5 segundos (308 medições em duas sessões,
+com os builds de 10 e 11/12/2026). O jogo tem o limite de 30 fps do Vita. Cada linha traz a mediana e, entre parênteses,
+a faixa em que ficam 80% das medições; "modelos" são os desenhos 3D por quadro.
+
+| Cena | God of War | God of War II |
+|---|---|---|
+| Leve (100–300 modelos: menus, salas pequenas) | 30,0 fps (28,9–30,2) | 30,0 fps (29,2–30,1) |
+| Média (300–600) | 21,0 fps (18,3–27,1) | 29,6 fps (23,6–30,0) |
+| Pesada (600–800) | 18,2 fps (14,3–20,1) | 19,8 fps (15,7–22,0) |
+| Muito pesada (800+) | 17,4 fps (15,4–18,2) | 16,9 fps (15,2–19,2) |
+
+Para comparar: em 1º/12/2026 o combate do God of War II rodava a 8–10 fps no console.
+
+**O build atual é mais novo que esta tabela.** As mudanças abaixo foram testadas no X360 Mobile, onde a imagem sai
+certa nos dois jogos, mas o framerate não subiu (o celular tem só dois núcleos rápidos). O ganho no console ainda será
+medido, e a tabela, atualizada.
+
+### Mudanças no framerate
+
+- **Desenho numa thread própria, no terceiro núcleo.** Nas cenas pesadas, a lógica do jogo leva 43–50 ms por quadro e a
+  thread Render, 41–52 ms; cerca de 22 ms desta são a tradução dos desenhos para a GPU. Essa parte agora roda ao lado
+  do jogo, como a GPU do Vita fazia: cada desenho entra numa fila com uma cópia do seu estado e dos seus parâmetros, e
+  a fila esvazia antes de o quadro ir para a tela. `no_draw_thread.txt` volta ao modo anterior, para comparar.
+- **Menu do God of War II sem a parada ao abrir.** O primeiro desenho 3D lia do pendrive o pacote de shaders inteiro
+  (3,8 s parado), e o primeiro texto, a fonte (~1 s). Os dois agora são lidos em segundo plano desde o início, em
+  blocos grandes.
+- **Log em segundo plano.** Cada linha era gravada no pendrive pela própria thread do jogo, o que custava alguns
+  milissegundos justamente quando algo novo aparecia na cena.
+- **Locks do jogo mais baratos.** Travar e destravar sem disputa não acorda mais a fila nem consulta oito variáveis de
+  thread (2 a 6% da thread principal, por volta de mil chamadas por quadro).
+- **Texturas e parâmetros.** Níveis de mip calculados dois canais por vez, parâmetros de shader copiados em bloco.
+- **Cenas pesadas presas em 25 fps**, com quadros regulares em vez de oscilar entre 20 e 30 (`no_pace_25.txt`
+  desliga). Um quadro longo isolado, como o de um menu abrindo, não prende mais o jogo em 25 fps.
 
 ### God of War
 
@@ -78,7 +114,7 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
   depois de alguns saltos internos, e o interpretador de scripts lia um nome nulo. Agora ela vale só para chamadas
   normais; conferido com 1,7 bilhão de registradores verificados num build de teste no PC.
 - **Glitches gráficos e névoa:** no console não aparecem mais. As piscadas que restam acontecem só no X360 Mobile.
-- **Desempenho:** sem frameskip (passo fixo de 30 fps), threads do jogo distribuídas nos três núcleos, memória do jogo
+- **Desempenho:** sem frameskip, threads do jogo distribuídas nos três núcleos, memória do jogo
   numa janela linear, chamadas de função mais baratas e vértices copiados para a GPU 8 bytes por vez.
 
 - **Rosto do Kratos no menu do GoW:** não pisca mais nem tem remendos. A segunda luz dos modelos era gravada na posição
@@ -88,9 +124,8 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 
 ### Problemas conhecidos
 
-- **Ainda não chega a 30 fps.** Como o passo é fixo, abaixo de 30 fps o jogo anda mais devagar em vez de pular quadros.
-  No console, o gargalo é a lógica do jogo (thread principal, 53–59 ms por quadro); o desenho cabe no tempo. Para 30 fps
-  a lógica precisa ficar cerca de 2× mais rápida: é o próximo trabalho.
+- **As cenas pesadas ainda não chegam a 30 fps.** Nelas a lógica do jogo (thread principal) leva 43–50 ms por quadro no
+  console, e 30 fps pedem 33 ms. Com o desenho numa thread própria, ela passa a ser o limite: é o próximo trabalho.
 - **Escada do GoW II (console):** a tela branca foi corrigida (o efeito de céu SkyboxBloom); logo depois o script da fase
   procura um objeto sem nome e o jogo caía. Agora a busca responde "não encontrado" e registra
   `gow: object lookup without a name` no log; falta confirmar no console e achar a causa.
@@ -122,6 +157,8 @@ God Of War Collection/
   language.txt     (criado pelo jogo) o idioma escolhido: en, pt-BR ou es
   handheld.txt     (opcional, vazio) controles do Vita (L/R e painéis de toque) em vez dos do PS TV / PS2
   movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
+  no_draw_thread.txt (opcional, vazio) desenho na thread Render, como antes, para comparar o desempenho
+  no_pace_25.txt   (opcional, vazio) cenas pesadas sem o limite de 25 fps
   old_cores.txt    (opcional, vazio) threads nos núcleos como antes, para comparar o desempenho
   no_lazy_memory.txt (opcional, vazio) volta a entregar de uma vez toda a memória que o jogo reserva
   frameskip.txt    (opcional, vazio) volta ao passo de tempo original do jogo, que pula quadros quando está lento

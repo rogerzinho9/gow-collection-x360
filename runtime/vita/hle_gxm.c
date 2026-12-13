@@ -24,6 +24,9 @@
 
 #include "../../memory/guest_memory.h"
 #include "xsdk/log.h"
+#if defined(__PPC__) || defined(__powerpc__)
+#include "xsdk/thread.h"
+#endif
 
 #define GXM_OK 0u
 #define GXM_ERROR_INVALID_POINTER 0x805B0005u
@@ -32,6 +35,10 @@ static uint64_t g_frames_shown; /* GXM frames drawn (the watchdog in source/main
 unsigned gow_hle_gxm_frames(void) { return (unsigned)__atomic_load_n(&g_frames_shown, __ATOMIC_RELAXED); }
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* a uniform reservation's bytes: GoW's skinned programs use up to 316 words (16 bones of 16, from word 60). At 0x400
+ * bytes their last bones lay over the next reservation, the fragment program's or the next draw's */
+#define UNIFORM_SLICE 0x800u
 
 /* ---- the context's state ---- */
 static uint32_t g_display_callback, g_display_data_size;
@@ -389,6 +396,258 @@ static void h_rt_mem_size(Cpu *c)
 }
 static void h_ok(Cpu *c) { RET(GXM_OK); }
 
+#ifdef GOW_GPU
+/* ---- the draw thread ----
+ * As the Vita's GPU did, the draws of a frame are worked through beside the game: Render queues each scene and draw
+ * with the state it was made with, and a thread on the console's third core takes them through gxm_soft.c to Xenos. On
+ * Render itself that was ~22 of its ~48 ms a frame in fights, with the game's main thread (~45-50 ms) waiting for it.
+ * What a queued draw reads later:
+ *  - the context's state: copied. The uniform buffers too, as far as the programs' parameters reach: GoW rewrites some
+ *    of its own between draws (left to be read at the scene's end, the menu's Kratos lost his face).
+ *  - vertices, indices and textures: read from the game's memory, which a GXM game leaves alone until the GPU has
+ *    drawn the scene (its notification, written by this thread in turn).
+ * Every frame ends with the queue empty (sceGxmDisplayQueueAddEntry), before it's shown. Only one thread runs
+ * gxm_soft.c at a time: a scene drawn the old way waits for the queue first. no_draw_thread.txt beside the XEX: all on
+ * Render, as before. */
+typedef struct {
+	enum { DQ_BEGIN, DQ_DRAW, DQ_END } kind;
+	uint32_t a[4];     /* begin: depth key, load; draw: primitive, index type, indices, count; end: 2 x address, value */
+	float background;
+	uint32_t snap_end; /* the uniform copies up to here are done with after this */
+	GxmSoftState s;
+} DrawCmd;
+enum { DQ_SIZE = 1024, DQ_SNAP_BYTES = 4 << 20 };
+static DrawCmd *g_dq;
+static int g_dq_on = -1;                       /* -1 not started, 0 off, 1 on */
+static bool g_scene_queued;
+static uint32_t g_dq_head, g_dq_tail;          /* commands queued and done (running counts) */
+static uint32_t g_snap, g_snap_head, g_snap_tail; /* uniform copies: guest memory, running byte counts */
+static pthread_mutex_t g_dq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_dq_work = PTHREAD_COND_INITIALIZER, g_dq_done = PTHREAD_COND_INITIALIZER;
+static uint32_t g_dq_sleeping, g_dq_waiting, g_dq_wait_for;
+static uint64_t g_dq_wait_ns;
+
+static uint64_t dq_now_ns(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static inline void dq_relax(void)
+{
+#if defined(__PPC__) || defined(__powerpc__)
+	__asm__ volatile("or 31,31,31"); /* db16cyc: the core's other thread gets these cycles */
+#endif
+}
+
+static void dq_run(const DrawCmd *q)
+{
+	GxmSoftState *s = (GxmSoftState *)&q->s;
+	switch (q->kind) {
+	case DQ_BEGIN:
+		gxm_gpu_begin_scene(s->target, s->target_width, s->target_height, q->a[0], q->a[1] != 0, q->background);
+		break;
+	case DQ_DRAW:
+		gxm_soft_draw(s, q->a[0], q->a[1], q->a[2], q->a[3]);
+		break;
+	case DQ_END:
+		gxm_soft_end_scene(s);
+		gxm_soft_forget_range(s->target, s->target + s->target_stride * s->target_height * 4u);
+		gxm_gpu_end_scene();
+		if (q->a[0])
+			WR32(q->a[0], q->a[1]);
+		if (q->a[2])
+			WR32(q->a[2], q->a[3]);
+		break;
+	}
+}
+
+static void *dq_main(void *arg)
+{
+	(void)arg;
+#if defined(__PPC__) || defined(__powerpc__)
+	/* the core of the particles (4) and the sound (5): under the sound, which must not wait */
+	xsdk_thread_move(5u);
+	xsdk_thread_set_priority(XSDK_CURRENT_THREAD, -2, 0);
+#endif
+	uint32_t tail = 0;
+	for (;;) {
+		unsigned spins = 0;
+		while (__atomic_load_n(&g_dq_head, __ATOMIC_ACQUIRE) == tail) {
+			if (++spins < 4000u) {
+				dq_relax();
+				continue;
+			}
+			pthread_mutex_lock(&g_dq_lock);
+			__atomic_store_n(&g_dq_sleeping, 1u, __ATOMIC_SEQ_CST);
+			while (__atomic_load_n(&g_dq_head, __ATOMIC_SEQ_CST) == tail)
+				pthread_cond_wait(&g_dq_work, &g_dq_lock);
+			__atomic_store_n(&g_dq_sleeping, 0u, __ATOMIC_SEQ_CST);
+			pthread_mutex_unlock(&g_dq_lock);
+		}
+		const DrawCmd *q = &g_dq[tail % DQ_SIZE];
+		uint64_t t0 = dq_now_ns();
+		dq_run(q);
+		g_draw_ns += dq_now_ns() - t0;
+		__atomic_store_n(&g_snap_tail, q->snap_end, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_dq_tail, ++tail, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&g_dq_waiting, __ATOMIC_SEQ_CST)) {
+			pthread_mutex_lock(&g_dq_lock);
+			if (g_dq_waiting && (int32_t)(tail - g_dq_wait_for) >= 0) {
+				g_dq_waiting = 0;
+				pthread_cond_broadcast(&g_dq_done);
+			}
+			pthread_mutex_unlock(&g_dq_lock);
+		}
+	}
+	return 0;
+}
+
+/* until the draw thread has done the commands before count */
+static void dq_wait(uint32_t count)
+{
+	for (unsigned spins = 0; spins < 500u; ++spins) {
+		if ((int32_t)(__atomic_load_n(&g_dq_tail, __ATOMIC_ACQUIRE) - count) >= 0)
+			return;
+		dq_relax();
+	}
+	uint64_t t0 = dq_now_ns();
+	gow_hle_block_begin(); /* (counted as waiting) */
+	pthread_mutex_lock(&g_dq_lock);
+	for (;;) {
+		if (!g_dq_waiting || (int32_t)(count - g_dq_wait_for) < 0)
+			g_dq_wait_for = count;
+		__atomic_store_n(&g_dq_waiting, 1u, __ATOMIC_SEQ_CST);
+		if ((int32_t)(__atomic_load_n(&g_dq_tail, __ATOMIC_SEQ_CST) - count) >= 0)
+			break;
+		pthread_cond_wait(&g_dq_done, &g_dq_lock);
+	}
+	pthread_mutex_unlock(&g_dq_lock);
+	gow_hle_block_end();
+	g_dq_wait_ns += dq_now_ns() - t0;
+}
+
+/* every draw queued so far done */
+static void dq_drain(void)
+{
+	if (g_dq_on > 0)
+		dq_wait(__atomic_load_n(&g_dq_head, __ATOMIC_ACQUIRE));
+}
+
+static void dq_start(void)
+{
+	g_dq_on = 0;
+	FILE *f = fopen("no_draw_thread.txt", "rb");
+	if (f) {
+		fclose(f);
+		xsdk_log_write("vita: GXM: draws on the Render thread (no_draw_thread.txt)");
+		return;
+	}
+	g_dq = calloc(DQ_SIZE, sizeof *g_dq);
+	g_snap = gow_guest_alloc(DQ_SNAP_BYTES, 4096);
+	if (!g_dq || !g_snap || !gow_guest_host_ptr(g_snap, DQ_SNAP_BYTES)) {
+		xsdk_log_write("vita: GXM: no memory for the draw thread: draws on the Render thread");
+		return;
+	}
+	pthread_t t;
+	pthread_attr_t at;
+	pthread_attr_init(&at);
+	pthread_attr_setstacksize(&at, 1u << 20);
+	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&t, &at, dq_main, 0) == 0)
+		g_dq_on = 1;
+	pthread_attr_destroy(&at);
+	xsdk_log_write("vita: GXM: %s", g_dq_on ? "draws on a thread of their own (no_draw_thread.txt: on Render)" :
+		"the draw thread didn't start: draws on the Render thread");
+}
+
+/* the next command's place, its state filled in; waits while the queue is full */
+static DrawCmd *dq_next(int kind)
+{
+	uint32_t head = g_dq_head;
+	if (head - __atomic_load_n(&g_dq_tail, __ATOMIC_ACQUIRE) >= DQ_SIZE)
+		dq_wait(head - DQ_SIZE / 2u);
+	DrawCmd *q = &g_dq[head % DQ_SIZE];
+	q->kind = kind;
+	q->s = g_state;
+	return q;
+}
+
+static void dq_put(DrawCmd *q)
+{
+	q->snap_end = g_snap_head;
+	__atomic_store_n(&g_dq_head, g_dq_head + 1u, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&g_dq_sleeping, __ATOMIC_SEQ_CST)) {
+		pthread_mutex_lock(&g_dq_lock);
+		pthread_cond_signal(&g_dq_work);
+		pthread_mutex_unlock(&g_dq_lock);
+	}
+}
+
+/* the bytes of its uniform buffer a program's parameters reach (once a program: they don't change) */
+static uint32_t uniform_bytes(uint32_t gxp)
+{
+	static struct {
+		uint32_t gxp, bytes;
+	} seen[512];
+	uint32_t i = (gxp >> 4) & 511u;
+	if (gxp && seen[i].gxp == gxp)
+		return seen[i].bytes;
+	uint32_t n = gxp_param_count(gxp), end = 0;
+	for (uint32_t k = 0; k < n; ++k) {
+		uint32_t p = gxp_param(gxp, k);
+		if (gxp_param_category(p) != 1u) /* SCE_GXM_PARAMETER_CATEGORY_UNIFORM */
+			continue;
+		uint32_t arr = gxp_param_array(p), last = gxp_param_resource(p) + (arr ? arr : 1u) * 4u;
+		end = last > end ? last : end;
+	}
+	uint32_t bytes = end > UNIFORM_SLICE / 4u ? UNIFORM_SLICE : (end * 4u + 15u) & ~15u;
+	seen[i].gxp = gxp;
+	seen[i].bytes = bytes;
+	return bytes;
+}
+
+/* a copy of the uniform buffer at from for a queued draw; from itself when there's nothing to copy */
+static uint32_t dq_uniforms(uint32_t from, uint32_t program)
+{
+	uint32_t n = from && program ? uniform_bytes(RD32(program)) : 0;
+	const void *src = n ? gow_guest_host_ptr(from, n) : 0;
+	if (!src)
+		return from;
+	uint32_t at = g_snap_head % DQ_SNAP_BYTES;
+	/* whole 128-byte lines: no two draws' copies share one */
+	uint32_t room = (n + 127u) & ~127u, skip = at + room > DQ_SNAP_BYTES ? DQ_SNAP_BYTES - at : 0;
+	if (g_snap_head + skip + room - __atomic_load_n(&g_snap_tail, __ATOMIC_ACQUIRE) > DQ_SNAP_BYTES)
+		dq_drain();
+	g_snap_head += skip;
+	uint32_t to = g_snap + g_snap_head % DQ_SNAP_BYTES;
+	g_snap_head += room;
+	memcpy(gow_guest_host_ptr(to, n), src, n);
+	return to;
+}
+
+static void dq_draw(uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count)
+{
+	DrawCmd *q = dq_next(DQ_DRAW);
+	q->a[0] = primitive;
+	q->a[1] = index_type;
+	q->a[2] = indices;
+	q->a[3] = count;
+	q->s.vertex_uniforms = dq_uniforms(g_state.vertex_uniforms, g_state.vertex_program);
+	q->s.fragment_uniforms = dq_uniforms(g_state.fragment_uniforms, g_state.fragment_program);
+	dq_put(q);
+}
+#else
+static void dq_drain(void) {}
+#endif
+
+static void h_finish(Cpu *c)
+{
+	dq_drain();
+	RET(GXM_OK);
+}
+
 /* ---- scene and state ---- */
 /* sceGxmBeginScene(ctx, flags, render target, valid region, vertex sync, fragment sync, colour surface, depth) */
 static void h_begin_scene(Cpu *c)
@@ -440,9 +699,27 @@ static void h_begin_scene(Cpu *c)
 				(unsigned)g_state.target, (unsigned)g_state.target_width, (unsigned)g_state.target_height,
 				ds ? (unsigned)(RD32(ds) ? RD32(ds) : ds) : 0u, (int)ds_load);
 	}
-	if (gxm_gpu_ready() && g_state.target && !g_skip_scene)
-		gxm_gpu_begin_scene(g_state.target, g_state.target_width, g_state.target_height,
-			ds ? (RD32(ds) ? RD32(ds) : ds) : 0u, ds_load, bgf);
+	g_scene_queued = false;
+	if (gxm_gpu_ready() && g_state.target && !g_skip_scene) {
+		uint32_t depth = ds ? (RD32(ds) ? RD32(ds) : ds) : 0u;
+		if (g_dq_on < 0)
+			dq_start();
+		extern int gow_movie_skip_decode(void);
+		if (g_dq_on > 0 && gow_movie_skip_decode()) {
+			/* a converted movie plays: its decoder has the draw thread's core, and its frames take a few draws */
+			dq_drain();
+			gxm_gpu_begin_scene(g_state.target, g_state.target_width, g_state.target_height, depth, ds_load, bgf);
+		} else if (g_dq_on > 0) {
+			DrawCmd *q = dq_next(DQ_BEGIN);
+			q->a[0] = depth;
+			q->a[1] = ds_load;
+			q->background = bgf;
+			dq_put(q);
+			g_scene_queued = true;
+		} else {
+			gxm_gpu_begin_scene(g_state.target, g_state.target_width, g_state.target_height, depth, ds_load, bgf);
+		}
+	}
 #endif
 	pthread_mutex_unlock(&g_lock);
 	RET(GXM_OK);
@@ -561,22 +838,11 @@ static void h_set_fragment_texture(Cpu *c)
 }
 
 /* the default uniform buffers: a fresh slice of a ring per reservation, kept until the next one */
-#ifdef GOW_GPU
-static void deferred_run(void);
-#endif
-/* a reservation's bytes: GoW's skinned programs use up to 316 words (16 bones of 16, from word 60). At 0x400 bytes their
- * last bones lay over the next reservation, the fragment program's or the next draw's */
-#define UNIFORM_SLICE 0x800u
 static uint32_t reserve_uniforms(void)
 {
 	pthread_mutex_lock(&g_lock);
-	if (g_uniform_next + UNIFORM_SLICE > g_uniform_ring_size) {
-#ifdef GOW_GPU
-		/* the ring starts over: draws still waiting for their scene's end read what it held */
-		deferred_run();
-#endif
-		g_uniform_next = 0;
-	}
+	if (g_uniform_next + UNIFORM_SLICE > g_uniform_ring_size)
+		g_uniform_next = 0; /* (draws still queued have copies of theirs: dq_uniforms) */
 	uint32_t a = g_uniform_ring + g_uniform_next;
 	g_uniform_next += UNIFORM_SLICE;
 	pthread_mutex_unlock(&g_lock);
@@ -619,59 +885,17 @@ static void h_set_uniform_f(Cpu *c)
 		}
 	} else {
 		uint32_t base = buf + (res + offset) * 4u;
-		for (uint32_t i = 0; i < count; ++i)
-			WR32(base + i * 4u, RD32(data + i * 4u));
+		/* both in the game's byte order: copied as they are (a word at a time it was 5% of Render's time) */
+		void *to = count ? gow_guest_host_ptr(base, count * 4u) : 0;
+		const void *from = to ? gow_guest_host_ptr(data, count * 4u) : 0;
+		if (from)
+			memmove(to, from, count * 4u);
+		else
+			for (uint32_t i = 0; i < count; ++i)
+				WR32(base + i * 4u, RD32(data + i * 4u));
 	}
 	RET(GXM_OK);
 }
-
-#ifdef GOW_GPU
-/* off: GoW rewrites uniform buffers of its own between draws (the menu's Kratos lost his face, and the text still
- * flickered), so its draws are taken as they come */
-#define GXM_DEFER_DRAWS 0
-/* draws on the GPU wait for the end of their scene, as the Vita's GPU reads the vertices then: GoW writes some of a
- * draw's vertices after sceGxmDraw (its text), and read at the draw, strings came out with letters missing (flickering) */
-typedef struct {
-	GxmSoftState s;
-	uint32_t primitive, index_type, indices, count;
-} Deferred;
-static Deferred *g_deferred;
-static uint32_t g_ndeferred, g_deferred_cap;
-
-static void deferred_run(void)
-{
-	struct timespec t0, t1;
-	clock_gettime(CLOCK_MONOTONIC, &t0);
-	for (uint32_t i = 0; i < g_ndeferred; ++i) {
-		Deferred *d = &g_deferred[i];
-		gxm_soft_draw(&d->s, d->primitive, d->index_type, d->indices, d->count);
-	}
-	g_ndeferred = 0;
-	clock_gettime(CLOCK_MONOTONIC, &t1);
-	g_draw_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000u + (uint64_t)t1.tv_nsec - (uint64_t)t0.tv_nsec;
-}
-
-static bool deferred_add(uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count)
-{
-	if (g_ndeferred == g_deferred_cap) {
-		uint32_t cap = g_deferred_cap ? g_deferred_cap * 2u : 1024u;
-		Deferred *n = cap <= 32768u ? realloc(g_deferred, cap * sizeof *n) : 0;
-		if (!n) {
-			deferred_run();
-			return false;
-		}
-		g_deferred = n;
-		g_deferred_cap = cap;
-	}
-	Deferred *d = &g_deferred[g_ndeferred++];
-	d->s = g_state;
-	d->primitive = primitive;
-	d->index_type = index_type;
-	d->indices = indices;
-	d->count = count;
-	return true;
-}
-#endif
 
 /* sceGxmDraw(ctx, primitive, index type, indices, count) */
 static void h_draw(Cpu *c)
@@ -684,12 +908,14 @@ static void h_draw(Cpu *c)
 		return;
 	}
 #ifdef GOW_GPU
-	if (GXM_DEFER_DRAWS && gxm_gpu_ready() && g_state.target && deferred_add(A1, A2, A3, SARG(0))) {
+	if (g_scene_queued) {
+		dq_draw(A1, A2, A3, SARG(0));
 		pthread_mutex_unlock(&g_lock);
 		RET(GXM_OK);
 		return;
 	}
 #endif
+	dq_drain();
 	struct timespec t0, t1;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	gxm_soft_draw(&g_state, A1, A2, A3, SARG(0));
@@ -712,8 +938,21 @@ static void h_end_scene(Cpu *c)
 {
 	pthread_mutex_lock(&g_lock);
 #ifdef GOW_GPU
-	deferred_run();
+	if (g_scene_queued) {
+		DrawCmd *q = dq_next(DQ_END);
+		for (uint32_t k = 0; k < 2u; ++k) {
+			uint32_t n = k ? A2 : A1;
+			q->a[2u * k] = n ? RD32(n) : 0;
+			q->a[2u * k + 1u] = n ? RD32(n + 4) : 0;
+		}
+		dq_put(q);
+		g_scene_queued = false;
+		pthread_mutex_unlock(&g_lock);
+		RET(GXM_OK);
+		return;
+	}
 #endif
+	dq_drain();
 	if (g_state.target && !g_skip_scene)
 		gxm_soft_end_scene(&g_state);
 	if (g_state.target && !g_skip_scene)
@@ -740,11 +979,7 @@ static void h_notification_region(Cpu *c)
 /* sceGxmMidSceneFlush(ctx, flags, vertex sync, vertex notification) */
 static void h_mid_scene_flush(Cpu *c)
 {
-#ifdef GOW_GPU
-	pthread_mutex_lock(&g_lock);
-	deferred_run();
-	pthread_mutex_unlock(&g_lock);
-#endif
+	dq_drain();
 	notify(A3);
 	RET(GXM_OK);
 }
@@ -752,6 +987,7 @@ static void h_mid_scene_flush(Cpu *c)
 /* sceGxmDisplayQueueAddEntry(old sync, new sync, callback data): the game's callback, with a copy of the data */
 static void h_display_queue_add(Cpu *c)
 {
+	dq_drain(); /* (the callback shows the frame) */
 	if (g_display_callback && A2) {
 		uint32_t size = g_display_data_size ? g_display_data_size : 4u;
 		uint32_t copy = reserve_uniforms();
@@ -784,6 +1020,11 @@ static void h_display_queue_add(Cpu *c)
 		xsdk_log_write("vita: GXM: frame %u (%u draws so far, %.1f fps, raster %.1f ms/frame, %u skipped, heap %u KiB)",
 			(unsigned)shown, (unsigned)g_draws, last_us && shown > 1 ? frames * 1e6 / (double)(us - last_us) : 0.0,
 			g_draw_ns / 1e6 / (double)frames, (unsigned)g_skipped_total, (unsigned)(gow_guest_heap_used() >> 10));
+#ifdef GOW_GPU
+		if (g_dq_on > 0)
+			xsdk_log_write("vita: GXM: draw thread: Render waited %.1f ms a frame for it", g_dq_wait_ns / 1e6 / (double)frames);
+		g_dq_wait_ns = 0;
+#endif
 		g_draw_ns = 0;
 		last_us = us;
 		last_shown = shown;
@@ -820,6 +1061,7 @@ static void h_transfer_copy(Cpu *c)
 	uint32_t w = A0, h = A1;
 	uint32_t src = SARG(3), sx = SARG(4), sy = SARG(5), sstride = SARG(6);
 	uint32_t dst = SARG(9), dx = SARG(10), dy = SARG(11), dstride = SARG(12);
+	dq_drain(); /* (in the GPU's order: after the draws before it) */
 	if (src && dst)
 		for (uint32_t y = 0; y < h; ++y)
 			for (uint32_t x = 0; x < w; ++x)
@@ -833,6 +1075,7 @@ static void h_transfer_downscale(Cpu *c)
 {
 	uint32_t src = A1, sx = A2, sy = A3, sw = SARG(0), sh = SARG(1), sstride = SARG(2);
 	uint32_t dst = SARG(4), dx = SARG(5), dy = SARG(6), dstride = SARG(7);
+	dq_drain();
 	if (src && dst)
 		for (uint32_t y = 0; y + 1 < sh; y += 2)
 			for (uint32_t x = 0; x + 1 < sw; x += 2) {
@@ -918,11 +1161,19 @@ static void h_draw_precomputed(Cpu *c)
 		uint32_t extra = RD32(pd + 20);
 		for (uint32_t i = 0; i < 4u; ++i)
 			g_state.streams[i] = extra ? RD32(extra + i * 4u) : 0;
-		struct timespec t0, t1;
-		clock_gettime(CLOCK_MONOTONIC, &t0);
-		gxm_soft_draw(&g_state, RD32(pd + 4), RD32(pd + 8), RD32(pd + 12), RD32(pd + 16));
-		clock_gettime(CLOCK_MONOTONIC, &t1);
-		g_draw_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000u + (uint64_t)t1.tv_nsec - (uint64_t)t0.tv_nsec;
+#ifdef GOW_GPU
+		if (g_scene_queued) {
+			dq_draw(RD32(pd + 4), RD32(pd + 8), RD32(pd + 12), RD32(pd + 16));
+		} else
+#endif
+		{
+			dq_drain();
+			struct timespec t0, t1;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			gxm_soft_draw(&g_state, RD32(pd + 4), RD32(pd + 8), RD32(pd + 12), RD32(pd + 16));
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			g_draw_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000u + (uint64_t)t1.tv_nsec - (uint64_t)t0.tv_nsec;
+		}
 		g_state.vertex_program = vp;
 		memcpy(g_state.streams, streams, sizeof streams);
 	}
@@ -1012,10 +1263,10 @@ const GowHleEntry gow_hle_gxm[] = {
 	{"sceGxmTextureSetPalette", h_tex_palette},
 	{"sceGxmBeginScene", h_begin_scene},
 	{"sceGxmEndScene", h_end_scene},
-	{"sceGxmFinish", h_ok},
+	{"sceGxmFinish", h_finish},
 	{"sceGxmPadHeartbeat", h_ok},
 	{"sceGxmDisplayQueueAddEntry", h_display_queue_add},
-	{"sceGxmDisplayQueueFinish", h_ok},
+	{"sceGxmDisplayQueueFinish", h_finish},
 	{"sceGxmSetViewport", h_set_viewport},
 	{"sceGxmSetRegionClip", h_region_clip},
 	{"sceGxmSetCullMode", h_set_cull},
@@ -1051,7 +1302,7 @@ const GowHleEntry gow_hle_gxm[] = {
 	{"sceGxmSetDefaultRegionClipAndViewport", h_ok},
 	{"sceGxmSetValidationEnable", h_ok},
 	{"sceGxmMidSceneFlush", h_mid_scene_flush},
-	{"sceGxmNotificationWait", h_ok},
+	{"sceGxmNotificationWait", h_finish},
 	{"sceGxmGetNotificationRegion", h_notification_region},
 	{0, 0},
 };
