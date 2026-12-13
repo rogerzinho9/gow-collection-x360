@@ -226,7 +226,7 @@ imagens `*.img` e `System.psarc` da recompilação, `exec/` do jogo decriptado, 
 
 ### Tradução (português do Brasil)
 
-Os textos vêm da tradução da versão Android (`games/gow/traducoes/pt-BR/fontes/` daquele projeto: `gow1.txt`,
+Os textos vêm da tradução da versão ps2 (`games/gow/traducoes/pt-BR/fontes/` daquele projeto: `gow1.txt`,
 `gow2.txt`, `rotulos_gow1.tsv`). As ferramentas daqui gravam cópias traduzidas dos arquivos do jogo, que vão para
 `pt-BR/` no pendrive e nunca para o repositório:
 
