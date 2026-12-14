@@ -80,19 +80,19 @@ saiu depois, e essa versão ainda não foi medida no console.
 
 ### God of War
 
+Capturas de 13/12/2026 no X360 Mobile, com o jogo em português.
+
 | | |
 |---|---|
-| ![Menu](docs/screenshots/gow1_menu.jpg) | ![Cutscene](docs/screenshots/gow1_cutscene.jpg) |
-| ![Gameplay](docs/screenshots/gow1_gameplay_14.jpg) | ![Gameplay](docs/screenshots/gow1_gameplay_30.jpg) |
-| ![Gameplay](docs/screenshots/gow1_gameplay_45.jpg) | ![Power-Up](docs/screenshots/gow1_powerup.jpg) |
+| ![Menu](docs/screenshots/gow1_menu.jpg) | ![Atenas](docs/screenshots/gow1_atenas.jpg) |
+| ![Altar, com o aviso RT](docs/screenshots/gow1_altar.jpg) | ![Kratos diante de um baú](docs/screenshots/gow1_bau.jpg) |
 
 ### God of War II
 
 | | |
 |---|---|
-| ![Menu](docs/screenshots/gow2_menu.jpg) | ![Carregando](docs/screenshots/gow2_loading.jpg) |
-| ![Gameplay](docs/screenshots/gow2_gameplay_1.jpg) | ![Gameplay](docs/screenshots/gow2_gameplay_3.jpg) |
-| ![Gameplay](docs/screenshots/gow2_gameplay_4.jpg) | |
+| ![Menu](docs/screenshots/gow2_menu.jpg) | ![Rodes](docs/screenshots/gow2_rodes.jpg) |
+| ![Combate em Rodes](docs/screenshots/gow2_combate_1.jpg) | ![Combate em Rodes](docs/screenshots/gow2_combate_2.jpg) |
 
 ### Corrigido recentemente
 
