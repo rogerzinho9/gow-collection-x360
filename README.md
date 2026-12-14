@@ -32,7 +32,7 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Salvar o progresso | ✅ o save feito no console carrega | ✅ gravado no console |
 | Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
 | Gráficos no console | ✅ sem glitches; névoa correta | ✅ sem glitches; névoa correta |
-| Desempenho no console ([medições](#velocidade-no-console)) | ⚠️ ~30 fps em cenas leves e médias; ~23–25 fps nas pesadas | ⚠️ ~30 fps em cenas leves e médias; ~22–25 fps nas pesadas |
+| Desempenho no console ([medições](#velocidade-no-console)) | ⚠️ ~30 fps em cenas leves e médias; ~22–28 fps nas pesadas | ⚠️ ~30 fps em cenas leves e médias; ~22 fps nas pesadas |
 | Desempenho no celular (X360 Mobile) | ⚠️ 17–20 fps em combate no navio | ⚠️ 13–18 fps em Rodes (~700 modelos) |
 | Console Xbox 360 real | ✅ roda | ✅ roda |
 | Jogo inteiro do começo ao fim | ❌ não testado | ❌ não testado |
@@ -40,19 +40,20 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 ### Velocidade no console
 
 Medida num Xbox 360 real, pelas linhas `gow: times:` que o port grava a cada 5 segundos. O jogo tem o limite de 30 fps
-do Vita. Cada linha traz a mediana antes (builds de 10 e 11/12/2026, 308 medições) e no build de 13/12/2026 (1.433
-medições) e, entre parênteses, a faixa em que ficam 80% das medições desse build; "modelos" são os desenhos 3D por quadro.
+do Vita. Cada linha traz a mediana de três épocas: builds de 10 e 11/12/2026 (308 medições), build de 13/12 (1.433) e
+build atual, jogado em 14/12 (434). Entre parênteses, a faixa em que ficam 80% das medições do build atual; "modelos"
+são os desenhos 3D por quadro.
 
 | Cena | God of War | God of War II |
 |---|---|---|
-| Leve (100–300 modelos: menus, salas pequenas) | 30,0 → 30,0 fps (29,9–30,1) | 30,0 → 30,0 fps (28,5–30,1) |
-| Média (300–600) | 21,0 → 30,0 fps (25,0–30,1) | 29,6 → 29,9 fps (23,8–30,1) |
-| Pesada (600–800) | 18,2 → 25,1 fps (22,9–30,0) | 19,8 → 24,7 fps (20,1–29,7) |
-| Muito pesada (800+) | 17,4 → 22,9 fps (21,6–24,6) | 16,9 → 22,1 fps (18,0–23,8) |
+| Leve (100–300 modelos: menus, salas pequenas) | 30,0 → 30,0 → 30,0 fps (29,9–30,1) | 30,0 → 30,0 → 30,0 fps (29,5–30,1) |
+| Média (300–600) | 21,0 → 30,0 → 30,0 fps (27,9–30,2) | 29,6 → 29,9 → 30,0 fps (25,8–30,2) |
+| Pesada (600–800) | 18,2 → 25,1 → 28,2 fps (25,2–30,2) | 19,8 → 24,7 → 22,2 fps (18,2–28,7) |
+| Muito pesada (800+) | 17,4 → 22,9 → 21,9 fps (20,0–27,3) | 16,9 → 22,1 → 22,1 fps (19,7–23,6) |
 
 Para comparar: em 1º/12/2026 o combate do God of War II rodava a 8–10 fps no console. As sessões não passam pelas mesmas
-cenas, então diferenças pequenas não dizem muito. O build de 13/12 ainda prendia as cenas pesadas em 25 fps; a trava
-saiu depois, e essa versão ainda não foi medida no console.
+cenas, então diferenças pequenas não dizem muito, e o build atual tem poucas medições de cenas pesadas (67 no God of War
+e 23 no II). O build de 13/12 ainda prendia as cenas pesadas em 25 fps; o atual não tem essa trava.
 
 ### Mudanças no framerate
 
@@ -76,7 +77,9 @@ saiu depois, e essa versão ainda não foi medida no console.
 - **Texturas e parâmetros.** Níveis de mip calculados dois canais por vez, parâmetros de shader copiados em bloco.
 - **30 fps como alvo em todas as cenas**: a trava de 25 fps das cenas pesadas saiu.
 - **O desenho escolhe o núcleo mais rápido.** Nas cenas acima de 35 ms por quadro, o jogo mede o desenho na thread
-  Render e numa thread própria em outros núcleos, e fica com o que for mais rápido naquele console. Ainda sem medição.
+  Render e numa thread própria em outros núcleos, e fica com o que for mais rápido naquele console. No console, nas
+  cenas acima de 600 modelos, a thread própria rendeu 25,9 fps contra 21,7 na Render no God of War, e 22,4 contra 19,8 no
+  II (este com só 3 medições na Render). A troca ainda demora a acontecer.
 
 ### God of War
 
@@ -134,7 +137,7 @@ Capturas dos dois jogos no X360 Mobile, em português (12 e 13/12/2026).
 - **Aviso de interagir do God of War I:** baús, portas e altares mostram a tecla RT inteira, sem restos do R2.
 - **Olhar da Medusa e inimigos que sumiam:** ao petrificar, o jogo troca os shaders do inimigo, e 1152 shaders de
   personagens liam as matrizes dos ossos duas palavras antes do lugar: o modelo sumia ou se esticava em linhas.
-  Corrigido em `tools/spv2glsl.py`; um `shaders_x360.pack` antigo precisa ser refeito.
+  Corrigido em `tools/spv2glsl.py` e visto no X360 Mobile; no console, os shaders corrigidos já rodaram. Um `shaders_x360.pack` antigo precisa ser refeito.
 - **Linhas do jogo:** os desenhos feitos de linhas, antes deixados de fora, agora aparecem.
 - **Magia do God of War I:** durante a Fúria de Poseidon a tela ficava alaranjada. O jogo troca a névoa por uma que
   subtrai cor, e o port a somava; agora o cenário escurece e os raios o iluminam.
@@ -152,7 +155,8 @@ Capturas dos dois jogos no X360 Mobile, em português (12 e 13/12/2026).
 ### Problemas conhecidos
 
 - **As cenas pesadas ainda não chegam a 30 fps.** Acima de 600 modelos a thread Render leva 35–46 ms por
-  quadro no console, e 30 fps pedem 33 ms; a lógica do jogo (thread principal) leva 30–36 ms.
+  quadro no console, e 30 fps pedem 33 ms. Com o desenho em thread própria, o limite passa a ser a lógica do jogo
+  (thread principal): 30–42 ms, mais no God of War II.
 - Piscadas de alguns modelos só no X360 Mobile.
 - Mensagem `SndStreamBufferLocationTracker full` no log de áudio do GoW II.
 - **Datas dos saves:** vêm do relógio do Xbox. Com o relógio do console errado (sem bateria ele volta a 2005), os saves
