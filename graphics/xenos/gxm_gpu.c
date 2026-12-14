@@ -448,14 +448,29 @@ static uint32_t tex_hash_of(const uint32_t tex[4], uint32_t palette)
 	return h;
 }
 
+/* the next texture_of's is a solid mesh's (GxmGpuNative.solid): its alpha, when hardly a texel of it is near transparent,
+ * is gloss and becomes 1 in a copy of its own. (Not for DXT1, whose alpha is cover or nothing) */
+static bool g_tex_solid;
+enum { SOLID_KEY = 0x534F4C44u, SOLID_LOW = 24 };
+/* a DXT5 texture's blocks (the HD textures') made opaque */
+static void dxt5_solid(uint8_t *p, size_t blocks)
+{
+	for (; blocks--; p += 16) {
+		p[0] = p[1] = 255u;
+		memset(p + 2, 0, 6);
+	}
+}
+
 static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 {
+	const bool solid = g_tex_solid && (tex[1] & 0xFF000000u) != 0x85000000u;
+	g_tex_solid = false;
 	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
 	if (!tex[0] || !w || !h || w > 4096u || h > 4096u)
 		return &g_white;
 	if (g_yuv_cr)
 		palette = g_yuv_cr[0] ^ g_yuv_cb[0] * 3u ^ 0x59555600u; /* the packed planes: a key of their own */
-	uint32_t key[5] = {tex[0], tex[1], tex[2], tex[3], palette};
+	uint32_t key[5] = {tex[0], tex[1], tex[2], tex[3], solid ? palette ^ (uint32_t)SOLID_KEY : palette};
 	GpuTex *set = g_tex[key_hash(key) % TEX_SETS], *t = 0, *victim = &set[0];
 	for (int i = 0; i < TEX_WAYS; ++i) {
 		if (set[i].live && !memcmp(set[i].key, key, sizeof key)) {
@@ -532,6 +547,21 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 	}
 	uint64_t st1 = now_ns();
 	g_hitch_tx[0] += st1 - st0;
+	bool gloss = false;
+	if (solid) {
+		uint32_t lo = 255u, hi = 0u, low = 0u;
+		for (uint32_t i = 0, n = w * h; i < n; ++i) {
+			uint32_t a = g_upload[i] >> 24;
+			lo = a < lo ? a : lo;
+			hi = a > hi ? a : hi;
+			low += a < (uint32_t)SOLID_LOW;
+		}
+		gloss = lo < 255u && low <= w * h / 16u;
+		static unsigned said;
+		if (lo < 255u && said++ < 60u)
+			xsdk_log_write("gow: GPU: solid mesh's texture %08X, %ux%u, format %08X: alpha %u to %u, %u texels near 0: %s", (unsigned)tex[0],
+				(unsigned)w, (unsigned)h, (unsigned)tex[1], (unsigned)lo, (unsigned)hi, (unsigned)low, gloss ? "gloss, drawn solid" : "cover");
+	}
 	if (!pack && !g_yuv_cr) {
 		/* the Android port's HD texture for it (gxm_soft.c), DXT5 with its levels, at most twice the original's size
 		 * a side and 512 (the GPU pool: as large as the original in RGBA) */
@@ -544,6 +574,12 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 			pool_release(off, (nt.size_bytes + PAGE - 1u) & ~(PAGE - 1u));
 			if (pool_get(ht.size_bytes, &hoff)) {
 				xsdk_texture_attach(&ht, g_pool + hoff / 4u);
+				if (gloss) {
+					size_t blocks = 0;
+					for (uint32_t l = 0, lw = hw, lh = hh; l < hl; ++l, lw = lw > 1u ? lw / 2u : 1u, lh = lh > 1u ? lh / 2u : 1u)
+						blocks += (size_t)(lw / 4u ? lw / 4u : 1u) * (lh / 4u ? lh / 4u : 1u);
+					dxt5_solid(hd, blocks);
+				}
 				const uint8_t *p = hd;
 				for (uint32_t l = 0, lw = hw, lh = hh; l < hl; ++l) {
 					uint32_t bw = lw / 4u ? lw / 4u : 1u, bh = lh / 4u ? lh / 4u : 1u;
@@ -579,7 +615,7 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 	/* 0xAABBGGRR to the format's 0xAARRGGBB */
 	for (uint32_t i = 0, n = w * h; i < n; ++i) {
 		uint32_t c = g_upload[i];
-		g_upload[i] = (c & 0xFF00FF00u) | (c & 0xFFu) << 16 | (c >> 16 & 0xFFu);
+		g_upload[i] = (c & 0xFF00FF00u) | (c & 0xFFu) << 16 | (c >> 16 & 0xFFu) | (gloss ? 0xFF000000u : 0u);
 	}
 	xsdk_texture_attach(&nt, g_pool + off / 4u);
 	{
@@ -754,8 +790,18 @@ enum { MAX_BLOCKS = 48 };
 static struct {
 	uint32_t kind, key, w, h, tile, tiles;
 	bool live;
-	uint32_t frame; /* the presented frame it was last drawn in */
+	uint32_t frame; /* the game's frame it was last drawn in (g_game_frame) */
 } g_ed[MAX_BLOCKS];
+/* the game's frames, counted where it ends one (gxm_gpu_frame_done). Not g_frame, the pictures shown: those come from
+ * the game's display thread, at times between two scenes of the next frame, whose depth then passed for the frame
+ * before's and was cleared: the far ground was drawn over the near one for a frame (God of War's ledge before Ares) */
+static uint32_t g_game_frame;
+void gxm_gpu_frame_done(void)
+{
+	gxm_gpu_lock();
+	++g_game_frame;
+	gxm_gpu_unlock();
+}
 
 static uint32_t g_depth_low = XSDK_EDRAM_TILES; /* depth blocks are taken downward from eDRAM's end */
 static uint32_t g_edram_forgets;                  /* diagnostics: colour blocks let go, all blocks let go */
@@ -793,8 +839,8 @@ static bool edram_block(uint32_t kind, uint32_t key, uint32_t w, uint32_t h, uin
 			*tile = g_ed[i].tile;
 			/* depth kept from a frame before isn't what the game loads: the Vita's depth surface was cleared or drawn
 			 * by this frame's scenes (on other blocks, of other sizes) */
-			*fresh = kind == 1u && g_ed[i].frame != g_frame;
-			g_ed[i].frame = g_frame;
+			*fresh = kind == 1u && g_ed[i].frame != g_game_frame;
+			g_ed[i].frame = g_game_frame;
 			return true;
 		}
 		if (!g_ed[i].live && free_slot < 0)
@@ -818,7 +864,7 @@ static bool edram_block(uint32_t kind, uint32_t key, uint32_t w, uint32_t h, uin
 		at = g_edram_next;
 		g_edram_next += tiles;
 	}
-	g_ed[free_slot] = (typeof(g_ed[0])){kind, key, w, h, at, tiles, true, g_frame};
+	g_ed[free_slot] = (typeof(g_ed[0])){kind, key, w, h, at, tiles, true, g_game_frame};
 	*tile = at;
 	*fresh = true;
 	return true;
@@ -1835,9 +1881,15 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 			xsdk_log_write("gow: GPU: xsdk_present_begin failed: 0x%08X", (unsigned)st);
 		return false;
 	}
-	/* the display target takes eDRAM from tile 0: the surfaces there are drawn back from their textures */
-	edram_forget_all();
-	xsdk_gpu_set_target(g_display_w, g_display_h);
+	/* the display target takes eDRAM from tile 0: the surfaces there are drawn back from their textures. The depth
+	 * blocks, at eDRAM's other end, are left: the game's next frame may be half drawn, and no texture has its depth */
+	uint32_t dtiles = xsdk_gpu_target_tiles(g_display_w, g_display_h);
+	bool keep_depth = dtiles <= g_depth_low;
+	if (keep_depth)
+		edram_forget_colour();
+	else
+		edram_forget_all();
+	xsdk_gpu_set_target_at(g_display_w, g_display_h, 0, XSDK_EDRAM_TILES - dtiles);
 	state_reset();
 	Rt display = {.aw = g_display_w, .ah = g_display_h};
 	g_cur = &display;
@@ -1861,7 +1913,7 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 	quad(0, 0, (float)g_display_w, (float)g_display_h, 0.f, 0.f, (float)w / (float)rt->aw, (float)h / (float)rt->ah,
 		0.f, 0xFFFFFFFFu);
 	times_update();
-	xsdk_gpu_set_resolve_clears(true, true);
+	xsdk_gpu_set_resolve_clears(true, !keep_depth);
 	xsdk_gpu_resolve(address, g_display_w, g_display_h, 0xFF000000u);
 	xsdk_present_end();
 	g_ns_present += now_ns() - p0;
@@ -2042,6 +2094,7 @@ static GxmGpuBuf *buffer_alloc_locked(const uint32_t key[4], uint32_t bytes, uin
 	victim->bones = 0;
 	victim->alpha_min = 1.f;
 	victim->full = 0;
+	victim->bones = victim->bone_at = 0;
 	victim->dynamic = dynamic;
 	victim->live = true;
 	gxm_gpu_unlock();
@@ -2408,17 +2461,22 @@ const GxmGpuShader *gxm_gpu_shader(uint64_t hash)
 
 uint32_t gxm_gpu_shader_uniform_regs(const GxmGpuShader *s) { return s && s->uregs > 0 ? (uint32_t)s->uregs : 0u; }
 
-volatile uint32_t *gxm_gpu_uniform_space(const GxmGpuShader *s, uint32_t *gpu_address, uint32_t *skip, uint32_t *words)
+volatile uint32_t *gxm_gpu_uniform_space(const GxmGpuShader *s, uint32_t regs, uint32_t *gpu_address, uint32_t *skip,
+	uint32_t *words, uint32_t *load_regs)
 {
 	if (!s || !s->load_count || g_uniform_off)
 		return 0;
+	uint32_t n = (uint32_t)s->load_count;
+	if (regs && regs < (uint32_t)s->uregs)
+		n = ((uint32_t)(s->ureg - s->load_first) + regs + 3u) & ~3u;
 	gxm_gpu_lock();
-	volatile uint32_t *p = g_ready ? ring_alloc((uint32_t)s->load_count * 16u, gpu_address) : 0;
+	volatile uint32_t *p = g_ready ? ring_alloc(n * 16u, gpu_address) : 0;
 	gxm_gpu_unlock();
 	if (!p)
 		return 0;
 	*skip = (uint32_t)(s->ureg - s->load_first) * 4u;
-	*words = (uint32_t)s->load_count * 4u;
+	*words = n * 4u;
+	*load_regs = n;
 	return p;
 }
 bool gxm_gpu_shader_samples(const GxmGpuShader *s, unsigned unit) { return s && unit < 4u && s->sreg[unit] >= 0; }
@@ -2547,6 +2605,7 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 			native_refused("a render target as texture", n);
 			return false;
 		}
+		g_tex_solid = u == 0u && n->solid;
 		tx[u] = n->tex[u][0] ? texture_of(n->tex[u], n->palette[u]) : &g_white;
 	}
 	XsdkShader *vs = native_vs((GxmGpuShader *)n->vs, n);
@@ -2573,12 +2632,12 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 		g_native_ps_set = ps;
 	}
 	if (n->vu_gpu) {
-		xsdk_gpu_load_vertex_constants((uint32_t)n->vs->load_first, n->vu_gpu, (uint32_t)n->vs->load_count);
+		xsdk_gpu_load_vertex_constants((uint32_t)n->vs->load_first, n->vu_gpu, n->vu_regs);
 		++g_uniform_loads;
 	} else if (n->vs->ureg >= 0 && n->vs->uregs > 0 && n->vu)
 		xsdk_gpu_set_vertex_constants((uint32_t)n->vs->ureg, n->vu, (uint32_t)n->vs->uregs);
 	if (n->fu_gpu) {
-		xsdk_gpu_load_pixel_constants((uint32_t)n->ps->load_first, n->fu_gpu, (uint32_t)n->ps->load_count);
+		xsdk_gpu_load_pixel_constants((uint32_t)n->ps->load_first, n->fu_gpu, n->fu_regs);
 		++g_uniform_loads;
 	} else if (n->ps->ureg >= 0 && n->ps->uregs > 0 && n->fu)
 		xsdk_gpu_set_pixel_constants((uint32_t)n->ps->ureg, n->fu, (uint32_t)n->ps->uregs);

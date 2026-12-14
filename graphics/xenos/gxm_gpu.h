@@ -111,6 +111,8 @@ void gxm_gpu_name(float x0, float y0, float x1, float y1, int which, float alpha
 void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *state);
 /* sceDisplaySetFrameBuf: shows the surface at base (false: no scene drew it, nothing shown) */
 bool gxm_gpu_present(uint32_t base, uint32_t width, uint32_t height);
+/* the game's frame is drawn: what its depth surfaces hold is not the next one's */
+void gxm_gpu_frame_done(void);
 
 /* ---- the game's own vertices and indices, converted once into GPU memory and kept (checked by a hash) ---- */
 typedef struct {
@@ -121,6 +123,7 @@ typedef struct {
 	uint32_t user; /* the caller's: an index buffer's largest index, a vertex buffer's vertex count */
 	uint32_t stable; /* checks in a row that found it unchanged */
 	uint32_t bones;  /* a vertex buffer's: the bones its vertices use (the highest index + 1) */
+	uint32_t bone_at; /* the caller's: which attribute bones was read from, 0 not read */
 	float alpha_min; /* a vertex buffer's: its vertices' lowest colour alpha (1 without colours) */
 	uint32_t full;   /* the caller's: a hash of every word (checked now and then; 0 not yet taken) */
 	bool dynamic;    /* the caller's: seen rewritten by the game; kept when the buffer is made again on the same key */
@@ -179,8 +182,10 @@ uint32_t gxm_gpu_shader_uniform_regs(const GxmGpuShader *s);
 /* room in GPU memory for the shader's uniform block, which the GPU then loads itself (PM4_LOAD_ALU_CONSTANT, as
  * vulkan4xenon's milestone 7): words * 4 bytes to write, the block's first word at *skip (the words before it and
  * after the block, padding to whole groups of 4 registers, written as zeros). NULL: the block shares a group of 4 with
- * the shader's literals or viewport constants, or the ring had no room; the caller passes the floats instead */
-volatile uint32_t *gxm_gpu_uniform_space(const GxmGpuShader *s, uint32_t *gpu_address, uint32_t *skip, uint32_t *words);
+ * the shader's literals or viewport constants, or the ring had no room; the caller passes the floats instead. regs: only
+ * the block's first so many registers, the ones the draw reads (0: all); *load_regs is then GxmGpuNative's vu_regs */
+volatile uint32_t *gxm_gpu_uniform_space(const GxmGpuShader *s, uint32_t regs, uint32_t *gpu_address, uint32_t *skip,
+	uint32_t *words, uint32_t *load_regs);
 /* its sampler for texture unit unit, false none */
 bool gxm_gpu_shader_samples(const GxmGpuShader *s, unsigned unit);
 typedef struct {
@@ -198,8 +203,10 @@ typedef struct {
 	uint32_t index_count;
 	const float *vu, *fu;          /* the default uniform buffers' words as floats, uniform_regs * 4 of them */
 	uint32_t vu_gpu, fu_gpu;       /* or, when not 0, where gxm_gpu_uniform_space put them for the GPU to load */
+	uint32_t vu_regs, fu_regs;     /* and how many registers, whole groups of 4 */
 	uint32_t tex[4][4], palette[4];
 	bool clamp[4];
+	bool solid;              /* a solid mesh: tex[0]'s alpha, if hardly any of it is near 0, is gloss and read as 1 */
 	float vp[6];                   /* as GxmGpuMesh's */
 } GxmGpuNative;
 /* false: not drawn (a texture is a render target's, or the vertex shader didn't take the layout): the caller draws it

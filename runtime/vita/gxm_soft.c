@@ -2794,8 +2794,9 @@ static void symbol_seen(DrawCtx *d, uint32_t count, float lx, float ly, float hx
  * blue 48s), the triangle green (36, a black 36, 33s); the circle red. Each layer had become an opaque Xbox button (the
  * user: "the QTE buttons cover too much") or stayed a PlayStation symbol. Now the first coloured layer draws one Xbox
  * button, 60% opaque, at its place and size (the game's pulse kept), and the layers after it on the same spot in
- * that frame are left out. Every button is pressed in and out (a ring of dots went round it: the user took it for a
- * loading sign, and it's gone); the circle's B also turns round (the user: "the ball that should be the B, animated, turning").
+ * that frame are left out. Every button faces the player and is pressed in and out (a ring of dots went round it: the
+ * user took it for a loading sign, and it's gone; the B turned round as the game's circle does, and no longer does: the
+ * user, of the prompts to press again and again: "fix the buttons that keep turning").
  * God of War's clips (the HUD's XButtonGreek, CircleButtonGreek, ...: their symbols in one layer each, the cross 78
  * indices, the circle 204, the triangle and the square 36) lie on a stone disc, a 64x64 picture at 50%, whose size the
  * button takes. (GoW II's lie on one too, white, and its circle has three layers: 204, a black 228, 207 indices.)
@@ -2837,9 +2838,11 @@ static int qte_colour(const float c[4])
 	return -1; /* gold (the menus' letters), ... */
 }
 
-static float qte_turns(float per_second)
+/* a button pressed in and out, so many times a second: down and back (0 to 1 to 0) in the first half, then at rest */
+static float qte_press(float per_second)
 {
-	return (float)((double)(gow_hle_now_us() % 60000000ull) * 1e-6 * (double)per_second);
+	float at = fmodf((float)((double)(gow_hle_now_us() % 60000000ull) * 1e-6 * (double)per_second), 1.f);
+	return at < 0.5f ? sinf(at * 2.f * 3.14159265f) : 0.f;
 }
 
 /* true when the flat piece was part of a quick time event's prompt and was replaced */
@@ -2865,21 +2868,16 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 	g_qte.x0 = lx; g_qte.y0 = ly; g_qte.x1 = hx; g_qte.y1 = hy;
 	g_qte.frame = g_frame;
 	g_qte.target = s->target;
-	float r = bh * 0.62f, press = fmodf(qte_turns(1.8f), 1.f);
+	float r = bh * 0.62f, press = qte_press(1.8f);
 	if (on_stone)
 		r = (g_stone.y1 - g_stone.y0) * (g_stone.gow2 ? 0.4f : 0.5f);
-	/* pressed in and out: down and back in the first 40% of each turn, then at rest */
-	press = press < 0.4f ? sinf(press * 2.5f * 3.14159265f) : 0.f;
 	if (tapped) { /* the game's own press: the ring at rest is about 1.4 as wide as high, pressed over twice */
 		r = bw * 0.5f;
 		press = 1.f - fminf(fmaxf((bh / bw - 0.35f) / 0.35f, 0.f), 1.f);
 	}
 	r *= 1.f - 0.18f * press;
 	cy += r * 0.12f * press;
-	float rx = r;
-	if (button == 1 && !tapped) /* B turning round: its width follows the turn, never thinner than a fifth */
-		rx = r * fmaxf(fabsf(cosf(qte_turns(0.8f) * 6.2831853f)), 0.2f);
-	gxm_gpu_icon(cx, cy, rx, r, 0, button, ucol[3] * 0.6f, 0.f, &st);
+	gxm_gpu_icon(cx, cy, r, r, 0, button, ucol[3] * 0.6f, 0.f, &st);
 	static unsigned said;
 	if (said++ < 6u)
 		xsdk_log_write("vita: GXM: quick time event's prompt %.0fx%.0f at %.0f,%.0f (%u indices) as %c, seen through",
@@ -2892,21 +2890,26 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 /* ---- the circle floating in the scene (Minigamecircle), as a B ----
  * Over an enemy that can be finished, and at the start of some quick time events (God of War's ship), both games hang a
  * model in the scene: a dark disc (276 indices, 279 in GoW II) with the PlayStation's circle on it, an orange ring (the
- * model's last 48 triangles, vertices 98 to 145), turning round. The ring becomes a B as wide and as high as it is on
- * the screen at that moment, so it turns as the game's does; the disc stays. The ring is drawn before the rest of the
+ * model's last 48 triangles, vertices 98 to 145), turning round. The ring becomes a B as high as it is on the screen
+ * (its height stays as it turns), facing the player and pressed in and out (it turned as the ring does: the user: "fix
+ * the buttons that keep turning"). The disc, whose edge went on turning behind the B, is left out: the same vertices
+ * (0 to 97) as a ring seen in the last frames. The ring is drawn before the rest of the
  * scene, which would cover the B (it leaves no depth): it's kept, and drawn before the HUD or at the scene's end. */
 enum { MAX_FLOATING = 6 };
 static struct {
 	uint32_t n, target;
-	struct { float cx, cy, rx, ry, z; GxmGpuDraw st; } at[MAX_FLOATING];
+	struct { float cx, cy, r, z; GxmGpuDraw st; } at[MAX_FLOATING];
 } g_floating;
+static struct { uint32_t vertices, frame; } g_disc[MAX_FLOATING]; /* the rings' vertex buffers, when last drawn */
 
 static void floating_emit(GxmSoftState *s)
 {
 	if (g_floating.target == s->target)
-		for (uint32_t i = 0; i < g_floating.n; ++i)
-			gxm_gpu_icon(g_floating.at[i].cx, g_floating.at[i].cy, g_floating.at[i].rx, g_floating.at[i].ry, 0, 1, 0.9f,
+		for (uint32_t i = 0; i < g_floating.n; ++i) {
+			float press = qte_press(2.5f), r = g_floating.at[i].r * (1.f - 0.18f * press);
+			gxm_gpu_icon(g_floating.at[i].cx, g_floating.at[i].cy + r * 0.12f * press, r, r, 0, 1, 0.9f,
 				g_floating.at[i].z, &g_floating.at[i].st);
+		}
 	g_floating.n = 0;
 }
 
@@ -2915,11 +2918,30 @@ static bool replace_floating_circle(DrawCtx *d, uint32_t vp, uint32_t index_type
 	const float *mp, const float ucol[4])
 {
 	GxmSoftState *s = d->s;
-	if (count != 144u || index_type == 0x01000000u || !d->vp.model)
+	if ((count != 144u && count != 276u && count != 279u) || index_type == 0x01000000u || !d->vp.model)
 		return false;
+	uint32_t k0 = 0;
+	for (uint32_t i = 0; i < MAX_FLOATING; ++i) {
+		if (g_disc[i].vertices == s->streams[0]) {
+			k0 = i;
+			break;
+		}
+		if (g_disc[i].frame < g_disc[k0].frame)
+			k0 = i; /* the one seen longest ago */
+	}
+	if (count != 144u) { /* the disc */
+		if (g_disc[k0].vertices != s->streams[0] || g_frame - g_disc[k0].frame > 8u)
+			return false;
+		for (uint32_t i = 0; i < count; ++i)
+			if (RD16(indices + i * 2u) > 97u)
+				return false;
+		return true;
+	}
 	for (uint32_t i = 0; i < count; ++i) /* two closed bands of 24 vertices: 98 99 100, 99 100 101 ... 121 98 99, 122 123 ... */
 		if (RD16(indices + i * 2u) != 98u + i / 72u * 24u + (i / 3u % 24u + i % 3u) % 24u)
 			return false;
+	g_disc[k0].vertices = s->streams[0];
+	g_disc[k0].frame = g_frame;
 	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f, z = 1.f;
 	for (uint32_t k = 98; k < 146u; ++k) {
 		Vtx t;
@@ -2931,7 +2953,7 @@ static bool replace_floating_circle(DrawCtx *d, uint32_t vp, uint32_t index_type
 		z = fminf(z, t.w > 30.f ? 1.f - (1.f - t.Z / t.w) * t.w / (t.w - 15.f) : -1.f);
 		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
 	}
-	float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, ry = (hy - ly) * 0.62f, rx = (hx - lx) * 0.62f;
+	float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, r = fmaxf(hx - lx, hy - ly) * 0.62f;
 	static unsigned said;
 	if (said++ < 4u)
 		xsdk_log_write("vita: GXM: the circle floating in the scene, %.0fx%.0f at %.0f,%.0f: as B", hx - lx, hy - ly, lx, ly);
@@ -2941,11 +2963,10 @@ static bool replace_floating_circle(DrawCtx *d, uint32_t vp, uint32_t index_type
 	for (uint32_t i = 0; i < g_floating.n; ++i)
 		if (fabsf(g_floating.at[i].cx - cx) < 4.f && fabsf(g_floating.at[i].cy - cy) < 4.f)
 			return true; /* the model's second pass */
-	if (g_floating.n < MAX_FLOATING && ry > 2.f) {
+	if (g_floating.n < MAX_FLOATING && r > 2.f) {
 		g_floating.at[g_floating.n].cx = cx;
 		g_floating.at[g_floating.n].cy = cy;
-		g_floating.at[g_floating.n].rx = fmaxf(rx, ry * 0.12f);
-		g_floating.at[g_floating.n].ry = ry;
+		g_floating.at[g_floating.n].r = r;
 		g_floating.at[g_floating.n].z = z;
 		g_floating.at[g_floating.n++].st = (GxmGpuDraw){.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0,
 			.clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1, .depth_test = s->has_depth};
@@ -4848,9 +4869,18 @@ typedef struct {
 	uint32_t lay, key;        /* the converted buffer's layout; the shader's copy for it (gxm_gpu.c's native_vs) */
 	uint32_t strides[4];
 	uint32_t reach[4];        /* a vertex's last byte the attributes read in each stream; 0: a stream not read */
+	/* the uniform block's registers the program reads: uregs, or up to the matrices of the bones the vertices use when
+	 * they end the block (bone_word, their first word; bone_at, the bone numbers' attribute: 1 + its index in at; 0 no
+	 * such). The shaders' blocks are all declared 128 registers long: of those, God of War's programs reach 70 to 79,
+	 * and two models in three have a single bone (10 to 12) */
+	uint32_t uregs, bone_word, bone_at;
+	uint32_t color_at;        /* the vertex colour's attribute: 1 + its index in at; 0 none */
+	bool plain;               /* the alpha it gives is the vertex colour's: no alpha test, light or uniform in it */
 	NativeAttr at[16];
 	GxmGpuAttr attrs[16];
 } __attribute__((aligned(128))) NativeLayout;
+
+uint32_t gow_uniform_reach(uint32_t gxp); /* hle_gxm.c: the bytes of its uniform buffer a program's parameters reach */
 
 static void native_layout_make(NativeLayout *L, uint32_t vp)
 {
@@ -4913,6 +4943,22 @@ static void native_layout_make(NativeLayout *L, uint32_t vp)
 		for (uint32_t i = 0; i < na; ++i)
 			L->attrs[i].offset = at[i].offset;
 	}
+	uint32_t gxp = RD32(vp), reach = gow_uniform_reach(gxp);
+	L->uregs = gxm_gpu_shader_uniform_regs(L->vs);
+	if (reach && (reach + 15u) / 16u < L->uregs)
+		L->uregs = (reach + 15u) / 16u;
+	ProgramInfo pi;
+	inspect_cached(gxp, &pi, false);
+	if (pi.bones >= 0 && pi.bone_idx_reg >= 0 && ((uint32_t)pi.bones + 16u * 16u + 3u) / 4u >= L->uregs)
+		for (uint32_t i = 0; i < na; ++i)
+			if (RD16(vp + 16u + i * 8u + 6u) == (uint32_t)pi.bone_idx_reg && at[i].format == 0u) {
+				L->bone_at = i + 1u;
+				L->bone_word = (uint32_t)pi.bones;
+			}
+	for (uint32_t i = 0; i < na && pi.vcolor_x2; ++i)
+		if (RD16(vp + 16u + i * 8u + 6u) == (uint32_t)pi.color_reg)
+			L->color_at = i + 1u;
+	L->plain = L->color_at && pi.model && pi.alpha_test < 0 && pi.light_dir < 0 && pi.specular < 0 && pi.emissive < 0;
 	L->na = na;
 	L->nstreams = nstreams;
 	L->out_stride = out_stride;
@@ -4972,6 +5018,30 @@ static const GxmGpuShader *native_pixel(uint32_t fp)
 		cache[i].ps = ps;
 	}
 	return ps;
+}
+
+/* the lowest alpha of a buffer's vertex colours (halves or normalized bytes); 0 when it can't be told */
+static float native_alpha_min(const NativeAttr *a, const uint32_t *sbase, const uint32_t *sstride, uint32_t n)
+{
+	uint32_t first = sbase[a->stream] + a->offset, step = sstride[a->stream], lo = 0x3C00u;
+	if (!n || a->comps != 4u || (a->format != 8u && a->format != 4u) ||
+		!gow_guest_range_valid(first, (n - 1u) * step + a->src_bytes))
+		return 0.f;
+	const uint8_t *q = (const uint8_t *)gow_guest_host_ptr(first, (n - 1u) * step + a->src_bytes);
+	if (!q)
+		return 0.f;
+	if (a->format == 4u) {
+		lo = 255u;
+		for (uint32_t v = 0; v < n; ++v, q += step)
+			lo = q[3] < lo ? q[3] : lo;
+		return (float)lo / 255.f;
+	}
+	for (uint32_t v = 0; v < n; ++v, q += step) {
+		uint32_t h = le16h(q + 6);
+		h = h & 0x8000u ? 0u : h;
+		lo = h < lo ? h : lo;
+	}
+	return lo >= 0x3BC0u ? 1.f : 0.f; /* (0.97: only solid or not is asked) */
 }
 
 static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive, uint32_t index_type, uint32_t indices,
@@ -5275,6 +5345,21 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 		}
 		vb->user = need;
 		gxm_gpu_buffer_written(vb);
+		vb->bones = vb->bone_at = 0;
+		if (L->bone_at) {
+			const NativeAttr *ba = &at[L->bone_at - 1u];
+			uint32_t first = sbase[ba->stream] + ba->offset, step = sstride[ba->stream], bytes = (need - 1u) * step + ba->comps;
+			const uint8_t *q = gow_guest_range_valid(first, bytes) ? (const uint8_t *)gow_guest_host_ptr(first, bytes) : 0;
+			uint32_t top = 0;
+			for (uint32_t v = 0; q && v < need; ++v, q += step)
+				for (uint32_t k = 0; k < ba->comps; ++k)
+					top = q[k] > top ? q[k] : top;
+			if (q) {
+				vb->bones = top + 1u;
+				vb->bone_at = (uint32_t)ba->stream << 16 | ba->offset | 0x80000000u;
+			}
+		}
+		vb->alpha_min = L->color_at ? native_alpha_min(&at[L->color_at - 1u], sbase, sstride, need) : 0.f;
 		g_rb_verts += need;
 		g_rb_bytes += out_stride * need;
 		TEND(4);
@@ -5289,17 +5374,45 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	uint32_t vr = gxm_gpu_shader_uniform_regs(vs), fr = gxm_gpu_shader_uniform_regs(ps);
 	if (vr > 256u || fr > 256u)
 		NATIVE_FAIL(11);
+	/* no more of the vertex block than the draw reads: copying all of every draw's was the largest of its steps on the
+	 * console (4 to 4.6 ms a frame in fights) */
+	uint32_t vread = L->uregs;
+	if (L->bone_at && vb->bone_at == ((uint32_t)at[L->bone_at - 1u].stream << 16 | at[L->bone_at - 1u].offset | 0x80000000u) &&
+		vb->bones <= 16u) {
+		uint32_t upto = (L->bone_word + vb->bones * 16u + 3u) / 4u;
+		vread = upto < vread ? upto : vread;
+	}
 	/* where the shader allows, the GPU loads the block from memory: the CPU writes it once, not into a float array
 	 * that xsdk's setter then copies into the command stream through its own copy (vulkan4xenon, milestone 7) */
 	uint32_t skip, total;
 	volatile uint32_t *ud;
-	if (vr && (ud = gxm_gpu_uniform_space(vs, &n.vu_gpu, &skip, &total)) != 0)
-		native_uniforms_gpu(s->vertex_uniforms, vr, ud, skip, total);
+	if (vr && (ud = gxm_gpu_uniform_space(vs, vread, &n.vu_gpu, &skip, &total, &n.vu_regs)) != 0)
+		native_uniforms_gpu(s->vertex_uniforms, vread && vread < vr ? vread : vr, ud, skip, total);
 	else
 		native_uniforms(s->vertex_uniforms, vr, vu);
-	if (fr && (ud = gxm_gpu_uniform_space(ps, &n.fu_gpu, &skip, &total)) != 0)
+	/* the fragment block (a register or two) is nearly always one of the last draws': theirs is loaded again. (Not one
+	 * of many draws ago: the ring comes round) */
+	static struct { const GxmGpuShader *ps; uint32_t frame, seq, gpu, regs; uint8_t was[64]; } same[4];
+	static uint32_t seq;
+	const void *fhost = fr && fr <= 4u && s->fragment_uniforms && gow_guest_range_valid(s->fragment_uniforms, fr * 16u)
+		? gow_guest_host_ptr(s->fragment_uniforms, fr * 16u) : 0;
+	uint32_t slot = ((uint32_t)(uintptr_t)ps >> 6 ^ (fhost ? *(const uint8_t *)fhost : 0u)) & 3u;
+	++seq;
+	if (fhost && same[slot].ps == ps && same[slot].frame == frame && seq - same[slot].seq < 256u &&
+		!memcmp(same[slot].was, fhost, fr * 16u)) {
+		n.fu_gpu = same[slot].gpu;
+		n.fu_regs = same[slot].regs;
+	} else if (fr && (ud = gxm_gpu_uniform_space(ps, 0, &n.fu_gpu, &skip, &total, &n.fu_regs)) != 0) {
 		native_uniforms_gpu(s->fragment_uniforms, fr, ud, skip, total);
-	else
+		if (fhost) {
+			same[slot].ps = ps;
+			same[slot].frame = frame;
+			same[slot].seq = seq;
+			same[slot].gpu = n.fu_gpu;
+			same[slot].regs = n.fu_regs;
+			memcpy(same[slot].was, fhost, fr * 16u);
+		}
+	} else
 		native_uniforms(s->fragment_uniforms, fr, fu);
 	if ((gxm_gpu_debug & 0x1000u) && !n.vu_gpu && gxm_gpu_frame() % 150u < 24u && d->vp.light_dir >= 0 && d->vp.light_color >= 0 &&
 		d->vp.ambient >= 0 && (uint32_t)d->vp.ambient + 4u <= vr * 4u && (uint32_t)d->vp.light_color + 8u <= vr * 4u) {
@@ -5318,6 +5431,11 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 		n.palette[u] = s->texture_palette[u];
 		n.clamp[u] = u == 0u ? d->clamp : false;
 	}
+	/* a solid mesh: in the world's pass, writing depth, its vertices opaque and no alpha test. Its texture's alpha is
+	 * then gloss, not cover, if hardly any of it is near 0 (texture_of, gxm_gpu.c): blended by it, the battlefield showed
+	 * through the gilt ring of the floor before the giant Ares (God of War I, Athens) */
+	n.solid = d->blend && (d->blend_info & 0xFFFF0Fu) == 0x51110Fu && s->depth_write && L->plain && d->fp.alpha_test < 0 &&
+		d->fp.fkind == 0 && vb->alpha_min > 0.95f && !(gxm_gpu_debug & 0x2000u);
 	gpu_state(d, &n.st);
 	/* the game's own blend: its shaders write what GXM blends (gpu_state's turns are for the emulated shaders) */
 	n.st.blend = d->blend;
@@ -5604,7 +5722,7 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	}
 	/* on the GPU, a large draw reads only the bones its vertices use (gpu_mesh); the CPU's paths read them all */
 	if (d.vp.bones >= 0 && s->vertex_uniforms && (!GPU_ON() || count <= 96u || count == 288u || count == 204u ||
-		count == 207u || count == 228u || count == 144u)) { /* (the circle's layers: replace_qte, replace_floating_circle) */
+		count == 207u || count == 228u || count == 144u || count == 276u || count == 279u)) { /* (the circle's layers: replace_qte, replace_floating_circle) */
 		uint32_t B = s->vertex_uniforms + (uint32_t)d.vp.bones * 4u;
 		for (int b = 0; b < 16; ++b)
 			for (int k = 0; k < 16; ++k)
