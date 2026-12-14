@@ -1,237 +1,248 @@
-# God of War Collection — port para Xbox 360
+# God of War Collection — Xbox 360 port
 
-Port homebrew nativo para Xbox 360 do *God of War Collection* do PS Vita. O código ARM dos jogos é recompilado
-estaticamente para C (VitaRecompiler/Nativ), compilado para o PowerPC do Xbox 360 (Xenon) e roda sobre um runtime que
-reimplementa o sistema do Vita (kernel, arquivos, áudio NGS/ATRAC9, controles) e traduz o GXM para a GPU Xenos.
-O `xsdk` gera um `.xex` sem assinatura: precisa de console RGH/JTAG.
+A native Xbox 360 homebrew port of the PS Vita's *God of War Collection*. The games' ARM code is statically recompiled
+to C (VitaRecompiler/Nativ), compiled for the Xbox 360's PowerPC (Xenon), and runs on a runtime that reimplements the
+Vita's system (kernel, files, NGS/ATRAC9 audio, controls) and translates GXM to the Xenos GPU.
+`xsdk` produces an unsigned `.xex`: an RGH/JTAG console is required.
 
-**Nenhum arquivo do jogo está neste repositório.** Os módulos recompilados, as imagens `.img` e os dados (`exec/`,
-`System.psarc`) vêm da sua própria cópia do jogo do Vita (PCSA00126).
+**No game file is in this repository.** The recompiled modules, the `.img` images and the data (`exec/`,
+`System.psarc`) come from your own copy of the Vita game (PCSA00126).
 
-## Estado atual
+## Current status
 
-Os dois jogos rodam no **console Xbox 360 RGH/JTAG real** e no **X360 Mobile** (emulador baseado no Xenia, Android).
-No console, os gráficos aparecem corretos, inclusive a névoa.
+Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a Xenia-based emulator for Android).
 
-| | Jogável (estimativa) | Situação |
+| | Playable (estimate) | Status |
 |---|---|---|
-| **God of War** | **~55%** | Menu da coleção, menus, cutscenes e gameplay funcionam; no console, jogado do navio até Atenas |
-| **God of War II** | **~50%** | Inicia pelo menu da coleção, cutscenes e gameplay funcionam; no console, jogado de Rodes até os Corcéis do Tempo |
+| **God of War** | **~55%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship to Athens |
+| **God of War II** | **~50%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes to the Steeds of Time |
 
-A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, não do código:
+The percentage estimates how much of the game works end to end, not how much of the code is done:
 
-| Parte | GoW | GoW II |
+| Part | GoW | GoW II |
 |---|---|---|
-| Boot, menu da coleção e troca entre os jogos | ✅ | ✅ |
-| Menus do jogo (título, pausa, opções, Power-Up) | ✅ | ✅ (menos testado) |
-| Cutscenes (vídeos Bink) com cores corretas | ✅ | ✅ |
-| Cutscenes sem travar (vídeos convertidos para MPEG-1, `movies_x360/`) | ✅ | ✅ |
-| Gameplay | ✅ testado do navio até Atenas | ✅ testado de Rodes até os Corcéis do Tempo |
-| Áudio (música, vozes, efeitos) | ✅ | ✅ |
-| Idioma: inglês, português do Brasil ou espanhol (tela de escolha ao iniciar) | ✅ | ✅ |
-| Salvar o progresso | ✅ o save feito no console carrega | ✅ gravado no console |
-| Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
-| Gráficos no console | ✅ sem glitches; névoa correta | ✅ sem glitches; névoa correta |
-| Desempenho no console ([medições](#velocidade-no-console)) | ⚠️ ~30 fps em cenas leves e médias; ~22–28 fps nas pesadas | ⚠️ ~30 fps em cenas leves e médias; ~22 fps nas pesadas |
-| Desempenho no celular (X360 Mobile) | ⚠️ 17–20 fps em combate no navio | ⚠️ 13–18 fps em Rodes (~700 modelos) |
-| Console Xbox 360 real | ✅ roda | ✅ roda |
-| Jogo inteiro do começo ao fim | ❌ não testado | ❌ não testado |
+| Boot, collection menu and switching between games | ✅ | ✅ |
+| Game menus (title, pause, options, power-up) | ✅ | ✅ (less tested) |
+| Cutscenes (Bink videos) with correct colours | ✅ | ✅ |
+| Smooth cutscenes (videos converted to MPEG-1, `movies_x360/`) | ✅ | ✅ |
+| Gameplay | ✅ tested from the ship to Athens | ✅ tested from Rhodes to the Steeds of Time |
+| Audio (music, voices, effects) | ✅ | ✅ |
+| Language: English, Brazilian Portuguese or Spanish (chosen on a start-up screen) | ✅ | ✅ |
+| Saving | ✅ saves made on the console load | ✅ saved on the console |
+| Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
+| Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery and the snow show wrong textures |
+| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ ~30 fps in light and medium scenes; ~22–28 fps in heavy ones | ⚠️ ~30 fps in light and medium scenes; ~22 fps in heavy ones |
+| Performance on a phone (X360 Mobile) | ⚠️ 17–20 fps fighting on the ship | ⚠️ 13–18 fps in Rhodes (~700 models) |
+| Real Xbox 360 console | ✅ runs | ✅ runs |
+| Whole game from start to finish | ❌ not tested | ❌ not tested |
 
-### Velocidade no console
+### Speed on the console
 
-Medida num Xbox 360 real, pelas linhas `gow: times:` que o port grava a cada 5 segundos. O jogo tem o limite de 30 fps
-do Vita. Cada linha traz a mediana de três épocas: builds de 10 e 11/12/2026 (308 medições), build de 13/12 (1.433) e
-build atual, jogado em 14/12 (434). Entre parênteses, a faixa em que ficam 80% das medições do build atual; "modelos"
-são os desenhos 3D por quadro.
+Measured on a real Xbox 360 from the `gow: times:` lines the port logs every 5 seconds. The game keeps the Vita's 30 fps
+limit. Each row gives the median of three periods: the builds of 10 and 11 December 2026 (308 samples), the build of
+13 December (1,433) and the build played on 14 December (434). In brackets, the range holding 80% of that last build's
+samples; "models" are the 3D draws in a frame.
 
-| Cena | God of War | God of War II |
+| Scene | God of War | God of War II |
 |---|---|---|
-| Leve (100–300 modelos: menus, salas pequenas) | 30,0 → 30,0 → 30,0 fps (29,9–30,1) | 30,0 → 30,0 → 30,0 fps (29,5–30,1) |
-| Média (300–600) | 21,0 → 30,0 → 30,0 fps (27,9–30,2) | 29,6 → 29,9 → 30,0 fps (25,8–30,2) |
-| Pesada (600–800) | 18,2 → 25,1 → 28,2 fps (25,2–30,2) | 19,8 → 24,7 → 22,2 fps (18,2–28,7) |
-| Muito pesada (800+) | 17,4 → 22,9 → 21,9 fps (20,0–27,3) | 16,9 → 22,1 → 22,1 fps (19,7–23,6) |
+| Light (100–300 models: menus, small rooms) | 30.0 → 30.0 → 30.0 fps (29.9–30.1) | 30.0 → 30.0 → 30.0 fps (29.5–30.1) |
+| Medium (300–600) | 21.0 → 30.0 → 30.0 fps (27.9–30.2) | 29.6 → 29.9 → 30.0 fps (25.8–30.2) |
+| Heavy (600–800) | 18.2 → 25.1 → 28.2 fps (25.2–30.2) | 19.8 → 24.7 → 22.2 fps (18.2–28.7) |
+| Very heavy (800+) | 17.4 → 22.9 → 21.9 fps (20.0–27.3) | 16.9 → 22.1 → 22.1 fps (19.7–23.6) |
 
-Para comparar: em 1º/12/2026 o combate do God of War II rodava a 8–10 fps no console. As sessões não passam pelas mesmas
-cenas, então diferenças pequenas não dizem muito, e o build atual tem poucas medições de cenas pesadas (67 no God of War
-e 23 no II). O build de 13/12 ainda prendia as cenas pesadas em 25 fps; o atual não tem essa trava.
+For comparison, on 1 December 2026 fights in God of War II ran at 8–10 fps on the console. The sessions don't go through
+the same scenes, so small differences mean little, and the last build has few samples of heavy scenes (67 in God of War,
+23 in II). The 13 December build still locked heavy scenes to 25 fps; later ones have no such lock. The
+heavy-scene work listed first below is newer than these figures and has not been measured on the console yet.
 
-### Mudanças no framerate
+### Framerate changes
 
-- **Código do jogo reescrito para o processador do Xbox** (build de 13/12/2026). As funções
-  recompiladas passavam todos os registradores pela memória a cada chamada, o que o Xenon paga com dezenas de ciclos
-  por leitura. Agora os argumentos e resultados vão em registradores, as comparações viram comparações diretas e os
-  salvamentos desnecessários na pilha saíram. Num arquivo grande do God of War II, de 358.618 para cerca de 126.000
-  instruções; o XEX do jogo caiu de 38 para 18 MB.
-- **Menos trabalho por desenho.** O formato dos vértices e os shaders de cada programa são resolvidos uma vez, e não a
-  cada desenho; modelos desenhados pelos shaders do jogo pulam a preparação do caminho emulado.
-  Com as duas mudanças, no X360 Mobile, na mesma cena: no God of War I o processo principal foi de 37–42 para ~25 ms
-  por quadro e o desenho de 23–33 para 12–14 ms; no II, de ~45 para ~27 ms e de ~19 para ~14 ms. Lá os fps não mudam,
-  porque o celular passa a esperar pela GPU; no console, onde essa espera é zero, o ganho está na tabela acima.
-- **Menu do God of War II sem a parada ao abrir.** O primeiro desenho 3D lia do pendrive o pacote de shaders inteiro
-  (3,8 s parado), e o primeiro texto, a fonte (~1 s). Os dois agora são lidos em segundo plano desde o início, em
-  blocos grandes. Confirmado no console: os shaders ficam prontos em 0,9 s, sem parar o jogo.
-- **Log em segundo plano.** Cada linha era gravada no pendrive pela própria thread do jogo, o que custava alguns
-  milissegundos justamente quando algo novo aparecia na cena.
-- **Locks do jogo mais baratos.** Travar e destravar sem disputa não acorda mais a fila nem consulta oito variáveis de
-  thread (2 a 6% da thread principal, por volta de mil chamadas por quadro).
-- **Texturas e parâmetros.** Níveis de mip calculados dois canais por vez, parâmetros de shader copiados em bloco.
-- **30 fps como alvo em todas as cenas**: a trava de 25 fps das cenas pesadas saiu.
-- **O desenho escolhe o núcleo mais rápido.** Nas cenas acima de 35 ms por quadro, o jogo mede o desenho na thread
-  Render e numa thread própria em outros núcleos, e fica com o que for mais rápido naquele console. No console, nas
-  cenas acima de 600 modelos, a thread própria rendeu 25,9 fps contra 21,7 na Render no God of War, e 22,4 contra 19,8 no
-  II (este com só 3 medições na Render). A troca ainda demora a acontecer.
+- **Heavy scenes, newest code (not yet measured on the console).** A draw copies only the shader parameters its program
+  and its vertices' bones really use, and a fragment parameter block equal to a recent draw's is reused: 25–30% less
+  time in that step on X360 Mobile, where the total fps did not change. Drawing now starts on its own thread, and
+  trials of the slower Render thread are rarer and end early.
+- **Game code rewritten for the Xbox's processor** (build of 13 December 2026). The recompiled functions passed every
+  register through memory on each call, which costs the Xenon dozens of cycles per read. Arguments and results now go in
+  registers, comparisons became direct comparisons and needless stack saves are gone. One large God of War II file went
+  from 358,618 to about 126,000 instructions; the game's XEX shrank from 38 to 18 MB.
+- **Less work per draw.** Each program's vertex format and shaders are resolved once rather than at every draw, and
+  models drawn by the game's own shaders skip the emulated path's setup. With both changes, on X360 Mobile in the same
+  scene: in God of War the main thread went from 37–42 to ~25 ms a frame and drawing from 23–33 to 12–14 ms; in II, from
+  ~45 to ~27 ms and from ~19 to ~14 ms. The fps don't change there, since the phone then waits for its GPU; on the
+  console, where that wait is zero, the gain is in the table above.
+- **No freeze when God of War II's menu opens.** The first 3D draw read the whole shader pack from the USB drive (3.8 s
+  stopped) and the first text read the font (~1 s). Both are now read in the background from the start, in large blocks.
+  Confirmed on the console: the shaders are ready in 0.9 s without stopping the game.
+- **Background logging.** Each line was written to the USB drive by the game's own thread, costing milliseconds just as
+  something new appeared in the scene.
+- **Cheaper locks.** Uncontended locks no longer wake the queue or look up eight thread variables (2 to 6% of the main
+  thread, about a thousand calls a frame).
+- **Textures and parameters.** Mip levels are computed two channels at a time and shader parameters copied in blocks.
+- **30 fps is the target in every scene**: the 25 fps lock of heavy scenes is gone.
+- **Drawing picks the fastest core.** In scenes above 35 ms a frame, the port times drawing on the Render thread and on
+  a thread of its own on other cores, and keeps the faster one for that console. In scenes above 600 models on the
+  console, its own thread gave 25.9 fps against 21.7 on Render in God of War, and 22.4 against 19.8 in II (the latter
+  with only 3 Render samples).
 
 ### God of War
 
-Capturas dos dois jogos no X360 Mobile, em português (12 e 13/12/2026).
+Screenshots of both games on X360 Mobile, in Portuguese (12 and 13 December 2026).
 
 | | |
 |---|---|
-| ![Menu](docs/screenshots/gow1_menu.jpg) | ![Atenas](docs/screenshots/gow1_atenas.jpg) |
-| ![Altar, com o aviso RT](docs/screenshots/gow1_altar.jpg) | ![Kratos diante de um baú](docs/screenshots/gow1_bau.jpg) |
+| ![Menu](docs/screenshots/gow1_menu.jpg) | ![Athens](docs/screenshots/gow1_atenas.jpg) |
+| ![Altar with the RT prompt](docs/screenshots/gow1_altar.jpg) | ![Kratos in front of a chest](docs/screenshots/gow1_bau.jpg) |
 
 ### God of War II
 
 | | |
 |---|---|
-| ![Menu](docs/screenshots/gow2_menu.jpg) | ![Rodes](docs/screenshots/gow2_rodes.jpg) |
-| ![Combate em Rodes](docs/screenshots/gow2_combate_1.jpg) | ![Combate em Rodes](docs/screenshots/gow2_combate_2.jpg) |
+| ![Menu](docs/screenshots/gow2_menu.jpg) | ![Rhodes](docs/screenshots/gow2_rodes.jpg) |
+| ![Fighting in Rhodes](docs/screenshots/gow2_combate_1.jpg) | ![Fighting in Rhodes](docs/screenshots/gow2_combate_2.jpg) |
 
-### Corrigido recentemente
+### Recently fixed
 
-- **Salvar no GoW II:** depois de aceitar salvar, o jogo pergunta "Create new God of War II file?" com **No** já marcado;
-  apertar A duas vezes cancelava sem aviso. Agora o port responde Yes e o jogo vai direto à lista de saves.
-- **Tutorial do GoW II:** "Ataque Leve" mostrava B; agora mostra X (o jogo desenha esse quadrado em vermelho).
-- **Data dos saves** (apareciam como 1905): a conversão de data e a data dos arquivos foram corrigidas.
-- **Espanhol:** terceira bandeira na tela de idioma. São os textos, menus e vozes oficiais da edição americana
-  (En/Fr/Es): o jogo os carrega sozinho quando o sistema responde "espanhol". As cópias em `es/` trocam os nomes de
-  botão do PlayStation pelos do Xbox e corrigem os textos do God of War I, que perdiam letras depois dos acentos.
-- **Português do Brasil:** ao ligar, uma tela com as bandeiras dos EUA, do Brasil e da Espanha escolhe o idioma
-  (direcional e A).
-  Em português, aviso de saúde, menus, legendas, tutoriais e textos dos dois jogos vêm da tradução da versão Android,
-  aplicada por ferramentas deste repositório (`tools/make_translation.py`, `tools/flp_labels.py`,
-  `tools/make_font_ptbr.py`) a cópias dos arquivos do jogo em `pt-BR/`. A fonte ganhou `ã` e `õ`, e as maiúsculas
-  acentuadas aparecem como versaletes acentuadas (`VOCê`), porque na fonte do jogo as maiúsculas acentuadas são ícones
-  de botão. A escolha fica em `language.txt` e passa para o `gow2.xex`.
-- **Controles como no PS2:** o port se apresenta ao jogo como um PS TV, que tem L2/R2/L3/R3 próprios e não usa os
-  painéis de toque: LB defender, RB agarrar/interagir, LT magia, RT abrir baús, portas e mecanismos, LS + RS Fúria
-  dos Deuses. No GoW II o RT também interage, como no GoW I. Os ícones dos menus aparecem como botões do Xbox. `handheld.txt` ao lado do XEX volta ao modo do Vita.
-- **Cutscenes mais fluidas e nítidas:** o MPEG é decodificado numa thread própria, alguns quadros à frente, e enviado
-  à GPU já pronto (antes caía para ~18 fps no console). Durante os vídeos, a imagem é ampliada para a tela com filtro
-  bicúbico e um leve realce de nitidez, em vez do bilinear.
-- **Velocidade do jogo equilibrada:** o passo de simulação acompanha o tempo real em passos de 1/30 e 1/20 s
-  alternados e suavizados, sem saltos bruscos de velocidade em combate (`fixed_step.txt`: passo fixo de 1/30 s;
-  `real_step.txt`: o passo original do jogo).
-- **Queda do GoW II no console:** uma otimização de chamadas de função regravava valores antigos nos registradores
-  depois de alguns saltos internos, e o interpretador de scripts lia um nome nulo. Agora ela vale só para chamadas
-  normais; conferido com 1,7 bilhão de registradores verificados num build de teste no PC.
-- **Baús, altares de save e inimigos que não apareciam:** a análise do código cortava em dois algumas funções dos dois
-  jogos, e a segunda metade perdia o endereço de retorno. Com isso, objetos criados pela fase ficavam sem tipo: no GoW II
-  os baús e o altar não existiam, nem o aviso do botão. `tools/join_functions.py` junta essas funções antes de gerar o
-  código. No teste no PC, o baú abre, o altar grava e o save volta no altar; no GoW I, o jogo segue depois dos dois
-  ciclopes com bolas de ferro de Atenas até a área seguinte.
-- **Ícone da Fúria:** o desenho do medidor não recebe mais o botão B por cima.
-- **Botões dos quick time events:** A, B, X e Y aparecem animados (apertando) sobre o disco de pedra do jogo, e o B
-  também gira. O círculo 3D que flutua na cena (as mulheres do barco, inimigos prontos para o golpe final) virou um B. O "aperte sem parar" segue o ritmo do jogo, e as teclas L1, R1, L2 e R2
-  viram LB, RB, LT e RT também nas mensagens. O analógico e as setas continuam com o desenho do jogo.
-- **Aviso de interagir do God of War I:** baús, portas e altares mostram a tecla RT inteira, sem restos do R2.
-- **Olhar da Medusa e inimigos que sumiam:** ao petrificar, o jogo troca os shaders do inimigo, e 1152 shaders de
-  personagens liam as matrizes dos ossos duas palavras antes do lugar: o modelo sumia ou se esticava em linhas.
-  Corrigido em `tools/spv2glsl.py` e visto no X360 Mobile; no console, os shaders corrigidos já rodaram. Um `shaders_x360.pack` antigo precisa ser refeito.
-- **Linhas do jogo:** os desenhos feitos de linhas, antes deixados de fora, agora aparecem.
-- **Magia do God of War I:** durante a Fúria de Poseidon a tela ficava alaranjada. O jogo troca a névoa por uma que
-  subtrai cor, e o port a somava; agora o cenário escurece e os raios o iluminam.
-- **Memória da GPU:** a reserva de texturas e malhas passou de 64 para 80 MiB. Ela enchia nas lutas e nas magias e
-  descartava centenas de itens de uma vez. Ainda sem medição no console.
-- **Glitches gráficos e névoa:** no console não aparecem mais. As piscadas que restam acontecem só no X360 Mobile.
-- **Desempenho:** sem frameskip, threads do jogo distribuídas nos três núcleos, memória do jogo
-  numa janela linear, chamadas de função mais baratas e vértices copiados para a GPU 8 bytes por vez.
+- **See-through floor before the giant Ares (God of War, Athens):** the battlefield's soldiers and fires showed through
+  the floor's gilt ring and Omega symbols. Their texture's alpha is gloss, not transparency, and the mesh was blended by
+  it. Solid meshes with such a texture are now drawn opaque. Seen fixed on X360 Mobile; not yet checked on the console.
+- **"Press repeatedly" buttons:** the B of chests and quick time events no longer spins. It faces the player and is
+  pressed in and out, in both games. Seen on the PC test build in God of War; not yet checked on the console.
+- **Medusa's Gaze and vanishing enemies:** when petrifying, the game swaps the enemy's shaders, and 1152 character
+  shaders read the bone matrices two words too early: the model vanished or stretched into lines. Fixed in
+  `tools/spv2glsl.py` and **confirmed on the console**. An old `shaders_x360.pack` has to be rebuilt.
+- **Saving in GoW II:** after you accept to save, the game asks "Create new God of War II file?" with **No** already
+  selected, so pressing A twice cancelled silently. The port now answers Yes and the game goes straight to the save list.
+- **GoW II tutorial:** "Light Attack" showed B; it now shows X (the game draws that square in red).
+- **Save dates** (they appeared as 1905): the date conversion and the files' dates were fixed.
+- **Spanish:** a third flag on the language screen. These are the American release's (En/Fr/Es) official texts, menus and
+  voices: the game loads them by itself when the system answers "Spanish". The copies in `es/` replace the PlayStation
+  button names with the Xbox ones and repair God of War's texts, which lost letters after accents.
+- **Brazilian Portuguese:** at start-up, a screen with the US, Brazilian and Spanish flags picks the language (D-pad and
+  A). In Portuguese, the health warning, menus, subtitles, tutorials and texts of both games come from the Android
+  version's translation, applied by this repository's tools (`tools/make_translation.py`, `tools/flp_labels.py`,
+  `tools/make_font_ptbr.py`) to copies of the game files in `pt-BR/`. The font gained `ã` and `õ`, and accented capitals
+  appear as accented small capitals (`VOCê`), because the game font uses the accented capitals for button icons. The
+  choice is kept in `language.txt` and carries over to `gow2.xex`.
+- **PS2-style controls:** the port presents itself to the game as a PS TV, which has real L2/R2/L3/R3 buttons and
+  doesn't use the touch panels: LB block, RB grab/interact, LT magic, RT open chests, doors and mechanisms, LS + RS Rage
+  of the Gods. In GoW II, RT also interacts, as in GoW I. Menu icons appear as Xbox buttons. `handheld.txt` next to
+  the XEX brings back the Vita's mode.
+- **Smoother, sharper cutscenes:** the MPEG is decoded on its own thread, a few frames ahead, and handed to the GPU ready
+  (it used to drop to ~18 fps on the console). Videos are enlarged to the screen with a bicubic filter and slight
+  sharpening instead of bilinear.
+- **Even game speed:** the simulation step follows real time in smoothed, alternating 1/30 and 1/20 s steps, without
+  abrupt speed changes in fights (`fixed_step.txt`: a fixed 1/30 s step; `real_step.txt`: the game's original step).
+- **GoW II crash on the console:** a function-call optimisation wrote old values back to registers after some internal
+  jumps, and the script interpreter read a null name. It now applies only to ordinary calls; checked with 1.7 billion
+  registers verified in a PC test build.
+- **Chests, save altars and enemies that never appeared:** the code analysis cut some functions of both games in two, and
+  the second half lost the return address, leaving objects created by the level without a type: in GoW II the chests and
+  the altar did not exist, nor did the button prompt. `tools/join_functions.py` joins those functions before the code is
+  generated. In the PC test the chest opens, the altar saves and the save returns to the altar; in GoW I the game goes on
+  past Athens' two cyclopes with iron balls into the next area.
+- **Rage icon:** the meter's drawing no longer gets a B button on top of it.
+- **Quick time event buttons:** A, B, X and Y appear animated (being pressed) over the game's stone disc. The 3D circle
+  that floats in the scene (enemies ready for the finishing blow) became a B. "Press repeatedly" follows the game's
+  rhythm, and the L1, R1, L2 and R2 keys become LB, RB, LT and RT in messages too. The stick and the arrows keep the
+  game's drawing.
+- **God of War's interact prompt:** chests, doors and altars show the name RT, with no remains of R2.
+- **Line drawings:** the game's draws made of lines, once left out, now appear.
+- **God of War's magic:** the screen turned orange during Poseidon's Rage. The game swaps the fog for one that subtracts
+  colour, and the port added it; the scenery now darkens and the lightning lights it up.
+- **GPU memory:** the texture and mesh pool went from 64 to 80 MiB. It used to fill up in fights and magics and drop
+  hundreds of items at once. On the console it still fills up now and then (about 20 times in a session).
+- **Performance:** no frameskip, the game's threads spread over the three cores, game memory in a linear window, cheaper
+  function calls and vertices copied to the GPU 8 bytes at a time.
+- **Kratos's face in GoW's menu:** it no longer flickers or shows patches. The models' second light was written to the
+  wrong place in the shader parameters and changed from one draw to the next.
+- **Crash after some minutes:** the vertex ring wrote past its own end.
+- **Cutscenes:** they fill the screen, without the original video's black borders.
 
-- **Rosto do Kratos no menu do GoW:** não pisca mais nem tem remendos. A segunda luz dos modelos era gravada na posição
-  errada dos parâmetros do shader e mudava de um desenho para o outro.
-- **Queda do jogo depois de minutos:** o anel de vértices escrevia além do próprio fim.
-- **Cutscenes:** preenchem a tela, sem as bordas pretas do vídeo original.
+### Known issues
 
-### Problemas conhecidos
+- **Wrong textures in God of War II, seen on the console:** Typhon's scenery and the snow. Under investigation.
+- **The mountains behind the giant Ares (God of War)** were also reported wrong on the console. They look right on X360
+  Mobile, so this is still open.
+- **Heavy scenes don't reach 30 fps yet.** Above 600 models the Render thread took 35–46 ms a frame on the console, and
+  30 fps needs 33 ms. With drawing on its own thread, the limit becomes the game's logic (main thread): 30–42 ms, more
+  in God of War II.
+- Some models, the sky or the floor flicker for a frame on X360 Mobile; this has only been seen there.
+- `SndStreamBufferLocationTracker full` messages in the audio log.
+- **Save dates** come from the Xbox's clock. If the console's clock is wrong (without a battery it goes back to 2005),
+  saves get the wrong date: set the time in the system settings.
+- In GoW II in Portuguese, "Espartano" on the difficulty screen touches the "(Normal)" beside it when selected (the menu
+  has fixed columns for the shorter English name).
 
-- **As cenas pesadas ainda não chegam a 30 fps.** Acima de 600 modelos a thread Render leva 35–46 ms por
-  quadro no console, e 30 fps pedem 33 ms. Com o desenho em thread própria, o limite passa a ser a lógica do jogo
-  (thread principal): 30–42 ms, mais no God of War II.
-- Piscadas de alguns modelos só no X360 Mobile.
-- Mensagem `SndStreamBufferLocationTracker full` no log de áudio do GoW II.
-- **Datas dos saves:** vêm do relógio do Xbox. Com o relógio do console errado (sem bateria ele volta a 2005), os saves
-  saem com a data errada: acerte a hora nas configurações do sistema.
-- No GoW II em português, o "Espartano" da escolha de dificuldade encosta no "(Normal)" ao lado quando selecionado (o
-  menu tem colunas fixas para o nome em inglês, mais curto).
+## Installing on the console (RGH/JTAG)
 
-## Instalação no console (RGH/JTAG)
-
-Uma pasta no pendrive ou no HD, como os outros jogos homebrew, aberta pelo `default.xex`:
+One folder on the USB drive or hard disk, like other homebrew games, opened through `default.xex`:
 
 ```
 God Of War Collection/
-  default.xex      menu da coleção + God of War
-  gow2.xex         God of War II (o menu abre sozinho ao escolher o GoW II)
-  cover.jpeg       capa
+  default.xex      collection menu + God of War
+  gow2.xex         God of War II (the menu opens it when you choose GoW II)
+  cover.jpeg       cover
   eboot.img gow1.img gow2.img libc.img libfios2.img
   System.psarc
   shaders_x360.pack
   xbox_font_gow1.bin xbox_font_gow2.bin
-  exec/            dados dos jogos (do Vita)
-  pt-BR/           a tradução (ver "Tradução"): System.psarc, exec/gow1_psp2_SCEA.psarc, exec/gow2_psp2_SCEA.psarc,
-                   xbox_font_gow1.bin, xbox_font_gow2.bin; sem ela, o português usa os arquivos em inglês
-  es/              o espanhol (ver "Tradução"): exec/gow1_psp2_SCEA.psarc, exec/gow2_psp2_SCEA.psarc; sem ela, o
-                   espanhol usa os textos originais do jogo, com os nomes de botão do PlayStation
-  language.txt     (criado pelo jogo) o idioma escolhido: en, pt-BR ou es
-  handheld.txt     (opcional, vazio) controles do Vita (L/R e painéis de toque) em vez dos do PS TV / PS2
-  movies_x360/     as cutscenes convertidas (tools/convert_movies.sh): sem ela, os vídeos tocam pelo Bink, travando
-  draw_thread.txt  (opcional) fixa onde o desenho roda, em vez de o jogo escolher: "0" na thread Render, "1", "3" ou
-                   "5" numa thread própria nessa thread do processador
-  old_cores.txt    (opcional, vazio) threads nos núcleos como antes, para comparar o desempenho
-  no_lazy_memory.txt (opcional, vazio) volta a entregar de uma vez toda a memória que o jogo reserva
-  frameskip.txt    (opcional, vazio) volta ao passo de tempo original do jogo, que pula quadros quando está lento
+  exec/            the games' data (from the Vita)
+  pt-BR/           the translation (see "Translation"): System.psarc, exec/gow1_psp2_SCEA.psarc,
+                   exec/gow2_psp2_SCEA.psarc, xbox_font_gow1.bin, xbox_font_gow2.bin; without it, Portuguese uses the
+                   English files
+  es/              Spanish (see "Spanish"): exec/gow1_psp2_SCEA.psarc, exec/gow2_psp2_SCEA.psarc; without it, Spanish
+                   uses the game's original texts, with the PlayStation button names
+  language.txt     (made by the game) the chosen language: en, pt-BR or es
+  handheld.txt     (optional, empty) the Vita's controls (L/R and touch panels) instead of the PS TV / PS2 ones
+  movies_x360/     the converted cutscenes (tools/convert_movies.sh): without it, videos play through Bink and stutter
+  draw_thread.txt  (optional) fixes where drawing runs instead of letting the game choose: "0" on the Render thread,
+                   "1", "3" or "5" on a thread of its own on that hardware thread
+  old_cores.txt    (optional, empty) threads on the cores as before, to compare performance
+  no_lazy_memory.txt (optional, empty) hands over all the memory the game reserves at once, as before
+  frameskip.txt    (optional, empty) the game's original time step, which skips frames when it's slow
 ```
 
-O jogo grava o log na mesma pasta: `default.log` (menu da coleção), `gow1.log` e `gow2.log`, com a memória livre e o
-que deu errado, se algo der. A cada 5 segundos uma linha `gow: times:` traz fps, tempo do quadro, e o tempo ocupado e de
-espera das duas threads do jogo que correm lado a lado: a principal (lógica) e a Render (desenho). Esperas acima de
-40 ms aparecem como `gow: long wait:`.
+The game writes its log in the same folder: `default.log` (collection menu), `gow1.log` and `gow2.log`, with the free
+memory and what went wrong, if anything did. Every 5 seconds a `gow: times:` line gives the fps, the frame time, and the
+busy and waiting time of the game's two parallel threads: main (logic) and Render (drawing). Waits above 40 ms appear as
+`gow: long wait:`.
 
-## Build
+## Building
 
-Nada do jogo vem neste repositório: o código recompilado, os dados, os shaders convertidos e as cutscenes são gerados
-localmente a partir da sua cópia do God of War Collection do Vita (PCSA00126) e nunca devem ser publicados.
+Nothing of the game comes in this repository: the recompiled code, the data, the converted shaders and the cutscenes are
+generated locally from your own copy of the Vita's God of War Collection (PCSA00126) and must never be published.
 
-### 1. Ferramentas
+### 1. Tools
 
-- O SDK [xsdk](../xsdk) e a toolchain PowerPC dele (`powerpc-xsdk-elf-gcc`), seguindo `xsdk/docs/GETTING_STARTED.md`.
-- CMake ≥ 3.20, Ninja e Python 3.
-- Uns 100 GB livres e paciência: cada XEX leva ~45 min para compilar do zero (o código recompilado tem milhões de linhas).
+- The [xsdk](../xsdk) SDK and its PowerPC toolchain (`powerpc-xsdk-elf-gcc`), following `xsdk/docs/GETTING_STARTED.md`.
+- CMake ≥ 3.20, Ninja and Python 3.
+- About 100 GB free and some patience: each XEX takes ~45 min to compile from scratch (the recompiled code has millions
+  of lines).
 
-### 2. Entradas locais
+### 2. Local inputs
 
 ```
-../xsdk/          o SDK
-../gow_recomp/    a recompilação do jogo: eboot/, libc/, libfios2/, gow1_linked/, gow2_linked/, img/
+../xsdk/          the SDK
+../gow_recomp/    the game's recompilation: eboot/, libc/, libfios2/, gow1_linked/, gow2_linked/, img/
 ```
 
-O C de cada jogo sai do `recomp.py` do Nativ, depois de juntar as funções que a análise cortou em dois (sem isso, os
-baús e os altares do GoW II não aparecem):
+Each game's C comes from Nativ's `recomp.py`, after joining the functions the analysis cut in two (without this, GoW II's
+chests and altars don't appear):
 
 ```sh
 python3 tools/join_functions.py ../gow_recomp/gow2_linked/gow2.data.json ../gow_recomp/gow2_linked/gow2.joined.json
 python3 <nativ>/recompiler/recomp.py gow2.joined.json gow2.c --split 16 --module gow2
-python3 tools/namespace_module.py gow2_ ...     # o mesmo para o gow1
+python3 tools/namespace_module.py gow2_ ...     # the same for gow1
 ```
 
-### 3. Compilar os dois XEX
+### 3. Compiling the two XEXs
 
-O caminho do arquivo de toolchain não pode ter espaços (os flags de link do xsdk não são citados); se a pasta do
-projeto tiver, use um link:
+The toolchain file's path can't contain spaces (xsdk's link flags aren't quoted); if the project's folder does, use a
+link:
 
 ```sh
 ln -sfn "$(realpath ../xsdk)" ~/xsdk_link
-TC=/caminho/da/toolchain                 # a pasta com bin/powerpc-xsdk-elf-gcc
+TC=/path/to/toolchain                    # the folder with bin/powerpc-xsdk-elf-gcc
 REC="$(realpath ../gow_recomp)"
 COMMON=(-G Ninja -DCMAKE_TOOLCHAIN_FILE=$HOME/xsdk_link/cmake/xsdk.cmake -DXSDK_TOOLCHAIN="$TC"
   -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGOW_MENU_RECOMP_DIR="$REC"
@@ -241,42 +252,41 @@ cmake -S . -B build-gow2   "${COMMON[@]}" -DGOW_LINK_GOW1=OFF -DGOW_LINK_GOW2=ON
 cmake --build build-stage1 -j2 && cmake --build build-gow2 -j2
 ```
 
-Saídas: `build-stage1/gow_collection.xex` (vira `default.xex`) e `build-gow2/gow_collection.xex` (vira `gow2.xex`).
-O código gerado passa por `tools/vfp_big_endian.py` (registradores VFP no big-endian), `tools/call_protocol.py`
-(protocolo reduzido de chamadas), `tools/call_registers.py` (chamadas por registradores), `tools/flags.py`
-(comparações diretas), `tools/neon_locals.py` e `tools/recomp_hooks.py` (trechos trocados por código nativo
-ou por correções) antes de compilar.
+Outputs: `build-stage1/gow_collection.xex` (becomes `default.xex`) and `build-gow2/gow_collection.xex` (becomes
+`gow2.xex`). Before compiling, the generated code goes through `tools/vfp_big_endian.py` (VFP registers in big-endian),
+`tools/call_protocol.py` (reduced call protocol), `tools/call_registers.py` (calls through registers), `tools/flags.py`
+(direct comparisons), `tools/neon_locals.py` and `tools/recomp_hooks.py` (parts replaced by native code or fixes).
 
-### 4. Montar a pasta do jogo
+### 4. Putting the game folder together
 
-Copie os dois XEX e os dados para uma pasta com o layout de "Instalação no console" acima: `default.xex`, `gow2.xex`, as
-imagens `*.img` e `System.psarc` da recompilação, `exec/` do jogo decriptado, `shaders_x360.pack`, as fontes
-`xbox_font_*.bin` e `movies_x360/` (ver Cutscenes).
+Copy the two XEXs and the data to a folder laid out as in "Installing on the console" above: `default.xex`, `gow2.xex`,
+the recompilation's `*.img` images and `System.psarc`, the decrypted game's `exec/`, `shaders_x360.pack`, the
+`xbox_font_*.bin` fonts and `movies_x360/` (see "Cutscenes").
 
-### Tradução (português do Brasil)
+### Translation (Brazilian Portuguese)
 
-Os textos vêm da tradução da versão ps2 (`games/gow/traducoes/pt-BR/fontes/` daquele projeto: `gow1.txt`,
-`gow2.txt`, `rotulos_gow1.tsv`). As ferramentas daqui gravam cópias traduzidas dos arquivos do jogo, que vão para
-`pt-BR/` no pendrive e nunca para o repositório:
+The texts come from the ps2 version's translation (that project's `games/gow/traducoes/pt-BR/fontes/`: `gow1.txt`,
+`gow2.txt`, `rotulos_gow1.tsv`). The tools here write translated copies of the game's files, which go to `pt-BR/` on the
+USB drive and never to the repository:
 
 ```sh
 F=.../traducoes/pt-BR/fontes; O=pt-BR
 tools/make_translation.py gow1 gow_decrypted/exec/gow1_psp2_SCEA.psarc $F/gow1.txt $O/exec/gow1_psp2_SCEA.psarc $F/rotulos_gow1.tsv tools/rotulos_gow1_extra.tsv
 tools/make_translation.py gow2 gow_decrypted/exec/gow2_psp2_SCEA.psarc $F/gow2.txt $O/exec/gow2_psp2_SCEA.psarc \
     tools/mensagens_gow2_extra.txt
-tools/make_translation.py system System.psarc $O/System.psarc      # o aviso de saúde
-tools/make_font_ptbr.py xbox_font_gow1.bin $O/xbox_font_gow1.bin   # ã e õ na fonte
+tools/make_translation.py system System.psarc $O/System.psarc      # the health warning
+tools/make_font_ptbr.py xbox_font_gow1.bin $O/xbox_font_gow1.bin   # ã and õ in the font
 tools/make_font_ptbr.py xbox_font_gow2.bin $O/xbox_font_gow2.bin
 ```
 
-Nas fontes do Xbox (as de fora e as de `pt-BR/`), o `[R2Button]` das mensagens ("Aperte e segure [R2Button] para abrir
-baús") sai com o LB da fonte do port Android; o R2 do PS TV fica no RT. Para trocar, em cada uma:
+In the Xbox fonts (the main ones and those in `pt-BR/`), the messages' `[R2Button]` ("Press and hold [R2Button] to open
+chests") comes out as the Android port font's LB, while the PS TV's R2 is on RT. To change it, for each font:
 `tools/make_font_r2.py xbox_font_gowN.bin xbox_font_gowN.bin`.
 
-### Espanhol
+### Spanish
 
-A edição americana (En/Fr/Es) já traz o espanhol oficial. Estas cópias vão para `es/exec/` no pendrive e nunca para o
-repositório:
+The American release (En/Fr/Es) already has the official Spanish. These copies go to `es/exec/` on the USB drive and
+never to the repository:
 
 ```sh
 tools/make_translation.py es gow1 gow_decrypted/exec/gow1_psp2_SCEA.psarc es/exec/gow1_psp2_SCEA.psarc
@@ -285,27 +295,27 @@ tools/make_translation.py es gow2 gow_decrypted/exec/gow2_psp2_SCEA.psarc es/exe
 
 ### Cutscenes
 
-O Bink 2 recompilado decodifica uns 3 quadros por segundo no console, então as cutscenes são convertidas uma vez para
-MPEG-1 (tocadas por `runtime/vita/movie.c` com pl_mpeg; o Bink continua com o tempo e o som). A conversão usa o build
-x86 de teste (`host_test/`): o próprio Bink do jogo decodifica cada quadro e o ffmpeg codifica. São 114 vídeos, 2,1 GB,
-cerca de 4 horas com 3 em paralelo. A saída é dado do jogo: vai para o pendrive, nunca para o repositório.
+The recompiled Bink 2 decodes about 3 frames a second on the console, so the cutscenes are converted once to MPEG-1
+(played by `runtime/vita/movie.c` with pl_mpeg; Bink still provides the timing and the sound). The conversion uses the
+x86 test build (`host_test/`): the game's own Bink decodes each frame and ffmpeg encodes it. There are 114 videos, 2.1 GB,
+about 4 hours with 3 in parallel. The output is game data: it goes to the USB drive, never to the repository.
 
 ```sh
 tools/convert_movies.sh host_test/menu gow_recomp/img gow_decrypted movies_x360 3
 ```
 
-Os dois jogos ficam em XEXs separados porque o console dá 480 MB ao título: um XEX com os dois tinha 80 MB de
-código, e com o que os jogos reservam ao iniciar a memória acabava.
+The two games are in separate XEXs because the console gives a title 480 MB: one XEX with both had 80 MB of code, and
+memory ran out with what the games reserve at start-up.
 
-## Estrutura
+## Layout
 
-| Pasta | Responsabilidade |
+| Folder | Responsibility |
 |---|---|
-| `runtime/recompiler/` | ABI dos módulos recompilados, helpers do código gerado (big-endian) |
-| `runtime/vita/` | Runtime do Vita: kernel, threads, arquivos, NGS/ATRAC9, GXM (`gxm_soft.c`) |
-| `graphics/xenos/` | GPU Xenos: buffers, texturas, render targets, shaders (`gxm_gpu.c`, `shaders/`) |
-| `platform/xbox360/` | Ciclo de vida do título, controle |
-| `memory/` | Espaço de endereços do Vita e heap |
-| `games/gow1/`, `games/gow2/` | Perfis de cada jogo |
-| `assets/xbox_ui/` | Arte dos botões do Xbox, tela de controles e capa |
-| `tools/` | Conversão para big-endian, geração de arte e do banco de dados do título |
+| `runtime/recompiler/` | The recompiled modules' ABI, helpers for the generated code (big-endian) |
+| `runtime/vita/` | The Vita runtime: kernel, threads, files, NGS/ATRAC9, GXM (`gxm_soft.c`) |
+| `graphics/xenos/` | Xenos GPU: buffers, textures, render targets, shaders (`gxm_gpu.c`, `shaders/`) |
+| `platform/xbox360/` | Title life cycle, controller |
+| `memory/` | The Vita's address space and heap |
+| `games/gow1/`, `games/gow2/` | Each game's profile |
+| `assets/xbox_ui/` | Xbox button art, controls screen and cover |
+| `tools/` | Big-endian conversion, art and title database generation |
