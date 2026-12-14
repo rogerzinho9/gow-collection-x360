@@ -80,7 +80,7 @@ saiu depois, e essa versão ainda não foi medida no console.
 
 ### God of War
 
-Capturas de 13/12/2026 no X360 Mobile, com o jogo em português.
+Capturas dos dois jogos no X360 Mobile, em português (12 e 13/12/2026).
 
 | | |
 |---|---|
