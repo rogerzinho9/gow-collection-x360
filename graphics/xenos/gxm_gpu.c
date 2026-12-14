@@ -128,6 +128,8 @@ static XsdkTexture g_keys[2]; /* LB, RB */
 static bool g_have_keys;
 static XsdkTexture g_triggers[2]; /* LT, RT */
 static bool g_have_triggers;
+static XsdkTexture g_names[2]; /* the names LT, RT */
+static bool g_have_names;
 static bool g_have_buttons;
 
 static const XsdkVertexElement g_layout[] = {
@@ -1160,6 +1162,10 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 		uint32_t ts = gow_xbox_trigger_size;
 		g_have_triggers = make_texture(&g_triggers[0], ts, ts, gow_xbox_triggers) &&
 			make_texture(&g_triggers[1], ts, ts, gow_xbox_triggers + ts * ts);
+		extern const unsigned gow_xbox_name_w, gow_xbox_name_h;
+		extern const uint32_t gow_xbox_names[];
+		g_have_names = make_texture(&g_names[0], gow_xbox_name_w, gow_xbox_name_h, gow_xbox_names) &&
+			make_texture(&g_names[1], gow_xbox_name_w, gow_xbox_name_h, gow_xbox_names + gow_xbox_name_w * gow_xbox_name_h);
 		extern const unsigned gow_xbox_controls_w, gow_xbox_controls_h;
 		extern const uint32_t gow_xbox_controls[];
 		g_have_controls = make_texture(&g_controls_tex, gow_xbox_controls_w, gow_xbox_controls_h, gow_xbox_controls);
@@ -1622,9 +1628,8 @@ void gxm_gpu_trigger(float x0, float y0, float x1, float y1, int which, float al
 
 /* an animated Xbox prompt (the quick time events'): kind 0 a button (0 A, 1 B, 2 X, 3 Y), 1 a trigger (0 LT, 1 RT),
  * centred on cx, cy with half sizes rx, ry (rx smaller than ry: the button turning round, as GoW's own circle turns);
- * ring > 0: twelve dots around it, a bright one going round (spin: its place, in turns) */
-void gxm_gpu_icon(float cx, float cy, float rx, float ry, int kind, int which, float alpha, float ring, float spin,
-	const GxmGpuDraw *state)
+ * with the state's depth_test, at window depth z and behind what's nearer */
+void gxm_gpu_icon(float cx, float cy, float rx, float ry, int kind, int which, float alpha, float z, const GxmGpuDraw *state)
 {
 	if (!g_ready || (kind ? !g_have_triggers : !g_have_buttons))
 		return;
@@ -1632,24 +1637,29 @@ void gxm_gpu_icon(float cx, float cy, float rx, float ry, int kind, int which, f
 	if (g_cur) {
 		float a = alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha;
 		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE);
-		set_depth(false, 0, false);
+		set_depth(state->depth_test, XSDK_COMPARE_LESS_EQUAL, false);
 		set_scissor(state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1);
 		set_program(kind ? &g_triggers[which & 1] : &g_buttons[which & 3], 1, -1.f);
 		float sx = kind ? 1.f : 1.2f; /* the buttons' art has a rim and shadow around the disc */
-		quad(cx - rx * sx, cy - ry * sx, cx + rx * sx, cy + ry * sx, 0.f, 0.f, 1.f, 1.f, 0.f,
+		quad(cx - rx * sx, cy - ry * sx, cx + rx * sx, cy + ry * sx, 0.f, 0.f, 1.f, 1.f, z,
 			(uint32_t)(a * 255.f + 0.5f) << 24 | 0xFFFFFFu);
-		if (ring > 0.f) {
-			set_program(&g_white, 1, -1.f);
-			float head = spin - floorf(spin), dot = ring * 0.11f + 0.8f;
-			for (int k = 0; k < 12; ++k) {
-				float at = (float)k / 12.f, behind = head - at;
-				behind -= floorf(behind); /* 0 at the bright dot, growing behind it */
-				float da = a * (0.18f + 0.82f * (1.f - behind) * (1.f - behind) * (1.f - behind));
-				float x = cx + ring * sinf(at * 6.2831853f), y = cy - ring * cosf(at * 6.2831853f);
-				quad(x - dot, y - dot, x + dot, y + dot, 0.f, 0.f, 1.f, 1.f, 0.f,
-					(uint32_t)(da * 255.f + 0.5f) << 24 | 0xFFFFFFu);
-			}
-		}
+	}
+	gxm_gpu_unlock();
+}
+
+/* the name LT (0) or RT (1) on a dark key, over the box given */
+void gxm_gpu_name(float x0, float y0, float x1, float y1, int which, float alpha, const GxmGpuDraw *state)
+{
+	if (!g_ready || !g_have_names)
+		return;
+	gxm_gpu_lock();
+	if (g_cur) {
+		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE);
+		set_depth(false, 0, false);
+		set_scissor(state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1);
+		set_program(&g_names[which & 1], 1, -1.f);
+		uint32_t a = (uint32_t)((alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha) * 255.f + 0.5f);
+		quad(x0, y0, x1, y1, 0.f, 0.f, 1.f, 1.f, 0.f, a << 24 | 0xFFFFFFu);
 	}
 	gxm_gpu_unlock();
 }

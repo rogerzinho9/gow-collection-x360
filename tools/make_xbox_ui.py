@@ -6,6 +6,7 @@ the low byte, as runtime/vita/gxm_soft.c's images are), straight alpha:
   gow_xbox_button[4][BUTTON * BUTTON]   A, B, X, Y, each fitted into a square with its aspect kept
   gow_xbox_keys[2][KEY_W * KEY_H]       LB, RB (the shoulder buttons, in place of the Vita's L / R keys)
   gow_xbox_triggers[2][TRIGGER * TRIGGER]  LT, RT (in place of the Vita's rear / front touch prompts)
+  gow_xbox_names[2][NAME_W * NAME_H]    the names LT, RT on a dark key (chests, doors, altars: drawn here)
   gow_xbox_controls[CONTROLS_W * CONTROLS_H]  the controls screen (the Xbox controller with the game's actions)
   gow_xbox_language[LANG_W * LANG_H]    the language screen shown before the game (the flags of the US, Brazil
                                         and Spain, drawn here), with gow_xbox_language_boxes: each flag's box (x0 y0 x1 y1) in it
@@ -21,6 +22,7 @@ from PIL import Image, ImageDraw, ImageFont
 BUTTON = 48
 KEY_W, KEY_H = 96, 48
 TRIGGER = 64
+NAME_W, NAME_H = 128, 64
 CONTROLS_W, CONTROLS_H = 1024, 576
 LANG_W, LANG_H = 960, 540
 
@@ -301,6 +303,21 @@ def controls(assets, sp):
     return img
 
 
+def name_key(text):
+    """text in white on a dark key with a light rim, as large as it fits"""
+    k = 4
+    img = Image.new("RGBA", (NAME_W * k, NAME_H * k), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((2 * k, 4 * k, NAME_W * k - 2 * k, NAME_H * k - 4 * k), 12 * k, fill=(16, 16, 18, 215),
+                        outline=(200, 200, 200, 235), width=2 * k)
+    f = font(44 * k)
+    x0, y0, x1, y1 = d.textbbox((0, 0), text, font=f)
+    x, y = (NAME_W * k - (x1 - x0)) / 2 - x0, (NAME_H * k - (y1 - y0)) / 2 - y0
+    d.text((x + 2 * k, y + 2 * k), text, font=f, fill=(0, 0, 0, 255))
+    d.text((x, y), text, font=f, fill=(255, 255, 255, 255))
+    return img.resize((NAME_W, NAME_H), Image.LANCZOS)
+
+
 def rgba_words(img):
     out = []
     for r, g, b, a in img.getdata():
@@ -340,6 +357,8 @@ def main():
         for n in ("LT_Light", "RT_Light"):
             words += rgba_words(fit(sp[n], TRIGGER, TRIGGER))
         emit(f, "gow_xbox_triggers", words)
+        f.write("const unsigned gow_xbox_name_w = %d, gow_xbox_name_h = %d;\n" % (NAME_W, NAME_H))
+        emit(f, "gow_xbox_names", rgba_words(name_key("LT")) + rgba_words(name_key("RT")))
         emit(f, "gow_xbox_controls", rgba_words(ctl))
         lang, boxes, a_box = language()
         if len(sys.argv) > 4:

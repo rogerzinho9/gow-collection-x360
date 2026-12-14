@@ -102,9 +102,11 @@ void gxm_gpu_button(float x0, float y0, float x1, float y1, int button, float al
 void gxm_gpu_key(float x0, float y0, float x1, float y1, int key, float alpha, const GxmGpuDraw *state);
 void gxm_gpu_trigger(float x0, float y0, float x1, float y1, int which, float alpha, const GxmGpuDraw *state);
 /* an animated prompt (the quick time events'): kind 0 a button (0 A .. 3 Y), 1 a trigger (0 LT, 1 RT), centred on cx,
- * cy, half sizes rx, ry; ring > 0 a ring of dots of that radius, the bright one at spin (turns) */
-void gxm_gpu_icon(float cx, float cy, float rx, float ry, int kind, int which, float alpha, float ring, float spin,
+ * cy, half sizes rx, ry; with the state's depth_test, at window depth z and behind what's nearer */
+void gxm_gpu_icon(float cx, float cy, float rx, float ry, int kind, int which, float alpha, float z,
 	const GxmGpuDraw *state);
+/* the name LT (0) or RT (1) on a dark key, twice as wide as high, over the box given */
+void gxm_gpu_name(float x0, float y0, float x1, float y1, int which, float alpha, const GxmGpuDraw *state);
 /* the controls screen's image (tools/make_xbox_ui.py) over the rectangle, in target pixels */
 void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *state);
 /* sceDisplaySetFrameBuf: shows the surface at base (false: no scene drew it, nothing shown) */

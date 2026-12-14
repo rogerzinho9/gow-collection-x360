@@ -29,7 +29,7 @@ A porcentagem é uma estimativa de quanto do jogo funciona de ponta a ponta, nã
 | Gameplay | ✅ testado do navio até Atenas | ✅ testado de Rodes até os Corcéis do Tempo |
 | Áudio (música, vozes, efeitos) | ✅ | ✅ |
 | Idioma: inglês, português do Brasil ou espanhol (tela de escolha ao iniciar) | ✅ | ✅ |
-| Salvar o progresso | ✅ o save feito no console carrega | ⚠️ altar, gravar e carregar funcionam no teste no PC; falta confirmar no console |
+| Salvar o progresso | ✅ o save feito no console carrega | ✅ gravado no console |
 | Controle e ícones de botões do Xbox (A/B/X/Y, LB/RB, tela de controles) | ✅ em parte | ✅ em parte |
 | Gráficos no console | ✅ sem glitches; névoa correta | ✅ sem glitches; névoa correta |
 | Desempenho no console ([medições](#velocidade-no-console)) | ⚠️ ~30 fps em cenas leves e médias; ~23–25 fps nas pesadas | ⚠️ ~30 fps em cenas leves e médias; ~22–25 fps nas pesadas |
@@ -128,9 +128,14 @@ saiu depois, e essa versão ainda não foi medida no console.
   código. No teste no PC, o baú abre, o altar grava e o save volta no altar; no GoW I, o jogo segue depois dos dois
   ciclopes com bolas de ferro de Atenas até a área seguinte.
 - **Ícone da Fúria:** o desenho do medidor não recebe mais o botão B por cima.
-- **Botões dos quick time events:** A, B, X e Y aparecem animados (apertando, com um anel de pontos girando) sobre o
-  disco de pedra do jogo, e o B também gira. O "aperte sem parar" segue o ritmo do jogo, e as teclas L1, R1, L2 e R2
+- **Botões dos quick time events:** A, B, X e Y aparecem animados (apertando) sobre o disco de pedra do jogo, e o B
+  também gira. O círculo 3D que flutua na cena (as mulheres do barco, inimigos prontos para o golpe final) virou um B. O "aperte sem parar" segue o ritmo do jogo, e as teclas L1, R1, L2 e R2
   viram LB, RB, LT e RT também nas mensagens. O analógico e as setas continuam com o desenho do jogo.
+- **Aviso de interagir do God of War I:** baús, portas e altares mostram a tecla RT inteira, sem restos do R2.
+- **Olhar da Medusa e inimigos que sumiam:** ao petrificar, o jogo troca os shaders do inimigo, e 1152 shaders de
+  personagens liam as matrizes dos ossos duas palavras antes do lugar: o modelo sumia ou se esticava em linhas.
+  Corrigido em `tools/spv2glsl.py`; um `shaders_x360.pack` antigo precisa ser refeito.
+- **Linhas do jogo:** os desenhos feitos de linhas, antes deixados de fora, agora aparecem.
 - **Magia do God of War I:** durante a Fúria de Poseidon a tela ficava alaranjada. O jogo troca a névoa por uma que
   subtrai cor, e o port a somava; agora o cenário escurece e os raios o iluminam.
 - **Memória da GPU:** a reserva de texturas e malhas passou de 64 para 80 MiB. Ela enchia nas lutas e nas magias e

@@ -549,13 +549,44 @@ class Lifter:
                 # which lost X360 Mobile's GPU
                 fb = re.sub(r"\bint\(", "floor(", basee)
                 fb = re.sub(r"(?<![\w.])(\d+)(?![\w.])", r"\1.0", fb)
-                e = "u[int(clamp((%s) / 4.0, 0.0, %d.0)) + %d].%s" % (fb, DYNAMIC_VECS - 4, k >> 2, "xyzw"[k & 3])
+                # the bones don't always start on a register: the programs that turn an enemy to stone keep
+                # g_frozeneffectamount (2 words) before g_transforms, from word 58, so each matrix begins at a
+                # register's z. The words past the register go to the components (dropping them, as this did, read
+                # every matrix two words early: Medusa's victims vanished)
+                r = self.base_remainder(basee)
+                if r:
+                    k += r
+                    fb = "%s - %d.0" % (fb, r)
+                e = "u[int(clamp((%s) / 4.0, 0.0, %d.0)) + %d].%s" % (fb, DYNAMIC_VECS - (5 if r else 4), k >> 2,
+                                                                      "xyzw"[k & 3])
             if kind == "f":
                 return F(e)
             if kind == "i":
                 return F(e)  # a word read as an int, bitcast to a float next (the bone matrices)
             raise Unsupported("load of " + kind)
         raise Unsupported("load through %s" % ptr)
+
+    @staticmethod
+    def base_remainder(base):
+        """the words a run-time word index is past a register, whatever the bone"""
+        found = set()
+        for bone in (0, 1, 2, 7):
+            e, n = base, 0
+            while "int(" in e:
+                i = e.index("int(")
+                j, depth = i + 3, 0
+                while True:
+                    depth += {"(": 1, ")": -1}.get(e[j], 0)
+                    j += 1
+                    if not depth:
+                        break
+                e = "%s%d%s" % (e[:i], bone, e[j:])
+            if not re.match(r"^[\d\s()+*/-]+$", e):
+                raise Unsupported("a run-time index of another form: " + base)
+            found.add(eval(e.replace("/", "//"), {"__builtins__": {}}) % 4)
+        if len(found) != 1:
+            raise Unsupported("a run-time index that isn't whole registers apart: " + base)
+        return found.pop()
 
     def store(self, ptr, v):
         chain = self.vals.get(ptr)
