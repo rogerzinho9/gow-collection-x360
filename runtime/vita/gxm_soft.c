@@ -5044,6 +5044,25 @@ static float native_alpha_min(const NativeAttr *a, const uint32_t *sbase, const 
 	return lo >= 0x3BC0u ? 1.f : 0.f; /* (0.97: only solid or not is asked) */
 }
 
+/* soft edges (native_soft_edge) kept until the scene's solid meshes are drawn: they write no depth, so what came after
+ * them covered them */
+static struct SoftEdge { GxmGpuNative n; uint32_t frame, target, ikey[3], vkey[3]; } g_soft_edges[32];
+static uint32_t g_nsoft_edges;
+static bool g_soft_keep;
+
+static void soft_edges_draw(uint32_t target)
+{
+	for (uint32_t i = 0; i < g_nsoft_edges; ++i) {
+		const struct SoftEdge *e = &g_soft_edges[i];
+		const GxmGpuBuf *ib = e->n.indices, *vb = e->n.streams[0];
+		/* (not if its buffers went to another draw meanwhile) */
+		if (e->frame == gxm_gpu_frame() && e->target == target && ib->live && vb->live && !memcmp(ib->key, e->ikey, sizeof e->ikey) &&
+			!memcmp(vb->key, e->vkey, sizeof e->vkey))
+			gxm_gpu_draw_native(&e->n);
+	}
+	g_nsoft_edges = 0;
+}
+
 static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive, uint32_t index_type, uint32_t indices,
 	uint32_t count)
 {
@@ -5447,6 +5466,15 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	bool vz = s->viewport_set && s->vp_zs != 0.f;
 	n.vp[4] = vz ? s->vp_zs : 1.f;
 	n.vp[5] = vz ? s->vp_zo : 0.f;
+	if (g_soft_keep && n.vu_gpu && (n.fu_gpu || !fr) && g_nsoft_edges < sizeof g_soft_edges / sizeof g_soft_edges[0]) {
+		struct SoftEdge *e = &g_soft_edges[g_nsoft_edges++];
+		e->n = n;
+		e->frame = frame;
+		e->target = s->target;
+		memcpy(e->ikey, ib->key, sizeof e->ikey);
+		memcpy(e->vkey, vb->key, sizeof e->vkey);
+		return true;
+	}
 	TSTART(7);
 	bool drawn = gxm_gpu_draw_native(&n);
 	TEND(7);
@@ -5456,6 +5484,97 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 		return true;
 	}
 	NATIVE_FAIL(99);
+}
+/* a small texture of white specks (snow): what its alpha covers is nearly white, and little of it (4% of the snow's) */
+static bool white_specks(const uint32_t tex[4], uint32_t palette)
+{
+	static uint32_t px[128 * 128];
+	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16, core = 0, soft = 0, sum = 0, colour = 0;
+	if (!w || !h || w > 128u || h > 128u || !gxm_soft_decode_texture(tex, palette, px))
+		return false;
+	for (uint32_t i = 0; i < w * h; ++i) {
+		uint32_t a = px[i] >> 24, r = px[i] & 0xFFu, g = (px[i] >> 8) & 0xFFu, b = (px[i] >> 16) & 0xFFu;
+		uint32_t lo = r < g ? (r < b ? r : b) : (g < b ? g : b), hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+		if (a >= 192u) {
+			++core;
+			sum += lo;
+			colour += hi - lo;
+		} else if (a)
+			++soft;
+	}
+	bool yes = core && sum / core >= 200u && colour / core <= 24u && core * 4u <= w * h;
+	xsdk_log_write("vita: GXM: texture %08X (%ux%u) drawn with a cut alpha only: %u texels solid (light %u, colour %u), %u soft: %s",
+		(unsigned)tex[0], (unsigned)w, (unsigned)h, (unsigned)core, (unsigned)(core ? sum / core : 0u),
+		(unsigned)(core ? colour / core : 0u), (unsigned)soft, yes ? "soft edges added" : "left");
+	return yes;
+}
+
+/* The PS2 drew a model's texels under its alpha test's reference too, only without their depth. The Vita's games draw them
+ * in a second pass of the model's (depth LESS, not written; its fragment program discards alpha >= the reference), but for
+ * some meshes they send the first alone: GoW II's snow outside Prometheus's mountain, whose flakes were cut at three
+ * quarters of their alpha, hard white blobs in place of soft ones. For a texture whose first pass is never followed by a
+ * second, the second is drawn here: the same mesh, the reference near 0, under the same depth test as the game's own */
+static void native_soft_edge(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive, uint32_t index_type, uint32_t indices,
+	uint32_t count)
+{
+	static struct { uint32_t tex, alone, paired, used; bool asked, white; } seen[64];
+	static int last = -1; /* the first pass just drawn, its second not seen yet */
+	GxmSoftState *s = d->s;
+	uint32_t tex = s->textures[0][0], frame = gxm_gpu_frame(), k = (tex >> 4 ^ tex >> 11) & 63u, old = k;
+	if (!d->vp.model || d->vp.alpha_test < 0 || !s->vertex_uniforms || !d->blend || (d->blend_info & 0xFFFF0Fu) != 0x51110Fu)
+		return;
+	if (!s->depth_write) {
+		if (last >= 0 && seen[last].tex == tex) {
+			seen[last].alone = 0;
+			seen[last].paired = frame | 1u;
+			last = -1;
+		}
+		return;
+	}
+	uint32_t at = s->vertex_uniforms + (uint32_t)d->vp.alpha_test * 4u;
+	if (d->fp.ftest != 1 || (int)(f32_of(RD32(at)) + 0.5f) != 6 || !(f32_of(RD32(at + 4u)) > 0.5f))
+		return;
+	if (last >= 0 && seen[last].alone < 100u)
+		seen[last].alone++;
+	/* its place, or the next free one, or among 8 the one not used the longest */
+	for (uint32_t i = 0; i < 8u; ++i) {
+		uint32_t j = (k + i) & 63u;
+		if (seen[j].tex == tex || !seen[j].tex) {
+			old = j;
+			break;
+		}
+		if (frame - seen[j].used > frame - seen[old].used)
+			old = j;
+	}
+	k = old;
+	last = (int)k;
+	seen[k].used = frame;
+	if (seen[k].tex != tex || (seen[k].paired && (int32_t)(frame - seen[k].paired) > 600)) {
+		seen[k].tex = tex;
+		seen[k].alone = seen[k].paired = 0;
+		seen[k].asked = false;
+	}
+	if (seen[k].alone < 2u || seen[k].paired || (gxm_gpu_debug & 0x2000u))
+		return;
+	/* snow only: the scenery's (two dozen textures before the giant Ares) would cost draws in the heavy scenes */
+	if (!seen[k].asked) {
+		seen[k].asked = true;
+		seen[k].white = white_specks(s->textures[0], s->texture_palette[0]);
+	}
+	if (!seen[k].white)
+		return;
+	uint32_t func = s->depth_func, was, low = GOW_LE32(0x3C000000u); /* 1/128 */
+	bool write = s->depth_write;
+	memcpy(&was, G(at + 4u), 4);
+	memcpy(G(at + 4u), &low, 4);
+	s->depth_write = false;
+	s->depth_func = 1u;
+	g_soft_keep = true;
+	native_draw(d, vp, fp, primitive, index_type, indices, count);
+	g_soft_keep = false;
+	s->depth_write = write;
+	s->depth_func = func;
+	memcpy(G(at + 4u), &was, 4);
 }
 #endif
 
@@ -5953,7 +6072,11 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 		bool small2d = !d.vp.model && count <= 64u && !movie && !(gxm_gpu_debug & 0x400u);
 		/* the game's own shaders for every draw but the movie's and the small 2D ones (letters, icons: their own way
 		 * below); fog's and the others reading a render target fall back by themselves (gxm_gpu_draw_native) */
+		/* the first of the see-through layers (they leave the alpha alone) or of the screen passes: the soft edges first */
+		if (g_nsoft_edges && !s->depth_write && s->depth_func != 1u && (!d.vp.model || (d.blend_info & 0xFu) == 0xEu))
+			soft_edges_draw(s->target);
 		if (!movie && !small2d && native_draw(&d, vp, fp, primitive, index_type, indices, count)) {
+			native_soft_edge(&d, vp, fp, primitive, index_type, indices, count);
 			TEND(0);
 			return;
 		}

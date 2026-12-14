@@ -1441,8 +1441,12 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 			set_depth(false, 0, false);
 			set_scissor(0, 0, g_cur->aw, g_cur->ah);
 			set_program(&f->tex, 1, -1.f);
-			quad(0.f, 0.f, (float)g_cur->w, (float)g_cur->h, d->fog_c[0] * sx, d->fog_c[1] * sy, (1.f + d->fog_c[0]) * sx,
-				(1.f + d->fog_c[1]) * sy, 0.f, 0xFFFFFFFFu);
+			/* (a factor of the target's size is read pixel for pixel: gfogscreenoffset, half a pixel, with the factor
+			 * pass's own offsets moved the fog a pixel off what it lies on: dark rims beside the snowflakes) */
+			bool same = f->w == g_cur->w && f->h == g_cur->h;
+			float ox = same ? 0.f : d->fog_c[0], oy = same ? 0.f : d->fog_c[1];
+			quad(0.f, 0.f, (float)g_cur->w, (float)g_cur->h, ox * sx, oy * sy, (1.f + ox) * sx, (1.f + oy) * sy, 0.f,
+				0xFFFFFFFFu);
 			g_fog_alpha.scene = g_scene_id;
 			g_fog_alpha.tex = d->fog_tex;
 			g_fog_alpha.off[0] = d->fog_c[0];
@@ -1490,8 +1494,10 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 		if (prog == 1)
 			set_raster(0);
 		xsdk_gpu_set_texture(GXM_FOG_FRAG_SAMPLER_0_0, t, &g_sampler[2]);
-		float c[8] = {d->fog_c[0], d->fog_c[1], d->fog_c[2], d->fog_c[3], d->fog_c[4] * *us, d->fog_c[5] * *us,
-			d->fog_c[6] * *vs, 0.f};
+		/* the two samples a pixel apart are for a factor smaller than the depth: at its size, the pixel's own depth */
+		float k = g_cur && tw == g_cur->w && th == g_cur->h ? 0.f : 1.f;
+		float c[8] = {d->fog_c[0], d->fog_c[1], d->fog_c[2], d->fog_c[3], d->fog_c[4] * *us * k, d->fog_c[5] * *us * k,
+			d->fog_c[6] * *vs * k, 0.f};
 		xsdk_gpu_set_pixel_constants(GXM_FOG_FRAG_PUSH, c, GXM_FOG_FRAG_PUSH_REGISTERS);
 		g_set.tex = 0;
 		g_set.alpha_ref = -12345.f;

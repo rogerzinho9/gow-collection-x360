@@ -30,7 +30,7 @@ The percentage estimates how much of the game works end to end, not how much of 
 | Language: English, Brazilian Portuguese or Spanish (chosen on a start-up screen) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
 | Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
-| Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery and the snow show wrong textures |
+| Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery shows wrong textures; snow fixed, not yet checked on the console |
 | Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ ~30 fps in light and medium scenes; ~22–28 fps in heavy ones | ⚠️ ~30 fps in light and medium scenes; ~22 fps in heavy ones |
 | Performance on a phone (X360 Mobile) | ⚠️ 17–20 fps fighting on the ship | ⚠️ 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
@@ -86,12 +86,13 @@ heavy-scene work listed first below is newer than these figures and has not been
 
 ### God of War
 
-Screenshots of both games on X360 Mobile, in Portuguese (12 and 13 December 2026).
+Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026).
 
 | | |
 |---|---|
 | ![Menu](docs/screenshots/gow1_menu.jpg) | ![Athens](docs/screenshots/gow1_atenas.jpg) |
 | ![Altar with the RT prompt](docs/screenshots/gow1_altar.jpg) | ![Kratos in front of a chest](docs/screenshots/gow1_bau.jpg) |
+| ![The giant Ares over the battlefield of Athens](docs/screenshots/gow1_ares.jpg) | ![The temple's floor before the giant Ares](docs/screenshots/gow1_templo.jpg) |
 
 ### God of War II
 
@@ -99,9 +100,14 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 and 13 December 2026
 |---|---|
 | ![Menu](docs/screenshots/gow2_menu.jpg) | ![Rhodes](docs/screenshots/gow2_rodes.jpg) |
 | ![Fighting in Rhodes](docs/screenshots/gow2_combate_1.jpg) | ![Fighting in Rhodes](docs/screenshots/gow2_combate_2.jpg) |
+| ![Typhon's cave](docs/screenshots/gow2_caverna_tifao.jpg) | ![Snow outside Prometheus's mountain](docs/screenshots/gow2_neve.jpg) |
 
 ### Recently fixed
 
+- **Snow outside Prometheus's mountain (God of War II):** the flakes were hard white blobs with dark rims. The game sends
+  them with an alpha test that keeps only their core; the PS2 also drew the soft part, without its depth, and that part
+  is now drawn after the scene's solid meshes (for snow only). The fog, a pixel off what it covers, left the dark rims, and is now aligned. Seen fixed on X360 Mobile; not yet checked
+  on the console.
 - **See-through floor before the giant Ares (God of War, Athens):** the battlefield's soldiers and fires showed through
   the floor's gilt ring and Omega symbols. Their texture's alpha is gloss, not transparency, and the mesh was blended by
   it. Solid meshes with such a texture are now drawn opaque. Seen fixed on X360 Mobile; not yet checked on the console.
@@ -160,7 +166,8 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 and 13 December 2026
 
 ### Known issues
 
-- **Wrong textures in God of War II, seen on the console:** Typhon's scenery and the snow. Under investigation.
+- **Typhon's scenery (God of War II)** was reported with wrong textures on the console. Typhon's cave looks right on X360
+  Mobile, so this is still open.
 - **The mountains behind the giant Ares (God of War)** were also reported wrong on the console. They look right on X360
   Mobile, so this is still open.
 - **Heavy scenes don't reach 30 fps yet.** Above 600 models the Render thread took 35–46 ms a frame on the console, and
