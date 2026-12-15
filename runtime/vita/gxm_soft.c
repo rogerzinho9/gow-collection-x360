@@ -2541,7 +2541,20 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	/* the Vita's key under 48x24. The PS TV's wider one (the chests', doors' and altars', 62x27) keeps its box; its
 	 * label "R2" or "R1" becomes the Xbox button, "RT" (God of War's translations) the name alone (key_emit) */
 	bool tap = count == 51u && ucol[0] > 0.05f && ucol[3] < 0.95f && w > h && w < 128.f;
-	if (tw == 4u && th == 4u && grey && ucol[0] < 0.2f && w > 0.f && ((count == 69u && w < 100.f && h < 48.f) || tap)) {
+	/* a key pressed again and again lights up at each press: its box lighter than a key's at rest. Taken for one where
+	 * a key was a moment ago (the user: "pressing RT again and again still shows the R2") */
+	static float last[4];
+	static uint32_t last_frame;
+	bool lit = !tap && count == 69u && tw == 4u && th == 4u && grey && ucol[0] >= 0.2f && g_frame - last_frame < 30u &&
+		fabsf(lx - last[0]) < 8.f && fabsf(ly - last[1]) < 8.f && fabsf(hx - last[2]) < 8.f && fabsf(hy - last[3]) < 8.f;
+	if (lit) {
+		static unsigned said;
+		if (said++ < 6u)
+			xsdk_log_write("vita: GXM: a key's box lit (%.2f) %.0fx%.0f at %.0f,%.0f: kept as the key", ucol[0], w, h, lx, ly);
+	}
+	if (tw == 4u && th == 4u && grey && (ucol[0] < 0.2f || lit) && w > 0.f && ((count == 69u && w < 100.f && h < 48.f) || tap)) {
+		last[0] = lx; last[1] = ly; last[2] = hx; last[3] = hy;
+		last_frame = g_frame;
 		g_key.held = true;
 		g_key.big = !tap && (w >= 48.f || h >= 24.f);
 		g_key.tap = tap;
@@ -2864,6 +2877,19 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 		return true; /* a layer under or over the prompt drawn */
 	if (button < 0 || button > 3 || ucol[3] < 0.05f || (button == 1) != ring_shape)
 		return false;
+	/* God of War's prompts lie on the stone disc (but the red ring of a button to press again and again): the blue and
+	 * pink flat pieces of the Rage of the Gods were taken for an A and an X (the user: "in the rage, A and X buttons
+	 * show up") */
+	static int gow2 = -1;
+	if (gow2 < 0)
+		gow2 = !strcmp(gow_vita_program(), "gow2");
+	if (!gow2 && !on_stone && button != 1) {
+		static unsigned off;
+		if (off++ < 6u)
+			xsdk_log_write("vita: GXM: a %c-coloured piece %.0fx%.0f at %.0f,%.0f (%u indices) off the stone: not a prompt",
+				"ABXY"[button], bw, bh, lx, ly, (unsigned)count);
+		return false;
+	}
 	g_qte.on = true;
 	g_qte.x0 = lx; g_qte.y0 = ly; g_qte.x1 = hx; g_qte.y1 = hy;
 	g_qte.frame = g_frame;
@@ -6075,7 +6101,12 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 		/* the first of the see-through layers (they leave the alpha alone) or of the screen passes: the soft edges first */
 		if (g_nsoft_edges && !s->depth_write && s->depth_func != 1u && (!d.vp.model || (d.blend_info & 0xFu) == 0xEu))
 			soft_edges_draw(s->target);
-		if (!movie && !small2d && native_draw(&d, vp, fp, primitive, index_type, indices, count)) {
+		/* GoW's dust (the earth the giant Ares throws, God of War): its program keeps the PS2's colours, near black, and
+		 * premultiplies them by an alpha / 128; through it the clouds stacked into a black blob (the user: "Ares throwing
+		 * earth that is black"). Drawn the CPU-transform way, alpha / 255 as the other programs, a light dust */
+		bool dust = !d.vp.model && d.blend && (d.blend_info & 0xFFFFFF00u) == 0x51511100u &&
+			gxp_hash(RD32(fp)) == 0xf7c4de9b203956c9ull;
+		if (!movie && !small2d && !dust && native_draw(&d, vp, fp, primitive, index_type, indices, count)) {
 			native_soft_edge(&d, vp, fp, primitive, index_type, indices, count);
 			TEND(0);
 			return;

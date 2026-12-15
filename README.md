@@ -104,6 +104,14 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 
 ### Recently fixed
 
+- **Black earth thrown by the giant Ares (God of War, Athens):** the dust of the earth he scoops up came out as a black
+  cloud. Its shader keeps near-black colours and stacks its clouds into a blob; that dust is now drawn the port's own
+  way, lighter and see-through. Seen fixed on X360 Mobile; not yet checked on the console.
+- **A and X during the Rage of the Gods (God of War):** pieces of the effect were taken for quick time event buttons.
+  In God of War a prompt is now replaced only on its stone disc (the red "press repeatedly" ring excepted). Not yet
+  checked on the console.
+- **R2 when RT is pressed again and again:** the key's box lights up at each press and was no longer recognised, so
+  the PlayStation key showed through. The lit box is now kept as the key. Not yet checked on the console.
 - **Snow outside Prometheus's mountain (God of War II):** the flakes were hard white blobs with dark rims. The game sends
   them with an alpha test that keeps only their core; the PS2 also drew the soft part, without its depth, and that part
   is now drawn after the scene's solid meshes (for snow only). The fog, a pixel off what it covers, left the dark rims, and is now aligned. Seen fixed on X360 Mobile; not yet checked
