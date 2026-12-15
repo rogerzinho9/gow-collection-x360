@@ -101,11 +101,29 @@ def add_messages(text, extra):
     return text, n
 
 
+# GoW I's move list (messages 700 to 799): a move's third line is a code ("L1" Poseidon's Rage level 1, "R1" Army of
+# Hades level 1, "L2" ...) the upgrade screen picks the moves by; written as the Xbox names, those moves were lost there
+MOVE_CODES = range(700, 800)
+
+
+# labels of the handheld Vita's menus with no PS TV twin (by their English text, '|' between lines, '@' an icon's room)
+HANDHELD_LABELS = {
+    'tap       to activate.': 'aperte@para ativar.',
+    'Save data contains unlocked  | Treasures but no Saved Games.': 'Os dados têm Tesouros desbloqueados, | mas nenhum jogo salvo.',
+    'At least 454KB free space | is required for  | God of War Data.': 'São necessários pelo menos 454KB | livres para os dados | de God of War.',
+    'Select Load file.': 'Selecione o arquivo para carregar.',
+    'Blade of Artemis': 'Lâmina de Ártemis',
+}
+
+
 def xbox_words(text):
-    out, n = [], 0
+    out, n, msg = [], 0, None
     for line in text.split('\n'):
         bare = line.rstrip('\r')
-        if bare.strip() in XBOX_LINES:
+        m = re.match(r'^\*(\d+)\*$', bare)
+        if m:
+            msg = int(m.group(1))
+        if bare.strip() in XBOX_LINES and msg not in MOVE_CODES:
             line = line.replace(bare.strip(), XBOX_LINES[bare.strip()])
             n += 1
         for rx, to in XBOX_WORDS:
@@ -484,10 +502,31 @@ def main():
             r = wad(LABEL_WAD[rec])[rec]
             fl = flp_labels.FLP(r['body'])
             assert fl.write() == r['body'], rec + ': not read back as it was'
+            english = {i: fl.text(i) for i in range(len(fl.labels))}
             tr = flp_labels.Translator(fl, lambda ch: font_fix(ch)[0])
             done = sum(tr.apply(i, font_fix(t)[0]) for i, t in sorted(labels.items()))
             r['body'] = fl.write()
             print('%s: %d of %d labels translated' % (rec, done, len(labels)))
+            # the handheld Vita's copy of the same menu (wad/ without _VitaTV: the upgrade screen came up in English
+            # from it, the user: "texts in English when the weapons are upgraded"), by the English text of each label;
+            # not the short ones ("L1", the header's balls, moved when changed)
+            by_text = {}
+            for i, t in labels.items():
+                e = english.get(i, '')
+                if len(e.strip()) > 3:
+                    by_text.setdefault(e, t)
+            by_text.update(HANDHELD_LABELS)
+            name2 = LABEL_WAD[rec].replace('_VitaTV/', '')
+            if name2 in names:
+                r2 = wad(name2).get(rec)
+                if r2:
+                    fl2 = flp_labels.FLP(r2['body'])
+                    assert fl2.write() == r2['body'], rec + ' (handheld): not read back as it was'
+                    tr2 = flp_labels.Translator(fl2, lambda ch: font_fix(ch)[0])
+                    done2 = sum(tr2.apply(j, font_fix(by_text[fl2.text(j)])[0]) for j in range(len(fl2.labels))
+                                if fl2.text(j) in by_text)
+                    r2['body'] = fl2.write()
+                    print('%s (%s): %d labels translated by their English text' % (rec, name2, done2))
     write_checked(f, p, dst, wads)
 
 
