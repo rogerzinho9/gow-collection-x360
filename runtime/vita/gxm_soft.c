@@ -2379,7 +2379,8 @@ static struct {
 	float x0, y0, x1, y1, alpha, u, v;
 	uint32_t target;
 	GxmGpuDraw st;
-} g_key;
+} g_key, g_key_seen; /* g_key_seen: the last key taken, at g_key_seen_frame */
+static uint32_t g_key_seen_frame;
 
 static int key_of_uv(float u, float v)
 {
@@ -2471,7 +2472,7 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 {
 	GxmSoftState *s = d->s;
 	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || count == 51u || (count == 81u && g_key.held) ||
-		(count == 6u && g_key.held))) {
+		(count == 6u && (g_key.held || g_frame - g_key_seen_frame < 20u)))) {
 		if (g_key.held)
 			key_emit(s, "");
 		return false;
@@ -2493,6 +2494,21 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
 	/* (the wide key's "R" has a leg and a shadow 4 pixels under the box: not taken for its label, the key stayed as the
 	 * PlayStation's) */
+	/* a key pressed again and again: at a press the game draws its box another way, and the label ("R2") alone was
+	 * left on the screen (the user's video: "RT" and "R2" in turns). A label where a key was taken a moment ago is
+	 * that key's */
+	if (count == 6u && !g_key.held && tw >= 128u && g_frame - g_key_seen_frame < 20u && g_key_seen.target == s->target &&
+		lx >= g_key_seen.x0 - 3.f && hx <= g_key_seen.x1 + 3.f && ly >= g_key_seen.y0 - 3.f &&
+		hy <= g_key_seen.y1 + (g_key_seen.big ? 8.f : 3.f)) {
+		g_key = g_key_seen;
+		g_key.label = false;
+		g_key.letter = -1;
+		g_key.digit = 0;
+		static unsigned said;
+		if (said++ < 6u)
+			xsdk_log_write("vita: GXM: a key's label without its box at %.0f,%.0f: the key seen %u frames ago", lx, ly,
+				(unsigned)(g_frame - g_key_seen_frame));
+	}
 	float below = g_key.big ? 8.f : 3.f;
 	bool in_box = g_key.held && g_key.target == s->target && lx >= g_key.x0 - 3.f && hx <= g_key.x1 + 3.f &&
 		ly >= g_key.y0 - 3.f && hy <= g_key.y1 + below;
@@ -2541,20 +2557,7 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	/* the Vita's key under 48x24. The PS TV's wider one (the chests', doors' and altars', 62x27) keeps its box; its
 	 * label "R2" or "R1" becomes the Xbox button, "RT" (God of War's translations) the name alone (key_emit) */
 	bool tap = count == 51u && ucol[0] > 0.05f && ucol[3] < 0.95f && w > h && w < 128.f;
-	/* a key pressed again and again lights up at each press: its box lighter than a key's at rest. Taken for one where
-	 * a key was a moment ago (the user: "pressing RT again and again still shows the R2") */
-	static float last[4];
-	static uint32_t last_frame;
-	bool lit = !tap && count == 69u && tw == 4u && th == 4u && grey && ucol[0] >= 0.2f && g_frame - last_frame < 30u &&
-		fabsf(lx - last[0]) < 8.f && fabsf(ly - last[1]) < 8.f && fabsf(hx - last[2]) < 8.f && fabsf(hy - last[3]) < 8.f;
-	if (lit) {
-		static unsigned said;
-		if (said++ < 6u)
-			xsdk_log_write("vita: GXM: a key's box lit (%.2f) %.0fx%.0f at %.0f,%.0f: kept as the key", ucol[0], w, h, lx, ly);
-	}
-	if (tw == 4u && th == 4u && grey && (ucol[0] < 0.2f || lit) && w > 0.f && ((count == 69u && w < 100.f && h < 48.f) || tap)) {
-		last[0] = lx; last[1] = ly; last[2] = hx; last[3] = hy;
-		last_frame = g_frame;
+	if (tw == 4u && th == 4u && grey && ucol[0] < 0.2f && w > 0.f && ((count == 69u && w < 100.f && h < 48.f) || tap)) {
 		g_key.held = true;
 		g_key.big = !tap && (w >= 48.f || h >= 24.f);
 		g_key.tap = tap;
@@ -2565,6 +2568,8 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 		g_key.st = (GxmGpuDraw){.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
 		g_key.x0 = lx; g_key.y0 = ly; g_key.x1 = hx; g_key.y1 = hy;
 		g_key.target = s->target;
+		g_key_seen = g_key;
+		g_key_seen_frame = g_frame;
 		return true;
 	}
 	return false;
@@ -2883,6 +2888,15 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 	static int gow2 = -1;
 	if (gow2 < 0)
 		gow2 = !strcmp(gow_vita_program(), "gow2");
+	/* (nor the Rage of the Gods' meter, bottom right, on a disc of its own: the user's picture showed two green A's
+	 * there) */
+	if (!gow2 && s->clip_x1 > 200u && s->clip_y1 > 200u && cx > (float)s->clip_x1 * 0.83f && cy > (float)s->clip_y1 * 0.7f) {
+		static unsigned off;
+		if (off++ < 6u)
+			xsdk_log_write("vita: GXM: a %c-coloured piece %.0fx%.0f at %.0f,%.0f (%u indices) in the rage meter's corner: not a prompt",
+				"ABXY"[button], bw, bh, lx, ly, (unsigned)count);
+		return false;
+	}
 	if (!gow2 && !on_stone && button != 1) {
 		static unsigned off;
 		if (off++ < 6u)

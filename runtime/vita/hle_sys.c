@@ -748,6 +748,7 @@ static float step_speed(void)
  * build of 2026-12-06 evening) changed the speed by half at once whenever it flipped: the user still saw the game "very
  * fast at moments". */
 static pthread_t g_step_who;
+static bool g_sixty; /* the 60 fps step: a frame waits one vblank, whatever the game asks */
 static bool g_step_have_who;
 
 /* 60 fps where the console has the time (the user: "optimise both games for 60 fps"): the engine's step is a whole
@@ -772,7 +773,7 @@ static uint32_t step_vblanks(uint32_t n)
 	static uint64_t last;
 	static float avg_ms = 33.3f, owed_ms, work_ms = 33.3f;
 	static uint32_t steps = 2u, since_switch;
-	static bool sixty;
+	bool sixty = g_sixty;
 	static unsigned frames, said;
 	if (step_mode() != STEP_BALANCED || n < 1u || n > 3u || (n == 1u && steps != 1u)) /* (a wait of one vblank of the game's own, not of the 60 fps step) */
 		return n;
@@ -829,6 +830,7 @@ static uint32_t step_vblanks(uint32_t n)
 					work_ms);
 		}
 	}
+	g_sixty = sixty;
 	if (sixty) {
 		steps = 1u;
 		if (frames++ % 3600u == 0u && frames > 1u)
@@ -919,6 +921,11 @@ static void save_create_answer(void)
 static void wait_vblanks(uint32_t n)
 {
 	fixed_step(n);
+	/* the 60 fps step: the game still asks for two vblanks a frame (its wait doesn't follow the rate written), and the
+	 * frames stayed at 30 fps with 1/60 s of game time each: the world at half speed (the user: "at moments the game
+	 * goes slow") */
+	if (g_sixty && n == 2u)
+		n = 1u;
 	save_watch();
 	save_create_answer();
 	uint32_t period;

@@ -14,7 +14,7 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 
 | | Playable (estimate) | Status |
 |---|---|---|
-| **God of War** | **~60%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship to the temple before the giant Ares (Athens), about a third of the game's levels |
+| **God of War** | **~70%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens and the Desert of Lost Souls to the entrance of Pandora's Temple (save of 15 December) |
 | **God of War II** | **~50%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes to the Steeds of Time |
 
 The percentage estimates how much of the game works end to end, not how much of the code is done:
@@ -25,7 +25,7 @@ The percentage estimates how much of the game works end to end, not how much of 
 | Game menus (title, pause, options, power-up) | ✅ | ✅ (less tested) |
 | Cutscenes (Bink videos) with correct colours | ✅ | ✅ |
 | Smooth cutscenes (videos converted to MPEG-1, `movies_x360/`) | ✅ | ✅ |
-| Gameplay | ✅ tested from the ship to the temple before the giant Ares | ✅ tested from Rhodes to the Steeds of Time |
+| Gameplay | ✅ tested from the ship to the entrance of Pandora's Temple | ✅ tested from Rhodes to the Steeds of Time |
 | Audio (music, voices, effects) | ✅ | ✅ |
 | Language: English, Brazilian Portuguese or Spanish (chosen on a start-up screen) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
@@ -111,14 +111,20 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 
 ### Recently fixed
 
+- **Slow moments with 60 fps on (both games):** the game still waited two vblanks a frame, so in the 60 fps mode the
+  frames stayed at 30 fps with 1/60 s of game time each, and the world moved at half speed. The frame now waits one
+  vblank in that mode. Seen in the console log of 15 December.
+- **R2 still showing when RT is pressed again and again (God of War):** at each press the game draws the key's box
+  another way and only its label "R2" stayed on screen. A label where a key was taken a moment ago is now that key's.
+  Not yet checked on the console.
+- **Green A's on the Rage of the Gods meter (God of War):** its coloured pieces, bottom right, were taken for quick time
+  event buttons. Not yet checked on the console.
 - **Black earth thrown by the giant Ares (God of War, Athens):** the dust of the earth he scoops up came out as a black
   cloud. Its shader keeps near-black colours and stacks its clouds into a blob; that dust is now drawn the port's own
   way, lighter and see-through. Seen fixed on X360 Mobile; not yet checked on the console.
 - **A and X during the Rage of the Gods (God of War):** pieces of the effect were taken for quick time event buttons.
   In God of War a prompt is now replaced only on its stone disc (the red "press repeatedly" ring excepted). Not yet
   checked on the console.
-- **R2 when RT is pressed again and again:** the key's box lights up at each press and was no longer recognised, so
-  the PlayStation key showed through. The lit box is now kept as the key. Not yet checked on the console.
 - **Snow outside Prometheus's mountain (God of War II):** the flakes were hard white blobs with dark rims. The game sends
   them with an alpha test that keeps only their core; the PS2 also drew the soft part, without its depth, and that part
   is now drawn after the scene's solid meshes (for snow only). The fog, a pixel off what it covers, left the dark rims, and is now aligned. Seen fixed on X360 Mobile; not yet checked
