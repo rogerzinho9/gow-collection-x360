@@ -747,22 +747,41 @@ static float step_speed(void)
  * 20 fps every step is 1/20 s: the game slows gently instead of racing. A single choice between 1/30 and 1/20 (the
  * build of 2026-12-06 evening) changed the speed by half at once whenever it flipped: the user still saw the game "very
  * fast at moments". */
+static pthread_t g_step_who;
+static bool g_step_have_who;
+
+/* 60 fps where the console has the time (the user: "optimise both games for 60 fps"): the engine's step is a whole
+ * number of vblanks (60 / its rate), so a frame of one vblank is 1/60 s of game time. When the game's own work in a
+ * frame (the busier of its main and Render threads, their waits left out) stays under 13.5 ms on average, the rate goes
+ * to 60 and the game waits one vblank a frame; over 16 ms on average, or one frame over 30 ms, it goes back to the
+ * balanced 30 / 20 fps steps. The world then moves at the real time (a step can't be under one vblank: speed.txt
+ * applies at 30 fps). 30fps.txt beside the XEX keeps 30 fps at most, as on the Vita. */
+static bool sixty_allowed(void)
+{
+	static int allowed = -1;
+	if (allowed < 0) {
+		allowed = !file_here("30fps.txt");
+		xsdk_log_write("vita: frame rate: %s", allowed ? "60 fps where the frame takes under 16 ms, else 30 / 20 fps"
+			: "30 fps at most (30fps.txt)");
+	}
+	return allowed;
+}
+
 static uint32_t step_vblanks(uint32_t n)
 {
-	static pthread_t who;
-	static bool have_who;
 	static uint64_t last;
-	static float avg_ms = 33.3f, owed_ms;
-	static uint32_t steps = 2u;
-	static unsigned frames;
-	if (step_mode() != STEP_BALANCED || n < 2u || n > 3u)
+	static float avg_ms = 33.3f, owed_ms, work_ms = 33.3f;
+	static uint32_t steps = 2u, since_switch;
+	static bool sixty;
+	static unsigned frames, said;
+	if (step_mode() != STEP_BALANCED || n < 1u || n > 3u || (n == 1u && steps != 1u)) /* (a wait of one vblank of the game's own, not of the 60 fps step) */
 		return n;
 	pthread_t self = pthread_self();
-	if (!have_who) {
-		who = self;
-		have_who = true;
+	if (!g_step_have_who) {
+		g_step_who = self;
+		g_step_have_who = true;
 	}
-	if (!pthread_equal(who, self))
+	if (!pthread_equal(g_step_who, self))
 		return steps;
 	uint64_t now = gow_hle_now_us();
 	if (last && now > last) {
@@ -772,6 +791,50 @@ static uint32_t step_vblanks(uint32_t n)
 		avg_ms += (ms - avg_ms) * 0.08f;
 	}
 	last = now;
+	/* the frame's work: the busier of the main thread and the Render thread, each the frame's time less its waits (a
+	 * main thread asleep until the vblank while Render still draws hid the drawing: the phone flipped between 60 and 30) */
+	extern uint64_t gow_hle_main_wait_ns(void), gow_hle_render_wait_ns(void);
+	static uint64_t was_main, was_render, was_now;
+	uint64_t mw = gow_hle_main_wait_ns(), rw = gow_hle_render_wait_ns();
+	float work = 33.3f;
+	if (was_now && now > was_now && mw >= was_main && rw >= was_render) {
+		float frame = (float)(now - was_now) * 0.001f, main_w = (float)(mw - was_main) * 1e-6f, render_w = (float)(rw - was_render) * 1e-6f;
+		float main_busy = frame - main_w, render_busy = frame - render_w;
+		work = main_busy > render_busy ? main_busy : render_busy;
+		work = work < 0.f ? 0.f : work > 150.f ? 150.f : work;
+	}
+	was_main = mw;
+	was_render = rw;
+	was_now = now;
+	work_ms += (work - work_ms) * 0.1f;
+	++since_switch;
+	if (sixty_allowed()) {
+		bool was = sixty;
+		/* a try at 60 that fails soon waits twice as long before the next (up to a minute): the speed flipping every
+		 * few seconds on the phone, where the frames at 60 took more than at 30 */
+		static uint32_t wait_frames = 90u;
+		if (!sixty && work_ms < 13.5f && since_switch > wait_frames)
+			sixty = true;
+		else if (sixty && (work_ms > 16.f || work > 30.f)) {
+			sixty = false;
+			wait_frames = since_switch < 600u ? (wait_frames * 2u > 1800u ? 1800u : wait_frames * 2u) : 90u;
+		}
+		if (sixty != was) {
+			since_switch = 0;
+			owed_ms = 0.f;
+			if (sixty)
+				avg_ms = 33.3f;
+			if (said++ < 40u)
+				xsdk_log_write("vita: frame rate: %s (the game's work %.1f ms a frame on average)", sixty ? "60 fps" : "back to 30 fps",
+					work_ms);
+		}
+	}
+	if (sixty) {
+		steps = 1u;
+		if (frames++ % 3600u == 0u && frames > 1u)
+			xsdk_log_write("vita: frame rate: 60 fps, the game's work %.1f ms a frame on average", work_ms);
+		return steps;
+	}
 	/* the game time owed this frame: the smoothed frame time at the chosen speed, from 1/30 s at that speed (a
 	 * frame of 30 fps moves the world 30 ms at 90%) to 1/20 s */
 	float speed = step_speed(), floor_ms = 33.34f * speed;

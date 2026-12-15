@@ -38,8 +38,8 @@ The percentage estimates how much of the game works end to end, not how much of 
 
 ### Speed on the console
 
-Measured on a real Xbox 360 from the `gow: times:` lines the port logs every 5 seconds. The game keeps the Vita's 30 fps
-limit. Each row gives the median of three periods: the builds of 10 and 11 December 2026 (308 samples), the build of
+Measured on a real Xbox 360 from the `gow: times:` lines the port logs every 5 seconds. The game kept the Vita's 30 fps
+limit in these builds. Each row gives the median of three periods: the builds of 10 and 11 December 2026 (308 samples), the build of
 13 December (1,433) and the build played on 14 December (434). In brackets, the range holding 80% of that last build's
 samples; "models" are the 3D draws in a frame.
 
@@ -79,6 +79,13 @@ heavy-scene work listed first below is newer than these figures and has not been
   thread, about a thousand calls a frame).
 - **Textures and parameters.** Mip levels are computed two channels at a time and shader parameters copied in blocks.
 - **30 fps is the target in every scene**: the 25 fps lock of heavy scenes is gone.
+- **60 fps where the console has the time** (new, 15 December): the game's step is a whole number of vblanks, so when
+  the busier of the game's two threads (logic and drawing) needs under 13.5 ms a frame, the game switches to a 1/60 s
+  step and waits one vblank a frame; above 16 ms it goes back to 30 fps (20 fps in the heaviest scenes). At 60 fps the
+  world moves at real time (`speed.txt` applies at 30 fps). The log says each switch (`vita: frame rate:`). A failed
+  try waits longer before the next, up to a minute. `30fps.txt` beside the XEX keeps the Vita's 30 fps limit. Not yet
+  measured on the console: with the last measured times (main 18–34 ms, drawing 17–46 ms a frame), 60 fps is
+  expected only in light scenes.
 - **Drawing picks the fastest core.** In scenes above 35 ms a frame, the port times drawing on the Render thread and on
   a thread of its own on other cores, and keeps the faster one for that console. In scenes above 600 models on the
   console, its own thread gave 25.9 fps against 21.7 on Render in God of War, and 22.4 against 19.8 in II (the latter
