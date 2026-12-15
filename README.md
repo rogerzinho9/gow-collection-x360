@@ -83,9 +83,15 @@ heavy-scene work listed first below is newer than these figures and has not been
   the busier of the game's two threads (logic and drawing) needs under 13.5 ms a frame, the game switches to a 1/60 s
   step and waits one vblank a frame; above 16 ms it goes back to 30 fps (20 fps in the heaviest scenes). At 60 fps the
   world moves at real time (`speed.txt` applies at 30 fps). The log says each switch (`vita: frame rate:`). A failed
-  try waits longer before the next, up to a minute. `30fps.txt` beside the XEX keeps the Vita's 30 fps limit. Not yet
-  measured on the console: with the last measured times (main 18–34 ms, drawing 17–46 ms a frame), 60 fps is
-  expected only in light scenes.
+  try waits longer before the next, up to a minute. `30fps.txt` beside the XEX keeps the Vita's 30 fps limit. Every
+  minute the log gives the share of time spent at 60 fps. In the console log of 15 December (God of War), the game's
+  logic thread needed 18 ms a frame at the median (14 ms at the lightest quarter), so 60 fps holds only in light
+  scenes for now; one slow frame (over 30 ms) also sends it back to 30 fps, which is why the stalls below mattered.
+- **Textures made on their own thread** (new, 15 December): a new texture of 128x128 and up (an enemy, an effect, a
+  room) is decoded and its mip levels made on hardware thread 5; the drawing thread only uploads the result. It used to
+  stop drawing for 5–45 ms per texture (a 512x512 one: ~23 ms on the console). A texture the game rewrites is drawn as
+  it was until its new version is ready; a new one's draws wait a frame or two. `sync_textures.txt` beside the XEX
+  restores the old way.
 - **Drawing picks the fastest core.** In scenes above 35 ms a frame, the port times drawing on the Render thread and on
   a thread of its own on other cores, and keeps the faster one for that console. In scenes above 600 models on the
   console, its own thread gave 25.9 fps against 21.7 on Render in God of War, and 22.4 against 19.8 in II (the latter
@@ -110,6 +116,9 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 | ![Typhon's cave](docs/screenshots/gow2_caverna_tifao.jpg) | ![Snow outside Prometheus's mountain](docs/screenshots/gow2_neve.jpg) |
 
 ### Recently fixed
+
+- **A stall every 10 seconds (both games):** the port looked for its `gpu_debug.txt` diagnostics file every 300
+  frames; on the console a missing file costs 28–45 ms. It is now looked for once, and again only if it was there.
 
 - **Slow moments with 60 fps on (both games):** the game still waited two vblanks a frame, so in the 60 fps mode the
   frames stayed at 30 fps with 1/60 s of game time each, and the world moved at half speed. The frame now waits one

@@ -14,6 +14,7 @@
 #include "xsdk/present.h"
 #include "xsdk/shader.h"
 #include "xsdk/texture.h"
+#include "xsdk/thread.h"
 
 /* ---- the lock: the game's threads draw, the platform's thread presented before the game did ---- */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -461,6 +462,254 @@ static void dxt5_solid(uint8_t *p, size_t blocks)
 	}
 }
 
+/* ---- textures made on a thread of their own ----
+ * A new texture's decoding, colours and mip levels took the drawing thread 5-45 ms (a 512x512 one ~23 ms): a frame
+ * dropped whenever an enemy, an effect or a room came in, and a texture the game rewrites (streamed) cost it again each
+ * time. Those of 128x128 and up are made on another hardware thread instead; the drawing thread only uploads the
+ * finished levels (1-2 ms). Until then a rewritten texture is drawn as it was, a new one's draws are left out (a frame
+ * or two). sync_textures.txt beside the XEX makes them all here, as before. */
+enum { TEX_JOBS = 12, TEX_JOB_TEXELS = 128u * 128u, TEX_JOB_MAX_BYTES = 24u << 20 };
+typedef struct {
+	int state; /* 0 free, 1 waiting, 2 being made, 3 made, 4 failed */
+	uint32_t key[5], tex[4], palette, hash, w, h, levels, asked;
+	bool solid, gloss;
+	uint32_t *rgba; /* the levels one after another, 0xAARRGGBB */
+	size_t bytes;
+} TexJob;
+static TexJob g_jobs[TEX_JOBS];
+static pthread_mutex_t g_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_jobs_cond = PTHREAD_COND_INITIALIZER;
+static size_t g_jobs_bytes;
+static int g_jobs_on = -1;
+static XsdkTexture g_tex_later; /* texture_of's answer for a texture still being made: the draw is left out */
+
+static bool tex_job_make(TexJob *j)
+{
+	uint32_t w = j->w, h = j->h;
+	if (!gxm_soft_decode_texture_bg(j->tex, j->palette, j->rgba))
+		return false;
+	uint32_t *p = j->rgba;
+	j->gloss = false;
+	if (j->solid) {
+		uint32_t lo = 255u, low = 0u;
+		for (uint32_t i = 0, n = w * h; i < n; ++i) {
+			uint32_t a = p[i] >> 24;
+			lo = a < lo ? a : lo;
+			low += a < (uint32_t)SOLID_LOW;
+		}
+		j->gloss = lo < 255u && low <= w * h / 16u;
+	}
+	uint32_t or_a = j->gloss ? 0xFF000000u : 0u;
+	for (uint32_t i = 0, n = w * h; i < n; ++i) {
+		uint32_t c = p[i];
+		p[i] = (c & 0xFF00FF00u) | (c & 0xFFu) << 16 | (c >> 16 & 0xFFu) | or_a;
+	}
+	/* each level a 2x2 box of the one above (as texture_of's) */
+	for (uint32_t level = 1, lw = w, lh = h; level < j->levels; ++level) {
+		uint32_t nw = lw > 1u ? lw / 2u : 1u, nh = lh > 1u ? lh / 2u : 1u;
+		uint32_t right = lw > 1u ? 1u : 0u, down = lh > 1u ? lw : 0u;
+		const uint32_t *src = p;
+		uint32_t *out = p + (size_t)lw * lh;
+		p = out;
+		for (uint32_t y = 0; y < nh; ++y) {
+			const uint32_t *in = src + (size_t)y * 2u * lw;
+			for (uint32_t x = 0; x < nw; ++x, in += 2) {
+				uint32_t a = in[0], b = in[right], c = in[down], d = in[down + right];
+				const uint32_t m = 0x00FF00FFu;
+				uint32_t lo = (a & m) + (b & m) + (c & m) + (d & m) + 0x00020002u;
+				uint32_t hi = (a >> 8 & m) + (b >> 8 & m) + (c >> 8 & m) + (d >> 8 & m) + 0x00020002u;
+				*out++ = (lo >> 2 & m) | (hi >> 2 & m) << 8;
+			}
+		}
+		lw = nw;
+		lh = nh;
+	}
+	return true;
+}
+
+static void *tex_worker(void *arg)
+{
+	(void)arg;
+#if defined(__PPC__) || defined(__powerpc__)
+	xsdk_thread_move(5u); /* core 2's second thread, with the sound (core 0 is the main thread's, the game's busiest;
+	                       * hardware thread 3 is the draw thread's) */
+#endif
+	pthread_mutex_lock(&g_jobs_lock);
+	for (;;) {
+		TexJob *j = 0;
+		for (int i = 0; i < TEX_JOBS; ++i)
+			if (g_jobs[i].state == 1 && (!j || g_jobs[i].asked < j->asked))
+				j = &g_jobs[i];
+		if (!j) {
+			pthread_cond_wait(&g_jobs_cond, &g_jobs_lock);
+			continue;
+		}
+		j->state = 2;
+		pthread_mutex_unlock(&g_jobs_lock);
+		bool made = tex_job_make(j);
+		pthread_mutex_lock(&g_jobs_lock); /* (the levels' writes seen by the drawing thread, which reads under it) */
+		j->state = made ? 3 : 4;
+	}
+	return 0;
+}
+
+static bool tex_jobs_on(void)
+{
+	if (g_jobs_on < 0) {
+		FILE *f = fopen("sync_textures.txt", "rb");
+		g_jobs_on = 0;
+		if (f) {
+			fclose(f);
+			xsdk_log_write("gow: GPU: sync_textures.txt: textures made on the drawing thread");
+		} else {
+			pthread_t t;
+			pthread_attr_t at;
+			pthread_attr_init(&at);
+			pthread_attr_setstacksize(&at, 128u << 10);
+			g_jobs_on = pthread_create(&t, &at, tex_worker, 0) == 0;
+			pthread_attr_destroy(&at);
+			xsdk_log_write("gow: GPU: textures of 128x128 and up made on a thread of their own%s",
+				g_jobs_on ? "" : " (not started: on the drawing thread)");
+		}
+	}
+	return g_jobs_on > 0;
+}
+
+static void tex_job_free(TexJob *j)
+{
+	free(j->rgba);
+	j->rgba = 0;
+	g_jobs_bytes -= j->bytes;
+	j->bytes = 0;
+	j->state = 0;
+}
+
+/* (with g_jobs_lock) the finished levels into texture memory, in dst; 0: no memory */
+static const XsdkTexture *tex_job_upload(TexJob *j, GpuTex *dst, uint32_t rewrites)
+{
+	extern unsigned gxm_gpu_debug;
+	uint64_t up0 = now_ns();
+	XsdkTexture nt;
+	uint32_t off = 0;
+	if (!NT_SUCCESS(xsdk_texture_init(&nt, XSDK_FORMAT_A8R8G8B8, j->w, j->h, j->levels, !(gxm_gpu_debug & 0x100000u))))
+		return 0;
+	if (!pool_get(nt.size_bytes, &off)) {
+		static unsigned said;
+		if (said++ < 8u)
+			xsdk_log_write("gow: GPU: no texture memory for %ux%u (drawn white)", (unsigned)j->w, (unsigned)j->h);
+		return 0;
+	}
+	tex_drop(dst);
+	xsdk_texture_attach(&nt, g_pool + off / 4u);
+	const uint32_t *p = j->rgba;
+	for (uint32_t level = 0, lw = j->w, lh = j->h; level < nt.levels && level < j->levels; ++level) {
+		xsdk_texture_upload(&nt, level, p, lw * 4u);
+		p += (size_t)lw * lh;
+		lw = lw > 1u ? lw / 2u : 1u;
+		lh = lh > 1u ? lh / 2u : 1u;
+	}
+	xsdk_gpu_invalidate(nt.address, nt.size_bytes);
+	memcpy(dst->key, j->key, sizeof dst->key);
+	dst->tex = nt;
+	dst->off = off;
+	dst->size = (nt.size_bytes + PAGE - 1u) & ~(PAGE - 1u);
+	dst->hash = j->hash;
+	dst->checked = dst->used = g_frame;
+	dst->rewrites = rewrites;
+	dst->live = true;
+	uint64_t dt = now_ns() - up0;
+	g_hitch_tx[3] += dt;
+	g_ns_upload += dt;
+	g_hitch_upload_ns += dt;
+	++g_uploads;
+	++g_hitch_uploads;
+	return &dst->tex;
+}
+
+/* the texture key made on the texture thread: its texture once made (into old, the one drawn so far, else victim);
+ * while it's being made, old's or g_tex_later; 0: to be made here (not one for the thread, or no room) */
+static const XsdkTexture *tex_job(const uint32_t key[5], const uint32_t tex[4], uint32_t palette, bool solid,
+	uint32_t levels, uint32_t rewrites, uint32_t hash, GpuTex *old, GpuTex *victim)
+{
+	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
+	if (w * h < TEX_JOB_TEXELS || !tex_jobs_on())
+		return 0;
+	pthread_mutex_lock(&g_jobs_lock);
+	TexJob *j = 0, *free_job = 0;
+	for (int i = 0; i < TEX_JOBS; ++i) {
+		TexJob *q = &g_jobs[i];
+		if (q->state && !memcmp(q->key, key, 5 * sizeof key[0]))
+			j = q;
+		else if (q->state >= 3 && q->asked + 120u < g_frame)
+			tex_job_free(q); /* made and never drawn again */
+		if (!q->state && !free_job)
+			free_job = q;
+	}
+	const XsdkTexture *r = 0;
+	if (j && j->state == 3) {
+		GpuTex *dst = old ? old : victim;
+		r = tex_job_upload(j, dst, rewrites);
+		tex_job_free(j);
+		if (!free_job)
+			free_job = j;
+		if (!r) {
+			pthread_mutex_unlock(&g_jobs_lock);
+			return old ? &old->tex : &g_white;
+		}
+		/* still as asked for? otherwise it's made again from what's there now */
+		if (dst->hash != hash) {
+			dst->rewrites = rewrites;
+			j = 0;
+		} else {
+			pthread_mutex_unlock(&g_jobs_lock);
+			return r;
+		}
+	} else if (j && j->state == 4) {
+		tex_job_free(j); /* (this thread makes it) */
+		pthread_mutex_unlock(&g_jobs_lock);
+		return 0;
+	}
+	if (!j) {
+		size_t total = 0;
+		for (uint32_t l = 0, lw = w, lh = h; l < levels; ++l, lw = lw > 1u ? lw / 2u : 1u, lh = lh > 1u ? lh / 2u : 1u)
+			total += (size_t)lw * lh;
+		total *= 4u;
+		j = free_job && (free_job->state == 0) ? free_job : 0;
+		if (j && g_jobs_bytes + total <= TEX_JOB_MAX_BYTES) {
+			uint32_t *buf = malloc(total);
+			if (buf) {
+				memcpy(j->key, key, sizeof j->key);
+				memcpy(j->tex, tex, sizeof j->tex);
+				j->palette = palette;
+				j->hash = hash;
+				j->w = w;
+				j->h = h;
+				j->levels = levels;
+				j->solid = solid;
+				j->rgba = buf;
+				j->bytes = total;
+				j->asked = g_frame;
+				g_jobs_bytes += total;
+				j->state = 1;
+				pthread_cond_signal(&g_jobs_cond);
+			} else {
+				j = 0;
+			}
+		} else {
+			j = 0;
+		}
+		if (!j) {
+			pthread_mutex_unlock(&g_jobs_lock);
+			return r; /* (a made one drawn as it was; else made here) */
+		}
+	}
+	j->asked = g_frame;
+	pthread_mutex_unlock(&g_jobs_lock);
+	if (r)
+		return r; /* the last one made, while the newer is */
+	return old ? &old->tex : &g_tex_later;
+}
+
 static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 {
 	const bool solid = g_tex_solid && (tex[1] & 0xFF000000u) != 0x85000000u;
@@ -481,17 +730,37 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 				set[i].used != g_frame))
 			victim = &set[i];
 	}
-	uint32_t rewrites = 0;
+	uint32_t rewrites = 0, hash = 0;
 	if (t) {
 		t->used = g_frame;
 		if (t->checked == g_frame)
 			return &t->tex;
 		t->checked = g_frame;
-		uint32_t hash = tex_hash_of(tex, palette);
+		hash = tex_hash_of(tex, palette);
 		if (hash == t->hash)
 			return &t->tex;
 		/* rewritten (still loading, or streamed): uploaded again into memory of its own, the old freed later */
 		rewrites = t->rewrites + 1u;
+	}
+	{
+		/* on the texture thread: not a movie's frame, a pack's or an HD one's */
+		extern unsigned gxm_gpu_debug;
+		uint32_t jw = w, jh = h, jl = 1, pw0, ph0;
+		const uint32_t *pk;
+		bool pow2j = !(jw & (jw - 1u)) && !(jh & (jh - 1u));
+		if (!g_yuv_cr && jw * jh >= TEX_JOB_TEXELS && !gxm_soft_texture_pack(tex, &pk, &pw0, &ph0) &&
+			!gxm_soft_hd_present()) {
+			if (rewrites < 4u && pow2j && !(gxm_gpu_debug & 0x100000u))
+				for (uint32_t m = jw > jh ? jw : jh; m > 1u && jl < 12u; m >>= 1)
+					++jl;
+			if (!t)
+				hash = tex_hash_of(tex, palette);
+			const XsdkTexture *r = tex_job(key, tex, palette, solid, jl, rewrites, hash, t, victim);
+			if (r)
+				return r;
+		}
+	}
+	if (t) {
 		tex_drop(t);
 		victim = t;
 	} else {
@@ -1537,6 +1806,8 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 				}
 			}
 			t = texture_of(d->tex, d->palette);
+			if (t == &g_tex_later)
+				return false; /* (still being made: left out) */
 		}
 	}
 	*tex = t;
@@ -2613,6 +2884,10 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 		}
 		g_tex_solid = u == 0u && n->solid;
 		tx[u] = n->tex[u][0] ? texture_of(n->tex[u], n->palette[u]) : &g_white;
+		if (tx[u] == &g_tex_later) {
+			gxm_gpu_unlock(); /* still being made: left out this frame (drawn: not to be drawn the slow way) */
+			return true;
+		}
 	}
 	XsdkShader *vs = native_vs((GxmGpuShader *)n->vs, n);
 	if (!vs) {

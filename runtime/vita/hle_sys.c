@@ -773,6 +773,7 @@ static uint32_t step_vblanks(uint32_t n)
 	static uint64_t last;
 	static float avg_ms = 33.3f, owed_ms, work_ms = 33.3f;
 	static uint32_t steps = 2u, since_switch;
+	static bool was_sixty_frame;
 	bool sixty = g_sixty;
 	static unsigned frames, said;
 	if (step_mode() != STEP_BALANCED || n < 1u || n > 3u || (n == 1u && steps != 1u)) /* (a wait of one vblank of the game's own, not of the 60 fps step) */
@@ -831,6 +832,27 @@ static uint32_t step_vblanks(uint32_t n)
 		}
 	}
 	g_sixty = sixty;
+	{
+		/* every minute or so: the share of the time at 60 fps (the switches are said only 40 times) */
+		static uint64_t share_at, share_last;
+		static double t60, tall;
+		if (share_last && now > share_last && now - share_last < 500000u) {
+			double dt = (double)(now - share_last);
+			tall += dt;
+			if (was_sixty_frame)
+				t60 += dt;
+		}
+		share_last = now;
+		was_sixty_frame = sixty;
+		if (!share_at)
+			share_at = now;
+		if (now - share_at >= 60000000u && tall > 0.) {
+			xsdk_log_write("vita: frame rate: %.0f%% of the last minute at 60 fps (the game's work %.1f ms a frame now)",
+				100. * t60 / tall, work_ms);
+			share_at = now;
+			t60 = tall = 0.;
+		}
+	}
 	if (sixty) {
 		steps = 1u;
 		if (frames++ % 3600u == 0u && frames > 1u)

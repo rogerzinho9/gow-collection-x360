@@ -809,7 +809,11 @@ static inline uint32_t le32h(const uint8_t *p) { return le16h(p) | le16h(p + 2) 
  * (swizzle_index and tile_index are sums of the two), the bytes read from host memory, a palette made once, a DXT
  * block decoded once for its 16 texels. texel() a texel at a time took the console ~30 ms for a 256x256 texture, and a
  * new enemy or effect brought several at once: the hitches in fights. false: not a case it takes (texel() does it). */
-static bool decode_fast(const uint32_t tex[4], uint32_t palette, uint32_t *rgba)
+typedef struct {
+	uint32_t *sx, *sy, cap;
+} DecodeScratch; /* a decoding thread's (the drawing thread's and graphics/xenos/gxm_gpu.c's texture thread's) */
+static DecodeScratch g_scratch, g_scratch_bg;
+static bool decode_fast(const uint32_t tex[4], uint32_t palette, uint32_t *rgba, DecodeScratch *sc)
 {
 	uint32_t data = tex[0], format = tex[1], w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
 	uint32_t stride = tex[3] & 0xFFFFu, flags = tex[3] >> 16;
@@ -826,18 +830,17 @@ static bool decode_fast(const uint32_t tex[4], uint32_t palette, uint32_t *rgba)
 	case 0x00000000u: bpp2 = 2u; break;
 	default: if (!dxt) return false; bpp2 = 0u; break;
 	}
-	static uint32_t *sx, *sy;
-	static uint32_t cap;
 	uint32_t need = w > h ? w : h;
-	if (need > cap) {
-		free(sx);
-		free(sy);
-		sx = malloc(need * 4u);
-		sy = malloc(need * 4u);
-		cap = sx && sy ? need : 0u;
-		if (!cap)
+	if (need > sc->cap) {
+		free(sc->sx);
+		free(sc->sy);
+		sc->sx = malloc(need * 4u);
+		sc->sy = malloc(need * 4u);
+		sc->cap = sc->sx && sc->sy ? need : 0u;
+		if (!sc->cap)
 			return false;
 	}
+	uint32_t *sx = sc->sx, *sy = sc->sy;
 	if (dxt) {
 		uint32_t bytes = base == 0x85000000u ? 8u : 16u, bw = (w + 3u) / 4u, bh = (h + 3u) / 4u;
 		/* the last block has the largest index (each coordinate's part of it grows with the coordinate) */
@@ -1003,6 +1006,7 @@ static bool decode_fast(const uint32_t tex[4], uint32_t palette, uint32_t *rgba)
 	return true;
 }
 
+static int fast_state; /* the fast decode: 0 checking, 1 trusted, -1 off */
 bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *rgba)
 {
 	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
@@ -1023,12 +1027,11 @@ bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *
 		}
 	}
 	/* the fast decode, checked against texel() on the first textures (any texel different: texel() from then on) */
-	static int fast_state; /* 0 checking, 1 trusted, -1 off */
 	static unsigned fast_checked;
 	if (fast_state >= 0 && w <= 4096u && h <= 4096u) {
 		if (fast_state == 1)
-			return decode_fast(tex, palette, rgba) || (decode_slow(tex, palette, rgba), true);
-		if (decode_fast(tex, palette, rgba)) {
+			return decode_fast(tex, palette, rgba, &g_scratch) || (decode_slow(tex, palette, rgba), true);
+		if (decode_fast(tex, palette, rgba, &g_scratch)) {
 			/* only small ones are checked: texel() on a 512x512 one stalled ~250 ms as a level began, and on the
 			 * 128x128 ones ~10 ms each as God of War II's menu opened */
 			if (w * h > 64u * 64u)
@@ -1039,19 +1042,31 @@ bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *
 					if (rgba[y * w + x] != texel(tex, palette, x, y) && !bad++)
 						at = y * w + x;
 			if (bad) {
-				fast_state = -1;
+				__atomic_store_n(&fast_state, -1, __ATOMIC_RELEASE);
 				xsdk_log_write("gow: texture decode check: format %08X %ux%u flags %X: %u texels differ (first at %u): "
 					"the slow decode from now on", (unsigned)tex[1], (unsigned)w, (unsigned)h, (unsigned)(tex[3] >> 16),
 					(unsigned)bad, (unsigned)at);
 				decode_slow(tex, palette, rgba);
 			} else if (++fast_checked >= 24u) {
-				fast_state = 1;
+				__atomic_store_n(&fast_state, 1, __ATOMIC_RELEASE);
 				xsdk_log_write("gow: texture decode check: %u textures alike: the fast decode from now on", fast_checked);
 			}
 			return true;
 		}
 	}
 	decode_slow(tex, palette, rgba);
+	return true;
+}
+
+/* the same, on graphics/xenos/gxm_gpu.c's texture thread (scratch of its own; its textures, 128x128 and up, are
+ * never among the checked ones: the fast decode unless the check turned it off) */
+bool gxm_soft_decode_texture_bg(const uint32_t tex[4], uint32_t palette, uint32_t *rgba)
+{
+	uint32_t w = tex[2] & 0xFFFFu, h = tex[2] >> 16;
+	if (!tex[0] || !w || !h || w > 4096u || h > 4096u)
+		return false;
+	if (__atomic_load_n(&fast_state, __ATOMIC_ACQUIRE) < 0 || !decode_fast(tex, palette, rgba, &g_scratch_bg))
+		decode_slow(tex, palette, rgba);
 	return true;
 }
 
@@ -1312,6 +1327,13 @@ static void dxt5_alpha(const uint8_t a[16], uint8_t out[8])
 /* the HD replacement of tex: its DXT5 levels from the one at most `cap` texels a side (16-bit words swapped as Xenos
  * reads them), w x h that level, levels of them; NULL when there is none. orig: the Vita's texture decoded
  * (0xAABBGGRR), for the alpha */
+/* an HD texture pack is open (its textures are looked up on the drawing thread) */
+bool gxm_soft_hd_present(void)
+{
+	hd_open();
+	return g_hd.f != 0;
+}
+
 uint8_t *gxm_soft_hd_texture(const uint32_t tex[4], uint32_t palette, const uint32_t *orig, uint32_t cap, uint32_t *w,
 	uint32_t *h, uint32_t *levels)
 {
@@ -3497,7 +3519,10 @@ static void gpu_debug_update(void)
 	}
 	static int count = -1;
 	static unsigned modes[16], last = ~0u, read_at;
-	if (gxm_gpu_frame() - read_at >= 300u) {
+	static bool had_file;
+	/* Only look again when the file was there at the start: on the console
+	 * each look at a missing file costs 30-45 ms (a stutter every 10 s). */
+	if (had_file && gxm_gpu_frame() - read_at >= 300u) {
 		read_at = gxm_gpu_frame();
 		count = -1; /* the file again now and then: it can be changed while the game runs */
 		last = ~0u;
@@ -3506,6 +3531,7 @@ static void gpu_debug_update(void)
 		char t[256];
 		count = 0;
 		if (gow_hle_app0_text("gpu_debug.txt", t, sizeof t)) {
+			had_file = true;
 			char *e = t;
 			while (count < 16) {
 				char *q = e;
