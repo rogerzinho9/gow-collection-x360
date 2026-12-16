@@ -28,6 +28,49 @@
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* the runtime's own locks (g_mx under every lwmutex call, ~1300 a frame on the main thread, and g_lock), held for well
+ * under a microsecond: on the console a pthread mutex is a critical section with no spin, so a thread finding it taken
+ * went to sleep in the kernel and was woken by the unlock, tens of microseconds for each of the main, Render and
+ * Particle threads colliding on six hardware threads. It tries again for a moment first (the holder runs elsewhere),
+ * the hardware thread's priority lowered meanwhile so a holder on the same core gets its cycles. Collisions are
+ * counted for the log: tried again, and still slept */
+static volatile uint32_t g_lock_spun, g_lock_slept;
+static void lock_spin(pthread_mutex_t *m)
+{
+	if (pthread_mutex_trylock(m) == 0)
+		return;
+	for (int i = 0; i < 200; ++i) {
+#if defined(__PPC__) || defined(__powerpc__)
+		__asm__ volatile("or 1,1,1\n\tor 1,1,1\n\tor 1,1,1\n\tor 2,2,2" ::: "memory");
+#endif
+		if (pthread_mutex_trylock(m) == 0) {
+			__atomic_add_fetch(&g_lock_spun, 1u, __ATOMIC_RELAXED);
+			return;
+		}
+	}
+	__atomic_add_fetch(&g_lock_slept, 1u, __ATOMIC_RELAXED);
+	pthread_mutex_lock(m);
+}
+/* and the main thread's time in the lwmutex calls (13-15% of its busy time in console profiles, which also count
+ * the waits for a lock another thread holds), in the timebase's ticks: cheap to read */
+static uint64_t g_lw_main_ticks;
+static inline uint64_t lw_ticks(void)
+{
+#if defined(__PPC__) || defined(__powerpc__)
+	return __builtin_ppc_get_timebase();
+#else
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ((uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec) / 20u; /* (~ the console's 50 MHz) */
+#endif
+}
+void gow_hle_lock_stats(uint32_t *spun, uint32_t *slept, uint64_t *lw_main_us)
+{
+	*spun = g_lock_spun;
+	*slept = g_lock_slept;
+	*lw_main_us = g_lw_main_ticks / 50u; /* (49.875 MHz on the console) */
+}
+
 /* ---- kernel objects ---- */
 enum ObjKind { OBJ_FREE, OBJ_THREAD, OBJ_MEMBLOCK, OBJ_LWMUTEX, OBJ_LWCOND, OBJ_MUTEX };
 
@@ -234,7 +277,7 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 {
 	MxThread *t = &t_mx; /* (looked up once) */
 	uint32_t me = mutex_self_of(t);
-	pthread_mutex_lock(&g_mx);
+	lock_spin(&g_mx);
 	/* a thread not of FIOS's (another core on the Vita) takes a free lock only if no one waits for it: it waited behind
 	 * them (it took SceFiosChunk ahead of the FIOS thread waiting for it and, letting it go, handed it to that thread,
 	 * which then waited for the SceFiosScheduler the next one held) */
@@ -250,7 +293,7 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 		uint32_t owner = o->mowner;
 		pthread_mutex_unlock(&g_mx);
 		gow_hle_block_begin_for(owner); /* the owner runs next and lets it go */
-		pthread_mutex_lock(&g_mx);
+		lock_spin(&g_mx);
 		bool have_turn = false, timed_out = false;
 		for (;;) {
 			if (o->mowner == me) {
@@ -283,7 +326,7 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 					pthread_mutex_unlock(&g_mx);
 					gow_hle_block_end();
 					have_turn = true;
-					pthread_mutex_lock(&g_mx);
+					lock_spin(&g_mx);
 					continue;
 				}
 				if (queued)
@@ -299,7 +342,7 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 				pthread_mutex_unlock(&g_mx);
 				gow_hle_block_begin_for(owner);
 				have_turn = false;
-				pthread_mutex_lock(&g_mx);
+				lock_spin(&g_mx);
 				continue;
 			}
 			if (deadline) {
@@ -316,7 +359,7 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 		if (!have_turn) {
 			pthread_mutex_unlock(&g_mx);
 			gow_hle_block_end();
-			pthread_mutex_lock(&g_mx);
+			lock_spin(&g_mx);
 		}
 		if (timed_out) {
 			lock_note_of(me, 'x', o->work);
@@ -342,7 +385,7 @@ static bool mx_trylock(Obj *o, uint32_t n)
 {
 	MxThread *t = &t_mx; /* (looked up once) */
 	uint32_t me = mutex_self_of(t);
-	pthread_mutex_lock(&g_mx);
+	lock_spin(&g_mx);
 	bool ok = (!o->mcount && (t->fios || !o->q_len)) || (o->mcount && o->mowner == me);
 	if (ok) {
 		if (!o->mcount)
@@ -360,7 +403,7 @@ static bool mx_unlock(Obj *o, uint32_t n)
 {
 	MxThread *t = &t_mx; /* (looked up once) */
 	uint32_t me = mutex_self_of(t);
-	pthread_mutex_lock(&g_mx);
+	lock_spin(&g_mx);
 	bool ok = o->mcount >= n && o->mowner == me;
 	if (ok) {
 		o->mcount -= n;
@@ -378,7 +421,7 @@ static bool mx_unlock(Obj *o, uint32_t n)
 uint32_t gow_hle_thread_mutex_id(void) { return mutex_self(); }
 void gow_hle_dump_mutexes(void)
 {
-	pthread_mutex_lock(&g_mx);
+	lock_spin(&g_mx);
 	for (int i = 0; i < MAX_OBJS; ++i) {
 		Obj *o = &g_objs[i];
 		if ((o->kind == OBJ_LWMUTEX || o->kind == OBJ_MUTEX) && o->mcount)
@@ -406,7 +449,7 @@ static void h_create_lwmutex(Cpu *c)
 {
 	char name[32];
 	guest_name(A1, name, sizeof name);
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_work(A0, OBJ_LWMUTEX);
 	if (!o)
 		o = obj_new(OBJ_LWMUTEX, name);
@@ -426,7 +469,7 @@ static Obj *lwmutex(uint32_t work)
 	uint32_t slot = ((work >> 2) ^ (work >> 12)) & (MAX_OBJS - 1u), hit = __atomic_load_n(&g_work_cache[slot], __ATOMIC_ACQUIRE);
 	if (hit && g_objs[hit - 1u].kind == OBJ_LWMUTEX && g_objs[hit - 1u].work == work)
 		return &g_objs[hit - 1u];
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_work(work, OBJ_LWMUTEX);
 	pthread_mutex_unlock(&g_lock);
 	return o;
@@ -456,14 +499,18 @@ static bool lock_with_timeout(Cpu *c, Obj *o)
 	return false;
 }
 
+static __thread Obj *t_self; /* (the game's thread: NULL on the main thread) */
 static void h_lock_lwmutex(Cpu *c)
 {
+	uint64_t t0 = lw_ticks();
 	Obj *o = lwmutex(A0);
 	if (!o) {
 		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
 		return;
 	}
 	RET(lock_with_timeout(c, o) ? 0 : 0x80028005u /* WAIT_TIMEOUT */);
+	if (!t_self)
+		g_lw_main_ticks += lw_ticks() - t0;
 }
 
 static void h_trylock_lwmutex(Cpu *c)
@@ -483,7 +530,7 @@ static void h_trylock_lwmutex(Cpu *c)
 		 * locks of its own (on the Vita a try never gives the turn away: a thread that came in between took another
 		 * lock, and the two waited for each other), unless it has tried long enough that the owner must run */
 		fails = 0;
-		pthread_mutex_lock(&g_mx);
+		lock_spin(&g_mx);
 		uint32_t owner = o->mowner;
 		pthread_mutex_unlock(&g_mx);
 		gow_hle_block_begin_for(owner);
@@ -499,12 +546,15 @@ static void h_trylock_lwmutex(Cpu *c)
 
 static void h_unlock_lwmutex(Cpu *c)
 {
+	uint64_t t0 = lw_ticks();
 	Obj *o = lwmutex(A0);
 	if (!o) {
 		RET(SCE_KERNEL_ERROR_UNKNOWN_UID);
 		return;
 	}
 	RET(mx_unlock(o, A1 ? A1 : 1u) ? 0 : SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED);
+	if (!t_self)
+		g_lw_main_ticks += lw_ticks() - t0;
 }
 
 /* ---- kernel mutexes: the same, named by the uid they return ---- */
@@ -513,7 +563,7 @@ static void h_create_mutex(Cpu *c)
 {
 	char name[32];
 	guest_name(A0, name, sizeof name);
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_new(OBJ_MUTEX, name);
 	mx_init(o, A2);
 	uint32_t uid = o->uid;
@@ -523,7 +573,7 @@ static void h_create_mutex(Cpu *c)
 
 static Obj *kmutex(uint32_t uid)
 {
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_uid(uid, OBJ_MUTEX);
 	pthread_mutex_unlock(&g_lock);
 	return o;
@@ -561,7 +611,7 @@ static void h_unlock_mutex(Cpu *c)
 
 static void h_delete_mutex(Cpu *c)
 {
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_uid(A0, OBJ_MUTEX);
 	if (o)
 		o->kind = OBJ_FREE;
@@ -574,7 +624,7 @@ static void h_power_tick(Cpu *c) { RET(0); }
 
 static void h_delete_lwmutex(Cpu *c)
 {
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_work(A0, OBJ_LWMUTEX);
 	if (o)
 		o->kind = OBJ_FREE;
@@ -588,7 +638,7 @@ static void h_create_lwcond(Cpu *c)
 {
 	char name[32];
 	guest_name(A1, name, sizeof name);
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_work(A0, OBJ_LWCOND);
 	if (!o)
 		o = obj_new(OBJ_LWCOND, name);
@@ -602,7 +652,7 @@ static void h_create_lwcond(Cpu *c)
 
 static void h_wait_lwcond(Cpu *c)
 {
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *cv = obj_by_work(A0, OBJ_LWCOND);
 	Obj *m = cv ? obj_by_work(cv->owner_mutex, OBJ_LWMUTEX) : 0;
 	pthread_mutex_unlock(&g_lock);
@@ -612,7 +662,7 @@ static void h_wait_lwcond(Cpu *c)
 	}
 	uint32_t me = mutex_self();
 	gow_hle_block_begin();
-	pthread_mutex_lock(&g_mx);
+	lock_spin(&g_mx);
 	/* the mutex let go (however often it was locked), the condition waited for, the mutex taken back as it was */
 	uint32_t held = m->mowner == me ? m->mcount : 1u;
 	if (m->mowner == me && m->mcount)
@@ -644,11 +694,11 @@ static void h_wait_lwcond(Cpu *c)
 static void h_signal_lwcond(Cpu *c)
 {
 	Obj *cv;
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	cv = obj_by_work(A0, OBJ_LWCOND);
 	pthread_mutex_unlock(&g_lock);
 	if (cv) {
-		pthread_mutex_lock(&g_mx);
+		lock_spin(&g_mx);
 		pthread_cond_signal(&cv->cond);
 		pthread_mutex_unlock(&g_mx);
 	}
@@ -658,11 +708,11 @@ static void h_signal_lwcond(Cpu *c)
 static void h_signal_lwcond_all(Cpu *c)
 {
 	Obj *cv;
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	cv = obj_by_work(A0, OBJ_LWCOND);
 	pthread_mutex_unlock(&g_lock);
 	if (cv) {
-		pthread_mutex_lock(&g_mx);
+		lock_spin(&g_mx);
 		pthread_cond_broadcast(&cv->cond);
 		pthread_mutex_unlock(&g_mx);
 	}
@@ -671,7 +721,7 @@ static void h_signal_lwcond_all(Cpu *c)
 
 static void h_delete_lwcond(Cpu *c)
 {
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_work(A0, OBJ_LWCOND);
 	if (o)
 		o->kind = OBJ_FREE;
@@ -707,7 +757,7 @@ static void h_alloc_memblock(Cpu *c)
 		RET(SCE_KERNEL_ERROR_NO_MEMORY);
 		return;
 	}
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_new(OBJ_MEMBLOCK, name);
 	o->base = base;
 	o->size = size;
@@ -747,7 +797,7 @@ void gow_hle_memblock_usage(void)
 
 static void h_get_memblock_base(Cpu *c)
 {
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_uid(A0, OBJ_MEMBLOCK);
 	pthread_mutex_unlock(&g_lock);
 	if (!o) {
@@ -761,7 +811,7 @@ static void h_get_memblock_base(Cpu *c)
 static void h_find_memblock_by_addr(Cpu *c)
 {
 	uint32_t a = A0;
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	uint32_t uid = 0x80020002u; /* not found */
 	for (int i = 0; i < MAX_OBJS; ++i)
 		if (g_objs[i].kind == OBJ_MEMBLOCK && a - g_objs[i].base < g_objs[i].size)
@@ -772,7 +822,7 @@ static void h_find_memblock_by_addr(Cpu *c)
 
 static void h_free_memblock(Cpu *c)
 {
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_uid(A0, OBJ_MEMBLOCK);
 	uint32_t base = 0, size = 0;
 	if (o) {
@@ -975,7 +1025,7 @@ static void *thread_main(void *arg)
 		t_tls_keys = 0;
 	}
 	xsdk_log_write("vita: thread %s (0x%08X) ended with 0x%08X", o->name, (unsigned)o->uid, (unsigned)o->exit_status);
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	o->finished = true;
 	pthread_cond_broadcast(&o->ended);
 	uint32_t stack = 0, stack_size = 0;
@@ -1000,7 +1050,7 @@ static void h_create_thread(Cpu *c)
 		RET(SCE_KERNEL_ERROR_NO_MEMORY);
 		return;
 	}
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_new(OBJ_THREAD, name);
 	o->entry = A1;
 	o->priority = A2;
@@ -1026,7 +1076,7 @@ static void h_create_thread(Cpu *c)
 /* sceKernelStartThread(uid, arg size, arg pointer): the arguments are copied to the top of the thread's stack */
 static void h_start_thread(Cpu *c)
 {
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_uid(A0, OBJ_THREAD);
 	pthread_mutex_unlock(&g_lock);
 	if (!o) {
@@ -1058,7 +1108,7 @@ static void h_start_thread(Cpu *c)
 
 static void h_wait_thread_end(Cpu *c)
 {
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_uid(A0, OBJ_THREAD);
 	if (!o) {
 		pthread_mutex_unlock(&g_lock);
@@ -1068,12 +1118,12 @@ static void h_wait_thread_end(Cpu *c)
 	if (!o->finished) {
 		pthread_mutex_unlock(&g_lock);
 		gow_hle_block_begin();
-		pthread_mutex_lock(&g_lock);
+		lock_spin(&g_lock);
 		while (!o->finished)
 			pthread_cond_wait(&o->ended, &g_lock);
 		pthread_mutex_unlock(&g_lock);
 		gow_hle_block_end();
-		pthread_mutex_lock(&g_lock);
+		lock_spin(&g_lock);
 	}
 	uint32_t status = o->exit_status;
 	pthread_mutex_unlock(&g_lock);
@@ -1092,7 +1142,7 @@ static void h_exit_thread(Cpu *c)
 /* sceKernelDeleteThread(uid): a finished thread's stack goes back now, a running one's when it ends */
 static void h_delete_thread(Cpu *c)
 {
-	pthread_mutex_lock(&g_lock);
+	lock_spin(&g_lock);
 	Obj *o = obj_by_uid(A0, OBJ_THREAD);
 	uint32_t stack = 0, stack_size = 0;
 	if (o) {
@@ -1113,7 +1163,7 @@ static void h_delete_thread(Cpu *c)
 static void h_exit_delete_thread(Cpu *c)
 {
 	if (t_self) {
-		pthread_mutex_lock(&g_lock);
+		lock_spin(&g_lock);
 		t_self->delete_on_exit = true;
 		pthread_mutex_unlock(&g_lock);
 		t_self->exit_status = A0;
