@@ -768,10 +768,21 @@ static bool sixty_allowed(void)
 	return allowed;
 }
 
+static bool file_here_once_switch(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		on = file_here("switch_60.txt");
+		xsdk_log_write("vita: frame rate: %s", on ? "60 or 30 fps, switched by the game's work (switch_60.txt)"
+			: "30 to 60 fps: each frame shown when it's ready, the game's step following the real time");
+	}
+	return on;
+}
+
 static uint32_t step_vblanks(uint32_t n)
 {
 	static uint64_t last;
-	static float avg_ms = 33.3f, owed_ms, work_ms = 33.3f;
+	static float avg_ms = 33.3f, owed_ms, work_ms = 33.3f, last_ms = 33.3f;
 	static uint32_t steps = 2u, since_switch;
 	static bool was_sixty_frame;
 	bool sixty = g_sixty;
@@ -791,6 +802,7 @@ static uint32_t step_vblanks(uint32_t n)
 		if (ms > 150.f)
 			ms = 150.f; /* a load or a hitch counts as one slow frame, not ten */
 		avg_ms += (ms - avg_ms) * 0.08f;
+		last_ms = ms;
 	}
 	last = now;
 	/* the frame's work: the busier of the main thread and the Render thread, each the frame's time less its waits (a
@@ -810,6 +822,36 @@ static uint32_t step_vblanks(uint32_t n)
 	was_now = now;
 	work_ms += (work - work_ms) * 0.1f;
 	++since_switch;
+	/* 30 to 60 fps (the user: "the whole game at 60 without stalls"; the console's logic thread takes 18 ms a frame
+	 * at the median, so a steady 60 isn't there yet): every frame waits one vblank at least and is shown as soon as it's
+	 * ready, and its game time is the real time the frame before took, in whole vblanks (1, 2 or 3), the remainder
+	 * carried on: frames of 16.7 and 33.3 ms in turn make steps of 1 and 2, and the world keeps to the real time
+	 * (speed.txt only applies at 30 fps). Before, the rate went to 60 only under 13.5 ms of work a frame and fell back
+	 * to 30 at once over 16: 20% of a long session at 60, the rest at 30 even where 45 was there. switch_60.txt brings
+	 * that back. */
+	if (sixty_allowed() && !file_here_once_switch()) {
+		float real = last_ms < 16.667f ? 16.667f : last_ms > 50.f ? 50.f : last_ms;
+		owed_ms += real;
+		steps = owed_ms >= 41.67f ? 3u : owed_ms >= 25.f ? 2u : 1u;
+		owed_ms -= (float)steps * 16.667f;
+		if (owed_ms > 16.667f || owed_ms < -16.667f)
+			owed_ms = 0.f;
+		sixty = true;
+		g_sixty = true;
+		static uint64_t share_at;
+		static uint32_t n1, nall;
+		n1 += steps == 1u;
+		++nall;
+		if (!share_at)
+			share_at = now;
+		if (now - share_at >= 60000000u && nall) {
+			xsdk_log_write("vita: frame rate: last minute %.1f fps on average, %.0f%% of the frames at 60 fps (the game's "
+				"work %.1f ms a frame now)", (double)nall * 1e6 / (double)(now - share_at), 100. * n1 / nall, work_ms);
+			share_at = now;
+			n1 = nall = 0;
+		}
+		return steps;
+	}
 	if (sixty_allowed()) {
 		bool was = sixty;
 		/* a try at 60 that fails soon waits twice as long before the next (up to a minute): the speed flipping every

@@ -79,14 +79,14 @@ heavy-scene work listed first below is newer than these figures and has not been
   thread, about a thousand calls a frame).
 - **Textures and parameters.** Mip levels are computed two channels at a time and shader parameters copied in blocks.
 - **30 fps is the target in every scene**: the 25 fps lock of heavy scenes is gone.
-- **60 fps where the console has the time** (new, 15 December): the game's step is a whole number of vblanks, so when
-  the busier of the game's two threads (logic and drawing) needs under 13.5 ms a frame, the game switches to a 1/60 s
-  step and waits one vblank a frame; above 16 ms it goes back to 30 fps (20 fps in the heaviest scenes). At 60 fps the
-  world moves at real time (`speed.txt` applies at 30 fps). The log says each switch (`vita: frame rate:`). A failed
-  try waits longer before the next, up to a minute. `30fps.txt` beside the XEX keeps the Vita's 30 fps limit. Every
-  minute the log gives the share of time spent at 60 fps. In the console log of 15 December (God of War), the game's
-  logic thread needed 18 ms a frame at the median (14 ms at the lightest quarter), so 60 fps holds only in light
-  scenes for now; one slow frame (over 30 ms) also sends it back to 30 fps, which is why the stalls below mattered.
+- **30 to 60 fps, as fast as the console goes** (new, 16 December): every frame waits one vblank at least and is shown
+  as soon as it's ready; its game time is the real time the frame before took, in whole vblanks (1, 2 or 3, the
+  remainder carried on), so the world keeps to the real time at any frame rate between 20 and 60. Before, the game went
+  to 60 fps only under 13.5 ms of work a frame and fell back to 30 at once above 16: in a 4-hour console session of
+  God of War it was at 60 for 20% of the time, at 30 elsewhere. A steady 60 everywhere isn't there yet: the game's
+  logic thread needs 18 ms a frame at the median on the console (under 16.7 is needed). Every minute the log gives the
+  average frame rate and the share of frames at 60 (`vita: frame rate: last minute ...`). `switch_60.txt` beside the
+  XEX brings back the 60-or-30 switch; `30fps.txt` keeps the Vita's 30 fps limit (where `speed.txt` applies).
 - **Textures made on their own thread** (new, 15 December): a new texture of 128x128 and up (an enemy, an effect, a
   room) is decoded and its mip levels made on hardware thread 5; the drawing thread only uploads the result. It used to
   stop drawing for 5–45 ms per texture (a 512x512 one: ~23 ms on the console). A texture the game rewrites is drawn as
