@@ -32,7 +32,7 @@ The percentage estimates how much of the game works end to end, not how much of 
 | Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
 | Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery shows wrong textures; snow fixed, not yet checked on the console |
 | Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, reaches 60 fps at moments (20–30% of the time, mostly in light scenes); 30 fps most of the time, under 28 fps about 1% of the time (15 December build, about 5 hours of play) | ⚠️ ~30 fps in light and medium scenes, 60 fps only for brief moments; ~22 fps in heavy ones |
-| Performance on a phone (X360 Mobile) | ⚠️ 17–20 fps fighting on the ship | ⚠️ 13–18 fps in Rhodes (~700 models) |
+| Performance on a phone (X360 Mobile emulator) | ⚠️ ~22 fps in Pandora's Temple (20–26; 16 December), 17–20 fps fighting on the ship; held back by the phone's GPU | ⚠️ ~22 fps in light scenes (16–26; 16 December), 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
 | Whole game from start to finish | ❌ not tested | ❌ not tested |
 
