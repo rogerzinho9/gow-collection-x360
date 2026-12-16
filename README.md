@@ -57,6 +57,12 @@ evening of 16 December) every frame is shown as soon as it's ready:
 
 The logic thread still needs 22 ms a frame in medium scenes and 32 in heavy ones (16.7 for a steady 60).
 
+Since the build after that session, the 30–60 mode keeps a steady cadence instead of jumping frame by frame between 60
+and 30: 60, 40, 30, 24 or 20 fps, picked from how long the game's frames take. It moves to a slower cadence at once
+when a scene gets heavier and back up one step at a time after about 45 calm frames. Each frame stays on screen for as
+long as the game time it advanced, so the world moves at the same real speed at every cadence (before, a run of fast
+frames after a slow scene could look like the game speeding up). Not yet measured on the console.
+
 | Scene | God of War | God of War II |
 |---|---|---|
 | Light (100–300 models: menus, small rooms) | 30.0 → 30.0 → 30.0 fps (29.9–30.1) | 30.0 → 30.0 → 30.0 fps (29.5–30.1) |

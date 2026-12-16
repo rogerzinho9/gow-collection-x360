@@ -796,6 +796,7 @@ static float step_speed(void)
  * fast at moments". */
 static pthread_t g_step_who;
 static bool g_sixty; /* the 60 fps step: a frame waits one vblank, whatever the game asks */
+static uint32_t g_pace; /* 30 to 60 fps: the vblanks this frame is shown for, the same as its game time */
 static bool g_step_have_who;
 
 /* 60 fps where the console has the time (the user: "optimise both games for 60 fps"): the engine's step is a whole
@@ -876,15 +877,41 @@ static uint32_t step_vblanks(uint32_t n)
 	 * (speed.txt only applies at 30 fps). Before, the rate went to 60 only under 13.5 ms of work a frame and fell back
 	 * to 30 at once over 16: 20% of a long session at 60, the rest at 30 even where 45 was there. switch_60.txt brings
 	 * that back. */
+	/* (16 December, evening) the step was the real time of the frame before, the frame itself shown when ready: where
+	 * the speed changed (a light room into a fight, a hitch) the two came apart for a few frames and the world ran
+	 * ahead of what was shown (the user: "the game is too fast at times; smooth the change between high and low fps").
+	 * Now a cadence: 60, 40, 30, 24 or 20 fps (1, 1.5, 2, 2.5 or 3 vblanks a frame, the halves as 1, 2, 1, 2...),
+	 * chosen from the game's smoothed work with a margin; each frame is shown for as many vblanks as its game time
+	 * (g_pace, wait_vblanks), so what moves and what is shown keep together. A slower cadence is taken at once, a
+	 * faster one half a step at a time after 45 frames with the time for it. */
 	if (sixty_allowed() && !file_here_once_switch()) {
-		float real = last_ms < 16.667f ? 16.667f : last_ms > 50.f ? 50.f : last_ms;
-		owed_ms += real;
-		steps = owed_ms >= 41.67f ? 3u : owed_ms >= 25.f ? 2u : 1u;
-		owed_ms -= (float)steps * 16.667f;
-		if (owed_ms > 16.667f || owed_ms < -16.667f)
-			owed_ms = 0.f;
+		static float cadence = 2.f, owed = 0.f, wema = 20.f;
+		static uint32_t calm;
+		wema += (work - wema) * 0.15f;
+		float need = (work > wema ? 0.5f * (work + wema) : wema) * 1.08f / 16.667f;
+		float want = need <= 1.f ? 1.f : need >= 3.f ? 3.f : (float)(int)(need * 2.f + 0.999f) * 0.5f;
+		if (want > cadence) {
+			cadence = want;
+			calm = 0;
+		} else if (want < cadence) {
+			if (++calm >= 45u) {
+				cadence -= 0.5f;
+				calm = 0;
+			}
+		} else {
+			calm = 0;
+		}
+		owed += cadence;
+		steps = (uint32_t)owed;
+		steps = steps < 1u ? 1u : steps > 3u ? 3u : steps;
+		owed -= (float)steps;
+		if (owed > 1.f || owed < -1.f)
+			owed = 0.f;
+		g_pace = steps;
 		sixty = true;
 		g_sixty = true;
+		(void)owed_ms;
+		(void)last_ms;
 		static uint64_t share_at;
 		static uint32_t n1, nall;
 		n1 += steps == 1u;
@@ -893,7 +920,8 @@ static uint32_t step_vblanks(uint32_t n)
 			share_at = now;
 		if (now - share_at >= 60000000u && nall) {
 			xsdk_log_write("vita: frame rate: last minute %.1f fps on average, %.0f%% of the frames at 60 fps (the game's "
-				"work %.1f ms a frame now)", (double)nall * 1e6 / (double)(now - share_at), 100. * n1 / nall, work_ms);
+				"work %.1f ms a frame now, cadence %.0f fps)", (double)nall * 1e6 / (double)(now - share_at), 100. * n1 / nall,
+				work_ms, 60. / cadence);
 			share_at = now;
 			n1 = nall = 0;
 		}
@@ -1036,7 +1064,7 @@ static void wait_vblanks(uint32_t n)
 	 * frames stayed at 30 fps with 1/60 s of game time each: the world at half speed (the user: "at moments the game
 	 * goes slow") */
 	if (g_sixty && n == 2u)
-		n = 1u;
+		n = g_pace ? g_pace : 1u;
 	save_watch();
 	save_create_answer();
 	uint32_t period;
