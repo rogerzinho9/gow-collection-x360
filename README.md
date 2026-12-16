@@ -14,7 +14,7 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 
 | | Playable (estimate) | Status |
 |---|---|---|
-| **God of War** | **~85%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens, the Desert of Lost Souls and the whole of Pandora's Temple to Hades (save of 16 December); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes, and the controller vibrates |
+| **God of War** | **~85%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens, the Desert of Lost Souls and the whole of Pandora's Temple to Hades (save of 16 December); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; controller vibration on |
 | **God of War II** | **~50%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes to the Steeds of Time |
 
 The percentage estimates how much of the game works end to end, not how much of the code is done:
