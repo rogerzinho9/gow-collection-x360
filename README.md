@@ -14,7 +14,7 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 
 | | Playable (estimate) | Status |
 |---|---|---|
-| **God of War** | **~75%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens and the Desert of Lost Souls into Pandora's Temple, past the spike room (save of 16 December) |
+| **God of War** | **~75%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens and the Desert of Lost Souls into Pandora's Temple, past the spike room (save of 16 December); on the console it reaches 60 fps at moments |
 | **God of War II** | **~50%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes to the Steeds of Time |
 
 The percentage estimates how much of the game works end to end, not how much of the code is done:
@@ -31,7 +31,7 @@ The percentage estimates how much of the game works end to end, not how much of 
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
 | Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
 | Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery shows wrong textures; snow fixed, not yet checked on the console |
-| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ 30 fps most of the time, 60 fps 20–30% of the time, under 28 fps about 1% of the time (15 December build, 60-or-30 mode, about 5 hours of play) | ⚠️ ~30 fps in light and medium scenes; ~22 fps in heavy ones |
+| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ reaches 60 fps at moments (20–30% of the time, mostly in light scenes); 30 fps most of the time, under 28 fps about 1% of the time (15 December build, about 5 hours of play) | ⚠️ ~30 fps in light and medium scenes, 60 fps only for brief moments; ~22 fps in heavy ones |
 | Performance on a phone (X360 Mobile) | ⚠️ 17–20 fps fighting on the ship | ⚠️ 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
 | Whole game from start to finish | ❌ not tested | ❌ not tested |
@@ -42,6 +42,11 @@ Measured on a real Xbox 360 from the `gow: times:` lines the port logs every 5 s
 limit in these builds. Each row gives the median of three periods: the builds of 10 and 11 December 2026 (308 samples), the build of
 13 December (1,433) and the build played on 14 December (434). In brackets, the range holding 80% of that last build's
 samples; "models" are the 3D draws in a frame.
+
+**60 fps at moments:** since the 15 December build the game may run faster than the Vita's 30 fps. In about 5 hours of
+God of War on the console (15 and 16 December) it was at 60 fps 20–30% of the time, mostly in light scenes, and at 30
+elsewhere; under 28 fps only about 1% of the time. The newer 30–60 fps mode shows each frame as soon as it's ready
+(between 30 and 60) and is still to be measured on the console.
 
 | Scene | God of War | God of War II |
 |---|---|---|
