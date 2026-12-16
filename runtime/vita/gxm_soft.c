@@ -2521,9 +2521,19 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	 * that key's */
 	/* (the console, pressing RT again and again: "R2" still came back now and then, the label alone more than 20 frames
 	 * after the last box at rest. The window is 60 frames, and each label or lit box taken here starts it again) */
+	/* (16 December, the end of the game: the pressed key's "R2" in the gold font with its shadow, a few pixels off the
+	 * box at rest, 4-6 frames after it, was left as drawn ("at a key's place, not taken"). A key's letter or digit is
+	 * taken 8 pixels around the box) */
+	int glyph_key = -1, glyph_digit = 0;
+	if (count == 6u && tw >= 128u) {
+		glyph_key = key_of_uv(su / (float)count, sv / (float)count);
+		glyph_digit = digit_of_uv(su / (float)count, sv / (float)count);
+	}
+	bool key_glyph = glyph_key >= 0 || glyph_digit;
+	float near = key_glyph ? 8.f : 3.f;
 	if (count == 6u && !g_key.held && tw >= 128u && g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target &&
-		lx >= g_key_seen.x0 - 3.f && hx <= g_key_seen.x1 + 3.f && ly >= g_key_seen.y0 - 3.f &&
-		hy <= g_key_seen.y1 + (g_key_seen.big ? 8.f : 3.f)) {
+		lx >= g_key_seen.x0 - near && hx <= g_key_seen.x1 + near && ly >= g_key_seen.y0 - near &&
+		hy <= g_key_seen.y1 + (g_key_seen.big ? 8.f : 3.f) + (key_glyph ? 5.f : 0.f)) {
 		g_key = g_key_seen;
 		g_key.label = false;
 		g_key.letter = -1;
@@ -2535,8 +2545,8 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 		g_key_seen_frame = g_frame;
 	}
 	float below = g_key.big ? 8.f : 3.f;
-	bool in_box = g_key.held && g_key.target == s->target && lx >= g_key.x0 - 3.f && hx <= g_key.x1 + 3.f &&
-		ly >= g_key.y0 - 3.f && hy <= g_key.y1 + below;
+	bool in_box = g_key.held && g_key.target == s->target && lx >= g_key.x0 - near && hx <= g_key.x1 + near &&
+		ly >= g_key.y0 - near && hy <= g_key.y1 + below + (key_glyph ? 5.f : 0.f);
 	if ((count == 63u || count == 81u) && tw == 64u && th == 8u && g_key.held && !g_key.label &&
 		(in_box || (g_key.tap && lx >= g_key.x0 - 3.f && hx <= g_key.x1 + 3.f))) {
 		if (g_key.tap) { /* the pressed key's face, over its side */

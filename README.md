@@ -14,10 +14,10 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 
 | | Playable (estimate) | Status |
 |---|---|---|
-| **God of War** | **~85%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens, the Desert of Lost Souls and the whole of Pandora's Temple to Hades (save of 16 December); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates |
+| **God of War** | **Playable to the end** | Collection menu, menus, cutscenes and gameplay work; played through on a real Xbox 360, from the ship through Athens, the Desert of Lost Souls, Pandora's Temple and Hades back to Athens and the end (16 December 2026); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates |
 | **God of War II** | **~50%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes to the Steeds of Time |
 
-The percentage estimates how much of the game works end to end, not how much of the code is done:
+For God of War II, the percentage estimates how much of the game works end to end, not how much of the code is done:
 
 | Part | GoW | GoW II |
 |---|---|---|
@@ -25,7 +25,7 @@ The percentage estimates how much of the game works end to end, not how much of 
 | Game menus (title, pause, options, power-up) | ✅ | ✅ (less tested) |
 | Cutscenes (Bink videos) with correct colours | ✅ | ✅ |
 | Smooth cutscenes (videos converted to MPEG-1, `movies_x360/`) | ✅ | ✅ |
-| Gameplay | ✅ tested from the ship through Pandora's Temple to Hades | ✅ tested from Rhodes to the Steeds of Time |
+| Gameplay | ✅ played from the ship to the end | ✅ tested from Rhodes to the Steeds of Time |
 | Audio (music, voices, effects) | ✅ | ✅ |
 | Language: English, Brazilian Portuguese or Spanish (chosen on a start-up screen) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
@@ -34,7 +34,7 @@ The percentage estimates how much of the game works end to end, not how much of 
 | Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, 30 to 60 fps: 49 fps at the median, 59 in light scenes, 41 in medium ones, 28 in the heaviest; 60 fps 39% of the time, under 28 fps 12% (16 December build, 48 minutes from Pandora's Temple to Hades) | ⚠️ ~30 fps in light and medium scenes, 60 fps only for brief moments; ~22 fps in heavy ones |
 | Performance on a phone (X360 Mobile emulator) | ⚠️ ~22 fps in Pandora's Temple (20–26; 16 December), 17–20 fps fighting on the ship; held back by the phone's GPU | ⚠️ ~22 fps in light scenes (16–26; 16 December), 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
-| Whole game from start to finish | ❌ not tested | ❌ not tested |
+| Whole game from start to finish | ✅ played through on a real Xbox 360 | ❌ not tested |
 
 ### Speed on the console
 
@@ -58,10 +58,12 @@ evening of 16 December) every frame is shown as soon as it's ready:
 The logic thread still needs 22 ms a frame in medium scenes and 32 in heavy ones (16.7 for a steady 60).
 
 Since the build after that session, the 30–60 mode keeps a steady cadence instead of jumping frame by frame between 60
-and 30: 60, 40, 30, 24 or 20 fps, picked from how long the game's frames take. It moves to a slower cadence at once
-when a scene gets heavier and back up one step at a time after about 45 calm frames. Each frame stays on screen for as
-long as the game time it advanced, so the world moves at the same real speed at every cadence (before, a run of fast
-frames after a slow scene could look like the game speeding up). Not yet measured on the console.
+and 30: 60, 40, 30, 24 or 20 fps, picked from how long the game's frames take. Each frame stays on screen for as long as
+the game time it advanced, so the world moves at the same real speed at every cadence (before, a run of fast frames
+after a slow scene could look like the game speeding up). The first build of it (59 minutes on the console, Hades to
+the end) was too cautious: light scenes fell from 59 to 37 fps with the same work per frame. The next build drops the
+safety margin, slows down only after 6 heavy frames in a row (at once for a big jump) and speeds up after 20 calm
+frames; not yet measured on the console.
 
 | Scene | God of War | God of War II |
 |---|---|---|
@@ -161,7 +163,9 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 - **R2 still showing when RT is pressed again and again (God of War):** at each press the game draws the key's box
   lit and, for a while, its label "R2" alone. A lit box where a key was a moment ago is now that key, and a label
   alone is taken for up to 2 seconds after it (20 frames before: the console still showed "R2" now and then, 16
-  December). Not yet checked on the console.
+  December). The console log of the end of the game still showed it: at a press the game also writes "R2" in its gold
+  font with a shadow, a few pixels outside the box at rest. A key's letter or digit is now taken up to 8 pixels around
+  the box (other text keeps the old 3). Not yet checked on the console.
 - **A and X on the Rage of the Gods meter (God of War):** its blue and green pieces, bottom right, have the same shapes
   as the cross and the triangle; after the first fix (15 December) a second check still turned them into a green A and
   a blue X on the console. The meter's corner is now left as the game draws it in both. Seen right on X360 Mobile.

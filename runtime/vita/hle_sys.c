@@ -881,25 +881,31 @@ static uint32_t step_vblanks(uint32_t n)
 	 * the speed changed (a light room into a fight, a hitch) the two came apart for a few frames and the world ran
 	 * ahead of what was shown (the user: "the game is too fast at times; smooth the change between high and low fps").
 	 * Now a cadence: 60, 40, 30, 24 or 20 fps (1, 1.5, 2, 2.5 or 3 vblanks a frame, the halves as 1, 2, 1, 2...),
-	 * chosen from the game's smoothed work with a margin; each frame is shown for as many vblanks as its game time
-	 * (g_pace, wait_vblanks), so what moves and what is shown keep together. A slower cadence is taken at once, a
-	 * faster one half a step at a time after 45 frames with the time for it. */
+	 * chosen from the game's smoothed work; each frame is shown for as many vblanks as its game time (g_pace,
+	 * wait_vblanks), so what moves and what is shown keep together. A slower cadence is taken after 6 frames over (at
+	 * once for a jump of more than a step), a faster one half a step at a time after 20 frames with the time for it.
+	 * (The first try, an 8% margin, any frame over at once and 45 frames to go up, ran the console's light scenes at
+	 * 37 fps where the frame-by-frame way gave 59: 16.2 ms of work with the margin made 17.5, past 60's 16.7.) */
 	if (sixty_allowed() && !file_here_once_switch()) {
 		static float cadence = 2.f, owed = 0.f, wema = 20.f;
-		static uint32_t calm;
+		static uint32_t calm, over;
 		wema += (work - wema) * 0.15f;
-		float need = (work > wema ? 0.5f * (work + wema) : wema) * 1.08f / 16.667f;
-		float want = need <= 1.f ? 1.f : need >= 3.f ? 3.f : (float)(int)(need * 2.f + 0.999f) * 0.5f;
+		float need = wema / 16.667f; /* vblanks of work a frame */
+		float want = need <= 1.05f ? 1.f : need <= 1.55f ? 1.5f : need <= 2.05f ? 2.f : need <= 2.55f ? 2.5f : 3.f;
 		if (want > cadence) {
-			cadence = want;
 			calm = 0;
+			if (++over >= 6u || need > cadence + 1.f) {
+				cadence = want;
+				over = 0;
+			}
 		} else if (want < cadence) {
-			if (++calm >= 45u) {
+			over = 0;
+			if (++calm >= 20u) {
 				cadence -= 0.5f;
 				calm = 0;
 			}
 		} else {
-			calm = 0;
+			calm = over = 0;
 		}
 		owed += cadence;
 		steps = (uint32_t)owed;
