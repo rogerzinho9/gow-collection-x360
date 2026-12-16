@@ -14,7 +14,7 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 
 | | Playable (estimate) | Status |
 |---|---|---|
-| **God of War** | **~75%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens and the Desert of Lost Souls into Pandora's Temple, past the spike room (save of 16 December); on a real Xbox 360 it reaches 60 fps at moments |
+| **God of War** | **~85%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens, the Desert of Lost Souls and the whole of Pandora's Temple to Hades (save of 16 December); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes, and the controller vibrates |
 | **God of War II** | **~50%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes to the Steeds of Time |
 
 The percentage estimates how much of the game works end to end, not how much of the code is done:
@@ -25,13 +25,13 @@ The percentage estimates how much of the game works end to end, not how much of 
 | Game menus (title, pause, options, power-up) | ✅ | ✅ (less tested) |
 | Cutscenes (Bink videos) with correct colours | ✅ | ✅ |
 | Smooth cutscenes (videos converted to MPEG-1, `movies_x360/`) | ✅ | ✅ |
-| Gameplay | ✅ tested from the ship into Pandora's Temple, past the spike room | ✅ tested from Rhodes to the Steeds of Time |
+| Gameplay | ✅ tested from the ship through Pandora's Temple to Hades | ✅ tested from Rhodes to the Steeds of Time |
 | Audio (music, voices, effects) | ✅ | ✅ |
 | Language: English, Brazilian Portuguese or Spanish (chosen on a start-up screen) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
 | Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
 | Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery shows wrong textures; snow fixed, not yet checked on the console |
-| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, reaches 60 fps at moments (20–30% of the time, mostly in light scenes); 30 fps most of the time, under 28 fps about 1% of the time (15 December build, about 5 hours of play) | ⚠️ ~30 fps in light and medium scenes, 60 fps only for brief moments; ~22 fps in heavy ones |
+| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, 30 to 60 fps: 49 fps at the median, 59 in light scenes, 41 in medium ones, 28 in the heaviest; 60 fps 39% of the time, under 28 fps 12% (16 December build, 48 minutes from Pandora's Temple to Hades) | ⚠️ ~30 fps in light and medium scenes, 60 fps only for brief moments; ~22 fps in heavy ones |
 | Performance on a phone (X360 Mobile emulator) | ⚠️ ~22 fps in Pandora's Temple (20–26; 16 December), 17–20 fps fighting on the ship; held back by the phone's GPU | ⚠️ ~22 fps in light scenes (16–26; 16 December), 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
 | Whole game from start to finish | ❌ not tested | ❌ not tested |
@@ -43,10 +43,19 @@ limit in these builds. Each row gives the median of three periods: the builds of
 13 December (1,433) and the build played on 14 December (434). In brackets, the range holding 80% of that last build's
 samples; "models" are the 3D draws in a frame.
 
-**60 fps at moments on a real Xbox 360:** since the 15 December build the game may run faster than the Vita's 30 fps. In
-about 5 hours of God of War on a real console (15 and 16 December) it was at 60 fps 20–30% of the time, mostly in light scenes, and at 30
-elsewhere; under 28 fps only about 1% of the time. The newer 30–60 fps mode shows each frame as soon as it's ready
-(between 30 and 60) and is still to be measured on the console.
+**30 to 60 fps on a real Xbox 360:** since the 15 December build the game may run faster than the Vita's 30 fps. With
+the 60-or-30 switch (about 5 hours of God of War, 15 and 16 December) it was at 60 fps 20–30% of the time and at 30
+elsewhere. With the 30–60 mode and the 16 December optimizations (48 minutes from Pandora's Temple to Hades, the
+evening of 16 December) every frame is shown as soon as it's ready:
+
+| Scene | Median fps | Time at ~60 fps |
+|---|---|---|
+| Light (under 300 models) | 58.7 | 59% |
+| Medium (300–600) | 41.4 | 23% |
+| Heavy (600+) | 27.8 | 0% |
+| Whole session | 48.9 (45.8 a minute on average, 66% of the frames at 60) | 39% |
+
+The logic thread still needs 22 ms a frame in medium scenes and 32 in heavy ones (16.7 for a steady 60).
 
 | Scene | God of War | God of War II |
 |---|---|---|
