@@ -14,7 +14,7 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 
 | | Playable (estimate) | Status |
 |---|---|---|
-| **God of War** | **~85%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens, the Desert of Lost Souls and the whole of Pandora's Temple to Hades (save of 16 December); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; controller vibration on |
+| **God of War** | **~85%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens, the Desert of Lost Souls and the whole of Pandora's Temple to Hades (save of 16 December); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates |
 | **God of War II** | **~50%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes to the Steeds of Time |
 
 The percentage estimates how much of the game works end to end, not how much of the code is done:
@@ -144,7 +144,7 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 - **Vibration (both games):** the Vita has no motors, but the games still work out the DualShock's vibration (hits,
   levers, the Rage...) and write it to a pad block nothing sends. The port now gives those values to the Xbox
   controller's motors (the large one to the left motor, the small one to the right). `no_vibration.txt` beside the XEX
-  turns it off. The game's writes were seen on X360 Mobile; the motors still need a check on the console.
+  turns it off. Confirmed on the console (16 December).
 
 - **A stall every 10 seconds (both games):** the port looked for its `gpu_debug.txt` diagnostics file every 300
   frames; on the console a missing file costs 28–45 ms. It is now looked for once, and again only if it was there.
