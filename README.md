@@ -14,7 +14,7 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 
 | | Playable (estimate) | Status |
 |---|---|---|
-| **God of War** | **~70%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens and the Desert of Lost Souls to the entrance of Pandora's Temple (save of 15 December) |
+| **God of War** | **~75%** | Collection menu, menus, cutscenes and gameplay work; played on the console from the ship through Athens and the Desert of Lost Souls into Pandora's Temple, past the spike room (save of 16 December) |
 | **God of War II** | **~50%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes to the Steeds of Time |
 
 The percentage estimates how much of the game works end to end, not how much of the code is done:
@@ -25,13 +25,13 @@ The percentage estimates how much of the game works end to end, not how much of 
 | Game menus (title, pause, options, power-up) | ✅ | ✅ (less tested) |
 | Cutscenes (Bink videos) with correct colours | ✅ | ✅ |
 | Smooth cutscenes (videos converted to MPEG-1, `movies_x360/`) | ✅ | ✅ |
-| Gameplay | ✅ tested from the ship to the entrance of Pandora's Temple | ✅ tested from Rhodes to the Steeds of Time |
+| Gameplay | ✅ tested from the ship into Pandora's Temple, past the spike room | ✅ tested from Rhodes to the Steeds of Time |
 | Audio (music, voices, effects) | ✅ | ✅ |
 | Language: English, Brazilian Portuguese or Spanish (chosen on a start-up screen) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
 | Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
 | Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery shows wrong textures; snow fixed, not yet checked on the console |
-| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ ~30 fps in light and medium scenes; ~27–28 fps on average in heavy ones (14 December build) | ⚠️ ~30 fps in light and medium scenes; ~22 fps in heavy ones |
+| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ 30 fps most of the time, 60 fps 20–30% of the time, under 28 fps about 1% of the time (15 December build, 60-or-30 mode, about 5 hours of play) | ⚠️ ~30 fps in light and medium scenes; ~22 fps in heavy ones |
 | Performance on a phone (X360 Mobile) | ⚠️ 17–20 fps fighting on the ship | ⚠️ 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
 | Whole game from start to finish | ❌ not tested | ❌ not tested |
