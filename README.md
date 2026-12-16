@@ -117,6 +117,8 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 
 ### Recently fixed
 
+- **More time in Pandora's Temple's spike room (God of War):** after the lever that frees the block, the spikes now come
+  out 37 s later instead of 30 s (`tools/level_fixes.py`, applied to the game's files on the USB drive).
 - **A stall every 10 seconds (both games):** the port looked for its `gpu_debug.txt` diagnostics file every 300
   frames; on the console a missing file costs 28–45 ms. It is now looked for once, and again only if it was there.
 
@@ -329,6 +331,20 @@ never to the repository:
 tools/make_translation.py es gow1 gow_decrypted/exec/gow1_psp2_SCEA.psarc es/exec/gow1_psp2_SCEA.psarc
 tools/make_translation.py es gow2 gow_decrypted/exec/gow2_psp2_SCEA.psarc es/exec/gow2_psp2_SCEA.psarc
 ```
+
+### Level changes
+
+`tools/level_fixes.py` changes God of War's levels in a copy of its `.psarc`. Run it last on each copy the game may read
+(`exec/`, `pt-BR/exec/`, `es/exec/`), since the translation tools start again from the original:
+
+```sh
+tools/level_fixes.py gow_decrypted/exec/gow1_psp2_SCEA.psarc exec/gow1_psp2_SCEA.psarc
+tools/level_fixes.py pt-BR/exec/gow1_psp2_SCEA.psarc pt-BR/exec/gow1_psp2_SCEA.psarc.new   # then replace the old one
+```
+
+For now it changes one thing. In Pandora's Temple's spike room, the floor's spikes come out 37 s after the lever that
+frees the block (30 s in the original); a third argument sets how many seconds are added (default 7). The gears' warning
+sound stretches with it.
 
 ### Cutscenes
 
