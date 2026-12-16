@@ -60,6 +60,50 @@ def hot_neon(text):
     return NEON_FUNC.sub(mark, text)
 
 
+# a NEON instruction's lanes, made as floats, were turned into their bits to be stored ({ uint32_t t0 = F2B(...); ...
+# V.s[5] = t0; }) and read back as floats by the next instruction: on the Xenon a value goes between float and integer
+# registers only through memory, a load-hit-store stall (~40 cycles) each way, two a lane, eight for a vmla.f32 of a q
+# register (the games' matrix and skinning math). Kept as floats (V.f[5] = t0): the same bits, stored by stfs as F2B's
+# memcpy did. Only lines whose temporaries go nowhere else; those of registers held as 64-bit locals (VS_PUT) stay.
+LANE_LINE = re.compile(r"^(\t+)\{ (uint32_t t\d+ = F2B\(.*) \}$")
+LANE_DECL = re.compile(r"^uint32_t (t\d+) = F2B\((.*)\)$")
+LANE_STORE = re.compile(r"^((?:c->vfp|V)\.)s(\[\d+\]) = (t\d+)$")
+LANE_LOCAL = re.compile(r"^(vf\d+) = B2F\((t\d+)\)$")
+
+
+def _balanced(e):
+    depth = 0
+    for ch in e:
+        depth += (ch == "(") - (ch == ")")
+        if depth < 0:
+            return False
+    return depth == 0
+
+
+def _lane_line(m):
+    decls, out = set(), []
+    for part in m.group(2).rstrip(";").split("; "):
+        d = LANE_DECL.match(part)
+        if d and _balanced(d.group(2)) and d.group(1) not in decls and len(out) == len(decls):
+            decls.add(d.group(1))
+            out.append("float %s = %s" % (d.group(1), d.group(2)))
+            continue
+        st = LANE_STORE.match(part)
+        if st and st.group(3) in decls:
+            out.append("%sf%s = %s" % (st.group(1), st.group(2), st.group(3)))
+            continue
+        lo = LANE_LOCAL.match(part)
+        if lo and lo.group(2) in decls:
+            out.append("%s = %s" % (lo.group(1), lo.group(2)))
+            continue
+        return m.group(0)
+    return "%s{ %s; }" % (m.group(1), "; ".join(out))
+
+
+def lane_floats(text):
+    return LANE_LINE.sub(_lane_line, text)
+
+
 # the stack guard's address, the code's only reference to the imported variables' slots: moved (memory/guest_memory.h)
 GUARD = "(0xfff0u << 16)"
 
@@ -96,6 +140,7 @@ def convert(text, host=False, memory=None):
         text = recomp_hooks.apply(hot_neon(text))
     # NEON's flush of a float value: FZR (float compare, rt.h) except on values made from bits (VF_OF: FZF, in integers)
     text = FZ_FLOAT.sub("FZR(", text)
+    text = re.sub(r"^\t+\{ uint32_t t\d+ = F2B\(.*\}$", lambda m: lane_floats(m.group(0)), text, flags=re.M)
     if memory is not None:  # (the jump tables first: until then every instruction may be jumped to)
         text = call_registers.FUNC.sub(lambda m: m.group(0) if "JUMP(" not in m.group(4) else
                                        m.group(0).replace(m.group(4), call_registers.tables(m.group(4), memory)), text)
