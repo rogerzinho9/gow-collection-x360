@@ -87,6 +87,9 @@ heavy-scene work listed first below is newer than these figures and has not been
   logic thread needs 18 ms a frame at the median on the console (under 16.7 is needed). Every minute the log gives the
   average frame rate and the share of frames at 60 (`vita: frame rate: last minute ...`). `switch_60.txt` beside the
   XEX brings back the 60-or-30 switch; `30fps.txt` keeps the Vita's 30 fps limit (where `speed.txt` applies).
+- **Core 0 kept for the logic thread** (new, 16 December): the drawing thread tries its other places (hardware threads
+  3 and 1, or inside Render) whenever the game is under 60 fps, not only under 28 as before. In the console session it
+  had settled on hardware thread 1, the second half of the logic thread's core, and was never tried elsewhere again.
 - **Textures made on their own thread** (new, 15 December): a new texture of 128x128 and up (an enemy, an effect, a
   room) is decoded and its mip levels made on hardware thread 5; the drawing thread only uploads the result. It used to
   stop drawing for 5–45 ms per texture (a 512x512 one: ~23 ms on the console). A texture the game rewrites is drawn as
@@ -241,8 +244,8 @@ God Of War Collection/
 
 The game writes its log in the same folder: `default.log` (collection menu), `gow1.log` and `gow2.log`, with the free
 memory and what went wrong, if anything did. Every 5 seconds a `gow: times:` line gives the fps, the frame time, and the
-busy and waiting time of the game's two parallel threads: main (logic) and Render (drawing). Waits above 40 ms appear as
-`gow: long wait:`.
+busy and waiting time of the game's two parallel threads: main (logic) and Render (drawing), and how long the Particle
+Thread works a frame (main waits for it each frame). Waits above 40 ms appear as `gow: long wait:`.
 
 ## Building
 

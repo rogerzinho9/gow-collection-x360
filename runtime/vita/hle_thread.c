@@ -844,10 +844,14 @@ uint64_t gow_hle_main_wait_ns(void) { return g_main_wait_ns; }
 static volatile uint64_t g_render_wait_ns;
 uint64_t gow_hle_render_wait_ns(void) { return g_render_wait_ns; }
 static __thread int t_is_render = -1;
+/* and of its Particle Thread, which the main thread waits for each frame (5 ms on average in a long console session,
+ * 15 in one frame in ten): its busy time a frame in the log's times */
+static volatile uint64_t g_particle_wait_ns;
+uint64_t gow_hle_particle_wait_ns(void) { return g_particle_wait_ns; }
 static bool is_render(void)
 {
 	if (t_is_render < 0)
-		t_is_render = t_self && !strcmp(t_self->name, "Render");
+		t_is_render = !t_self ? 0 : !strcmp(t_self->name, "Render") ? 1 : !strncmp(t_self->name, "Particle", 8) ? 2 : 0;
 	return t_is_render > 0;
 }
 static uint64_t wait_clock_ns(void)
@@ -876,7 +880,10 @@ void gow_hle_block_end(void)
 {
 	if ((!t_self || is_render()) && !t_fios && t_main_depth > 0 && --t_main_depth == 0) {
 		uint64_t waited = wait_clock_ns() - t_main_since;
-		if (t_self)
+		if (t_is_render == 2) {
+			__atomic_add_fetch(&g_particle_wait_ns, waited, __ATOMIC_RELAXED);
+			waited = 0; /* (it waits for its work: no long-wait lines) */
+		} else if (t_self)
 			g_render_wait_ns += waited;
 		else
 			g_main_wait_ns += waited;

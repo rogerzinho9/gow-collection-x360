@@ -607,9 +607,12 @@ static void dq_start(void)
 }
 
 /* Where the draws are quickest, measured as the game runs: called between two frames, the queue empty. While frames
- * take over 35 ms, now and then the present place (a), another (b) and the present one again are timed over 30 frames
+ * take over 17.5 ms (under 60 fps: since the 30 to 60 fps step of 2026-12-16 a frame isn't held to 33 ms, so the
+ * light scenes, where the main thread is the limit and a draw thread beside it on core 0 slows it, are timed too;
+ * before, only scenes over 35 ms were, and the place found there stayed: hardware thread 1 most of a long console
+ * session of God of War), now and then the present place (a), another (b) and the present one again are timed over 30 frames
  * each; b is kept when its frames are 4% shorter than both. A scene that changed meanwhile (the two a's apart) says
- * nothing, and one back at 30 fps after the first a ends the trial (there is nothing to gain, and b may lose). b is the
+ * nothing, and one back at 60 fps after the first a ends the trial (there is nothing to gain, and b may lose). b is the
  * other hardware thread; Render itself, the slowest in every trial of the console's, one time in four. */
 static void dq_tune(uint64_t now)
 {
@@ -630,7 +633,7 @@ static void dq_tune(uint64_t now)
 	}
 	avg += (ms - avg) * 0.05f;
 	if (!step) {
-		if (avg < 35.f || now < next)
+		if (avg < 17.5f || now < next)
 			return;
 		if (!dq_make()) {
 			g_dq_auto = false;
@@ -646,8 +649,8 @@ static void dq_tune(uint64_t now)
 	if (n < SKIP + TIMED)
 		return;
 	n = 0;
-	if (step == 1u && sum[0] < 34.f * TIMED)
-		goto back;
+	if (step == 1u && sum[0] < 17.f * TIMED)
+		goto back; /* (at 60 fps already: nothing to gain) */
 	if (step < 3u) {
 		unsigned p = places[step == 1u ? trying : at];
 		++step;
