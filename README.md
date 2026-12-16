@@ -92,6 +92,9 @@ heavy-scene work listed first below is newer than these figures and has not been
   logic thread needs 18 ms a frame at the median on the console (under 16.7 is needed). Every minute the log gives the
   average frame rate and the share of frames at 60 (`vita: frame rate: last minute ...`). `switch_60.txt` beside the
   XEX brings back the 60-or-30 switch; `30fps.txt` keeps the Vita's 30 fps limit (where `speed.txt` applies).
+- **Vector math without memory round trips** (new, 16 December): the games' NEON math (matrices, skinning) turned
+  each result into its bits to store it and back into a float to use it; on the Xenon both are a load-hit-store stall.
+  The results now stay floats (the same bits). On the phone the logic thread of God of War II took ~5% less a frame.
 - **Core 0 kept for the logic thread** (new, 16 December): the drawing thread tries its other places (hardware threads
   3 and 1, or inside Render) whenever the game is under 60 fps, not only under 28 as before. In the console session it
   had settled on hardware thread 1, the second half of the logic thread's core, and was never tried elsewhere again.
