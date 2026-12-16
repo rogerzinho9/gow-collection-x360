@@ -60,6 +60,26 @@ def hot_neon(text):
     return NEON_FUNC.sub(mark, text)
 
 
+# vext.32 / vext.64 (a rotation of 32-bit lanes: the games' matrix code turns vectors with it) went through a byte array
+# (memcpy in and out), which kept the whole function's registers in the union V, in memory (vfp_scalar.py leaves
+# functions with &V alone): among them the hottest of God of War's logic in the console's profile. Written as float
+# copies of the lanes it moves (d[k]'s lanes are f[2k] and f[2k + 1] in the Vita's view, before the index swap), all
+# read before any is written (the destination may be a source).
+VEXT = re.compile(r"\{ uint8_t t\[\d+\]; memcpy\(t, &(V|c->vfp)\.d\[(\d+)\], (8|16)\); "
+                  r"memcpy\(t \+ \3, &\1\.d\[(\d+)\], \3\); memcpy\(&\1\.d\[(\d+)\], t \+ (\d+), \3\); \}")
+
+
+def _vext(m):
+    reg, a, n, b, d, k = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), int(m.group(6))
+    if k % 4:
+        return m.group(0)
+    lanes = [2 * a + i for i in range(n // 4)] + [2 * b + i for i in range(n // 4)]
+    take = lanes[k // 4:k // 4 + n // 4]
+    reads = ", ".join("x%d = %s.f[%d]" % (i, reg, src) for i, src in enumerate(take))
+    writes = " ".join("%s.f[%d] = x%d;" % (reg, 2 * d + i, i) for i in range(len(take)))
+    return "{ float %s; %s }" % (reads, writes)
+
+
 # a NEON instruction's lanes, made as floats, were turned into their bits to be stored ({ uint32_t t0 = F2B(...); ...
 # V.s[5] = t0; }) and read back as floats by the next instruction: on the Xenon a value goes between float and integer
 # registers only through memory, a load-hit-store stall (~40 cycles) each way, two a lane, eight for a vmla.f32 of a q
@@ -124,6 +144,7 @@ def convert(text, host=False, memory=None):
     text = old_calls(text)
     text = text.replace(GUARD, "(0x80f0u << 16)")
     text = call_protocol.transform(text, False)
+    text = VEXT.sub(_vext, text)
     # first, on the Vita's view: NEON-heavy functions keep their registers in locals (tools/neon_locals.py)
     text = neon_locals.transform(text, lambda body: body.count("memcpy(") >= NEON_HEAVY)[0]
     if not host:

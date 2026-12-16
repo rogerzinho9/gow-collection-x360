@@ -88,6 +88,7 @@ uint64_t gow_hle_display_behind_us(void);
 uint64_t gow_hle_now_us(void);
 /* Vita controller buttons (SCE_CTRL_*), from the platform layer's pad. */
 void gow_hle_ctrl_set_buttons(uint32_t buttons);
+bool gow_hle_motors(uint16_t *left, uint16_t *right); /* the game's DualShock motors, for the Xbox pad */
 /* Vita sticks, 0..255 with 128 centred (y grows downwards), from the platform layer's pad. */
 /* the movie playing is skipped, as at its end (hle_io.c) */
 void gow_hle_video_skip(void);

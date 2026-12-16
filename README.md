@@ -92,6 +92,10 @@ heavy-scene work listed first below is newer than these figures and has not been
   logic thread needs 18 ms a frame at the median on the console (under 16.7 is needed). Every minute the log gives the
   average frame rate and the share of frames at 60 (`vita: frame rate: last minute ...`). `switch_60.txt` beside the
   XEX brings back the 60-or-30 switch; `30fps.txt` keeps the Vita's 30 fps limit (where `speed.txt` applies).
+- **Vector rotations as float copies** (new, 16 December): the games' `vext` (a turn of a vector's lanes, used in their
+  matrix code) went through a byte array, which kept the whole function's registers in memory; among those functions
+  was the busiest of God of War's logic in the console's profile. Now copies of floats: 29 more functions keep their
+  registers as float locals, and each XEX is about 200 KB smaller.
 - **Vector math without memory round trips** (new, 16 December): the games' NEON math (matrices, skinning) turned
   each result into its bits to store it and back into a float to use it; on the Xenon both are a load-hit-store stall.
   The results now stay floats (the same bits). On the phone the logic thread of God of War II took ~5% less a frame.
@@ -128,6 +132,11 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 
 ### Recently fixed
 
+- **Vibration (both games):** the Vita has no motors, but the games still work out the DualShock's vibration (hits,
+  levers, the Rage...) and write it to a pad block nothing sends. The port now gives those values to the Xbox
+  controller's motors (the large one to the left motor, the small one to the right). `no_vibration.txt` beside the XEX
+  turns it off. The game's writes were seen on X360 Mobile; the motors still need a check on the console.
+
 - **A stall every 10 seconds (both games):** the port looked for its `gpu_debug.txt` diagnostics file every 300
   frames; on the console a missing file costs 28–45 ms. It is now looked for once, and again only if it was there.
 
@@ -135,10 +144,12 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
   frames stayed at 30 fps with 1/60 s of game time each, and the world moved at half speed. The frame now waits one
   vblank in that mode. Seen in the console log of 15 December.
 - **R2 still showing when RT is pressed again and again (God of War):** at each press the game draws the key's box
-  another way and only its label "R2" stayed on screen. A label where a key was taken a moment ago is now that key's.
-  Not yet checked on the console.
-- **Green A's on the Rage of the Gods meter (God of War):** its coloured pieces, bottom right, were taken for quick time
-  event buttons. Not yet checked on the console.
+  lit and, for a while, its label "R2" alone. A lit box where a key was a moment ago is now that key, and a label
+  alone is taken for up to 2 seconds after it (20 frames before: the console still showed "R2" now and then, 16
+  December). Not yet checked on the console.
+- **A and X on the Rage of the Gods meter (God of War):** its blue and green pieces, bottom right, have the same shapes
+  as the cross and the triangle; after the first fix (15 December) a second check still turned them into a green A and
+  a blue X on the console. The meter's corner is now left as the game draws it in both. Seen right on X360 Mobile.
 - **Black earth thrown by the giant Ares (God of War, Athens):** the dust of the earth he scoops up came out as a black
   cloud. Its shader keeps near-black colours and stacks its clouds into a blob; that dust is now drawn the port's own
   way, lighter and see-through. Seen fixed on X360 Mobile; not yet checked on the console.

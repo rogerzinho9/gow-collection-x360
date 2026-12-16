@@ -129,6 +129,18 @@ bool gow_xbox360_frame(GowXbox360 *platform, const char *game_title)
 		gow_hle_touch_set(rt || rage, lt || rage);
 	}
 	gow_hle_ctrl_set_buttons(vb);
+	{
+		/* the game's vibration (gow_hle_motors), sent when it changes */
+		static uint16_t was_l = 0xFFFFu, was_r = 0xFFFFu;
+		uint16_t l, r;
+		if (have && gow_hle_motors(&l, &r) && (l != was_l || r != was_r)) {
+			INPUT_VIBRATION v = {.left_motor_speed = l, .right_motor_speed = r};
+			if (XamInputSetState(0, 0, &v) == ERROR_SUCCESS) {
+				was_l = l;
+				was_r = r;
+			}
+		}
+	}
 	if (have) {
 		int lx, ly, rx, ry;
 		dead_zone(input.gamepad.thumb_lx, input.gamepad.thumb_ly, 7849, &lx, &ly);

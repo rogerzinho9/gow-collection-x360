@@ -325,6 +325,53 @@ static uint64_t now_us(void) { return gow_hle_now_us(); }
 
 static uint32_t g_sticks = 0x80808080u; /* lx | ly << 8 | rx << 16 | ry << 24 */
 
+/* ---- vibration ----
+ * The Vita has no motors, but God of War still works out the DualShock's: its force feedback effects (hits, the
+ * Rage, levers, ...) run their envelopes and write the pad's output block (gow1_81109230: channel 0x1d the small
+ * motor, on or off, 0x1e the large, 0 to 255), which nothing sends. A hook there (tools/recomp_hooks.py) keeps the
+ * last values; the platform layer gives them to the Xbox pad's motors (the large one the left, low motor; the small
+ * one the right). Values not written again for 250 ms are taken as off (an effect cut short). no_vibration.txt
+ * beside the XEX turns it off. */
+static uint32_t g_motor_small, g_motor_large;
+static uint64_t g_motor_at_us;
+static uint32_t g_motor_calls;
+void gow_pad_out(uint32_t channel, uint32_t value)
+{
+	value &= 0xFFu;
+	if (channel == 0x1du)
+		__atomic_store_n(&g_motor_small, value ? 1u : 0u, __ATOMIC_RELAXED);
+	else if (channel == 0x1eu)
+		__atomic_store_n(&g_motor_large, value, __ATOMIC_RELAXED);
+	else
+		return;
+	__atomic_store_n(&g_motor_at_us, gow_hle_now_us(), __ATOMIC_RELAXED);
+	uint32_t n = __atomic_add_fetch(&g_motor_calls, 1u, __ATOMIC_RELAXED);
+	if (n <= 12u || (n & 0x3FFu) == 0u)
+		xsdk_log_write("vita: vibration: motor %s %u (%u writes so far)", channel == 0x1du ? "small" : "large",
+			(unsigned)value, (unsigned)n);
+}
+
+/* the motors now, 0 to 65535 each (false: vibration off) */
+bool gow_hle_motors(uint16_t *left, uint16_t *right)
+{
+	static int off = -1;
+	if (off < 0) {
+		FILE *f = fopen("no_vibration.txt", "rb");
+		off = f != 0;
+		if (f)
+			fclose(f);
+		xsdk_log_write("vita: vibration %s", off ? "off (no_vibration.txt)" : "on (the game's DualShock motors)");
+	}
+	*left = *right = 0;
+	if (off)
+		return false;
+	if (gow_hle_now_us() - __atomic_load_n(&g_motor_at_us, __ATOMIC_RELAXED) > 250000u)
+		return true;
+	*left = (uint16_t)(__atomic_load_n(&g_motor_large, __ATOMIC_RELAXED) * 257u);
+	*right = __atomic_load_n(&g_motor_small, __ATOMIC_RELAXED) ? 40000u : 0u;
+	return true;
+}
+
 void gow_hle_ctrl_set_sticks(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry)
 {
 	__atomic_store_n(&g_sticks, (uint32_t)lx | (uint32_t)ly << 8 | (uint32_t)rx << 16 | (uint32_t)ry << 24,
