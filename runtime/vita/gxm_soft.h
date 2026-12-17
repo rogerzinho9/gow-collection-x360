@@ -21,6 +21,7 @@ typedef struct {
 	uint32_t depth_w, depth_h;
 	uint32_t depth_func;
 	bool depth_write;
+	bool fp_disabled; /* sceGxmSetFrontFragmentProgramEnable(DISABLED): depth/stencil and the visibility test only */
 	bool has_depth; /* the scene has a depth surface */
 	uint32_t cull;
 	int32_t bias_factor, bias_units; /* sceGxmSetFrontDepthBias: the slope's factor and the constant, in depth units */

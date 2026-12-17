@@ -2407,11 +2407,14 @@ static uint32_t g_key_seen_frame;
 /* a quick time event's B drawn on a key's place (GoW II's gates: the R1 key, then the circle to press again and again
  * on it): the key and the white disc under it are left out while it shows, the B alone pulsing (the user: "leave just
  * the B pulsing instead of over the PlayStation's icons") */
-static struct { float x0, y0, x1, y1; uint32_t frame, target; } g_key_qte;
+/* (17 December, the console: the key still came back over the B between the circle's pulses, the game drawing the
+ * circle not every frame; the user: "leave just the B") the B on a key's place holds 40 frames after the last circle,
+ * and the key drawn meanwhile becomes that same B (cx, cy, r: the last one drawn), once a frame */
+static struct { float x0, y0, x1, y1, cx, cy, r; uint32_t frame, target, drawn; } g_key_qte;
 static bool key_qte_at(uint32_t target, float x0, float y0, float x1, float y1)
 {
-	return g_key_qte.frame && g_frame - g_key_qte.frame <= 3u && g_key_qte.target == target && x0 < g_key_qte.x1 + 12.f &&
-		x1 > g_key_qte.x0 - 12.f && y0 < g_key_qte.y1 + 12.f && y1 > g_key_qte.y0 - 12.f;
+	return g_key_qte.frame && g_frame - g_key_qte.frame <= 40u && g_key_qte.target == target && x0 < g_key_qte.x1 + 20.f &&
+		x1 > g_key_qte.x0 - 20.f && y0 < g_key_qte.y1 + 20.f && y1 > g_key_qte.y0 - 20.f;
 }
 
 static int key_of_uv(float u, float v)
@@ -2439,6 +2442,13 @@ static int digit_of_uv(float u, float v)
 /* the key read: LB / RB in the box's place, LT / RT (square) on it. why: "" from the next draw, "at the scene's end"
  * when the key was the scene's last draw (drawn at the next draw, it went into the next frame, under its picture: the
  * user: the prompts to open doors and use things don't show) */
+uint64_t gow_hle_now_us(void);
+static float qte_press_key(float per_second)
+{
+	float at = fmodf((float)((double)(gow_hle_now_us() % 60000000ull) * 1e-6 * (double)per_second), 1.f);
+	return at < 0.5f ? sinf(at * 2.f * 3.14159265f) : 0.f;
+}
+
 static void key_emit(GxmSoftState *s, const char *why)
 {
 	bool label = g_key.label;
@@ -2467,8 +2477,14 @@ static void key_emit(GxmSoftState *s, const char *why)
 			g_key.letter < 0 ? "" : chest || name || g_key.digit == 2 ? "T" : "B", chest ? " (GoW II's chest key)" : why);
 	if (g_key.letter < 0 || g_key.target != s->target)
 		return;
-	if (key_qte_at(s->target, g_key.x0, g_key.y0, g_key.x1, g_key.y1))
-		return; /* the B pressed on it shows alone */
+	if (key_qte_at(s->target, g_key.x0, g_key.y0, g_key.x1, g_key.y1)) {
+		if (g_key_qte.drawn != g_frame) { /* the B pressed on it shows alone, and stays between the circle's pulses */
+			float press = qte_press_key(1.8f), r = g_key_qte.r * (1.f - 0.18f * press);
+			gxm_gpu_icon(g_key_qte.cx, g_key_qte.cy + r * 0.12f * press, r, r, 0, 1, 1.f, 0.f, &g_key.st);
+			g_key_qte.drawn = g_frame;
+		}
+		return;
+	}
 	if (name) {
 		/* the chests', doors' and altars' key in God of War: the name alone (the user: "leave just the name RT instead of
 		 * the icon"), box and letters in one image. The game's own letters, each over its shadow over the box, came out
@@ -3028,6 +3044,10 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 		g_key_qte.frame = g_frame;
 		g_key_qte.target = s->target;
 		on_key = true;
+		if (g_key_qte.drawn == g_frame)
+			return true; /* the B drawn already this frame (for the key) */
+		g_key_qte.cx = cx; g_key_qte.cy = cy - r * 0.12f * press; g_key_qte.r = r / (1.f - 0.18f * press);
+		g_key_qte.drawn = g_frame;
 	}
 	gxm_gpu_icon(cx, cy, r, r, 0, button, on_key ? fminf(ucol[3] * 1.2f, 1.f) : ucol[3] * 0.6f, 0.f, &st);
 	static unsigned said;
@@ -3260,8 +3280,10 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 		if (!seen) {
 			for (int k = 0; k < 16; ++k)
 				if (!said[k]) { said[k] = count; break; }
-			xsdk_log_write("vita: GXM: lone white symbol, %u indices, %.0fx%.0f at %.0f,%.0f, textured %d", (unsigned)count,
-				hx - lx, hy - ly, lx, ly, d->fp.textured);
+			xsdk_log_write("vita: GXM: lone white symbol, %u indices, %.0fx%.0f at %.0f,%.0f, textured %d (texture %ux%u format %08X, "
+				"blend %08X on %d, fp %08X vp %08X, colour %.2f %.2f %.2f %.2f)", (unsigned)count, hx - lx, hy - ly, lx, ly,
+				d->fp.textured, d->tw, d->th, (unsigned)s->textures[0][1], (unsigned)d->blend_info, d->blend,
+				(unsigned)s->fragment_program, (unsigned)s->vertex_program, ucol[0], ucol[1], ucol[2], ucol[3]);
 		}
 	}
 	/* in the PS TV's mode (gow_hle_pstv) the symbols come in their DualShock colours on a dark disc: the cross blue
@@ -5954,6 +5976,18 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	d.blend_info = RD32(fp + 4);
 	/* the colour write mask (low bits of the blend info, when the program has one): none means a depth/stencil-only
 	 * draw, which paints nothing */
+	/* the fragment program turned off (the visibility tests: small quads at a light, the lens flare's, that paint
+	 * nothing; drawn, they were white spots in the middle of the screen): the same as no colour at all */
+	if (s->fp_disabled) {
+		static unsigned said;
+		if (said++ < 4u)
+			xsdk_log_write("vita: GXM: a draw with the fragment program off (%u indices): depth only, no colour", (unsigned)count);
+		if (!(GPU_ON() ? s->has_depth : s->depth && s->depth_w) || !s->depth_write) {
+			ST(st_skip[2]++);
+			return;
+		}
+		d.depth_only = true;
+	}
 	if (RD32(fp + 8) && (d.blend_info & 0xFu) == 0) {
 		if (!(GPU_ON() ? s->has_depth : s->depth && s->depth_w) || !s->depth_write) {
 			ST(st_skip[2]++);

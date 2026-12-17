@@ -935,6 +935,8 @@ static void h_set_front_depth_bias(Cpu *c)
 }
 /* SceGxmDepthFunc: NEVER 0 .. ALWAYS 0x01C00000, in steps of 0x00400000; SceGxmDepthWriteMode: DISABLED 0x00100000 */
 static void h_depth_func(Cpu *c) { g_state.depth_func = (A1 >> 22) & 7u; RET(GXM_OK); }
+static void h_fp_enable(Cpu *c) { g_state.fp_disabled = A1 == 0x00200000u; RET(GXM_OK); }
+
 static void h_depth_write(Cpu *c) { g_state.depth_write = A1 != 0x00100000u; RET(GXM_OK); }
 
 static void h_set_vertex_stream(Cpu *c)
@@ -1420,7 +1422,7 @@ const GowHleEntry gow_hle_gxm[] = {
 	{"sceGxmSetBackDepthBias", h_ok},
 	{"sceGxmSetFrontVisibilityTestEnable", h_ok},
 	{"sceGxmSetBackVisibilityTestEnable", h_ok},
-	{"sceGxmSetFrontFragmentProgramEnable", h_ok},
+	{"sceGxmSetFrontFragmentProgramEnable", h_fp_enable},
 	{"sceGxmSetBackFragmentProgramEnable", h_ok},
 	{"sceGxmSetWClampEnable", h_ok},
 	{"sceGxmSetWBufferEnable", h_ok},

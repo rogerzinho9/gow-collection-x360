@@ -888,28 +888,37 @@ static uint32_t step_vblanks(uint32_t n)
 	 * 37 fps where the frame-by-frame way gave 59: 16.2 ms of work with the margin made 17.5, past 60's 16.7.) */
 	if (sixty_allowed() && !file_here_once_switch()) {
 		static float cadence = 2.f, owed = 0.f, wema = 20.f;
-		static uint32_t calm, over;
-		/* (17 December) the cadence went up and down between 60, 40, 30 and 24 a few times a minute, a step at once at
-		 * times (the user: "fix the sudden fps drops between light, medium and heavy parts; a middle ground, balanced"):
-		 * now with room between going down and going up. Down half a step after 12 frames over the cadence by 10%
-		 * (at once only for more than a whole step over); up half a step after 45 frames within it, no margin (16.2 ms
-		 * still takes 60). Between the two it stays */
+		static uint32_t calm, over, hold, up_wait = 180u;
+		/* (17 December, again) the halves (40 fps: 1, 2, 1, 2 vblanks; 24: 2, 3, 2, 3) are uneven frames on a 60 Hz TV,
+		 * and the cadence still went between 60, 40 and 30 every few seconds where the work sat at 20-27 ms (the user:
+		 * "the fps changes quickly"): now whole vblanks only, 60, 30 or 20 fps, every frame the same length. Down after
+		 * 15 frames over the cadence by 8% (at once for more than a whole step over); up after 3 seconds with the work
+		 * well within the faster one (8% under), and a cadence just taken is held: 3 s after going down, twice as long
+		 * each time going up failed within 10 s (up to 20 s) */
 		wema += (work - wema) * 0.1f;
 		float need = wema / 16.667f; /* vblanks of work a frame */
+		if (hold)
+			--hold;
 		if (need > cadence + 1.f && cadence < 3.f) {
-			cadence = need <= 2.05f ? 2.f : need <= 2.55f ? 2.5f : 3.f;
+			cadence = need <= 2.05f ? 2.f : 3.f;
 			calm = over = 0;
-		} else if (need > cadence * (cadence <= 1.f ? 1.06f : 1.1f) && cadence < 3.f) {
+			hold = 180u;
+		} else if (need > cadence * 1.08f && cadence < 3.f) {
 			calm = 0;
-			if (++over >= 12u) {
-				cadence += 0.5f;
+			if (++over >= 15u) {
+				if (cadence <= 1.f)
+					up_wait = since_switch < 600u ? (up_wait * 2u > 1200u ? 1200u : up_wait * 2u) : 180u;
+				cadence += 1.f;
 				over = 0;
+				hold = up_wait;
+				since_switch = 0;
 			}
-		} else if (cadence > 1.f && need <= cadence - 0.5f + 0.02f) {
+		} else if (cadence > 1.f && !hold && need <= (cadence - 1.f) * 0.92f) {
 			over = 0;
-			if (++calm >= 45u) {
-				cadence -= 0.5f;
+			if (++calm >= 180u) {
+				cadence -= 1.f;
 				calm = 0;
+				since_switch = 0;
 			}
 		} else {
 			calm = over = 0;
