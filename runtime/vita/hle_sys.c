@@ -888,37 +888,33 @@ static uint32_t step_vblanks(uint32_t n)
 	 * 37 fps where the frame-by-frame way gave 59: 16.2 ms of work with the margin made 17.5, past 60's 16.7.) */
 	if (sixty_allowed() && !file_here_once_switch()) {
 		static float cadence = 2.f, owed = 0.f, wema = 20.f;
-		static uint32_t calm, over, hold, up_wait = 180u;
-		/* (17 December, again) the halves (40 fps: 1, 2, 1, 2 vblanks; 24: 2, 3, 2, 3) are uneven frames on a 60 Hz TV,
-		 * and the cadence still went between 60, 40 and 30 every few seconds where the work sat at 20-27 ms (the user:
-		 * "the fps changes quickly"): now whole vblanks only, 60, 30 or 20 fps, every frame the same length. Down after
-		 * 15 frames over the cadence by 8% (at once for more than a whole step over); up after 3 seconds with the work
-		 * well within the faster one (8% under), and a cadence just taken is held: 3 s after going down, twice as long
-		 * each time going up failed within 10 s (up to 20 s) */
-		wema += (work - wema) * 0.1f;
+		static uint32_t calm, over, hold;
+		/* (17 December, again) the halves (40 fps: 1, 2, 1, 2 vblanks; 24: 2, 3) are uneven frames on a 60 Hz TV:
+		 * whole vblanks only, 60, 30 or 20 fps, every frame the same length. (Later that day) the user: "leave the
+		 * games at the PS2 version's frame rate": the PS2 games aim at 60 with vsync and fall to 30 where a scene is
+		 * heavy, back to 60 as soon as it's light again. So down after 4 frames over the cadence by 5% (at once for
+		 * more than a whole step over), up after a second with the work within the faster one (5% under), and a
+		 * second held after going down (it was 3 s, up to 20) */
+		wema += (work - wema) * 0.2f;
 		float need = wema / 16.667f; /* vblanks of work a frame */
 		if (hold)
 			--hold;
 		if (need > cadence + 1.f && cadence < 3.f) {
 			cadence = need <= 2.05f ? 2.f : 3.f;
 			calm = over = 0;
-			hold = 180u;
-		} else if (need > cadence * 1.08f && cadence < 3.f) {
+			hold = 60u;
+		} else if (need > cadence * 1.05f && cadence < 3.f) {
 			calm = 0;
-			if (++over >= 15u) {
-				if (cadence <= 1.f)
-					up_wait = since_switch < 600u ? (up_wait * 2u > 1200u ? 1200u : up_wait * 2u) : 180u;
+			if (++over >= 4u) {
 				cadence += 1.f;
 				over = 0;
-				hold = up_wait;
-				since_switch = 0;
+				hold = 60u;
 			}
-		} else if (cadence > 1.f && !hold && need <= (cadence - 1.f) * 0.92f) {
+		} else if (cadence > 1.f && !hold && need <= (cadence - 1.f) * 0.95f) {
 			over = 0;
-			if (++calm >= 180u) {
+			if (++calm >= 60u) {
 				cadence -= 1.f;
 				calm = 0;
-				since_switch = 0;
 			}
 		} else {
 			calm = over = 0;

@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 
 #include "../../memory/guest_memory.h"
+#include "../../memory/host_pages.h"
 #include "xsdk/log.h"
 
 #define SCE_ERROR_ERRNO_ENOENT 0x80010002u
@@ -186,9 +187,12 @@ static uint32_t hbink_find(void)
 {
 	uint32_t top = GOW_GUEST_HEAP_BASE + gow_guest_heap_used();
 	uint32_t w = g_video_w;
-	for (uint32_t slice = GOW_GUEST_HEAP_BASE; slice < top; slice += 0x100000u) {
-		uint32_t end = slice + 0x100000u < top ? slice + 0x100000u : top;
-		if (!gow_guest_range_valid(slice, end - slice))
+	/* (17 December, the console: Back on IsleKickDoor read every page of the reserved heap, each first touch was given
+	 * RAM, the title's memory ran out and the read of 1FFD0000 crashed the game) only the 64 KiB pieces the game
+	 * has touched: an untouched one holds no movie and isn't given RAM by this */
+	for (uint32_t slice = GOW_GUEST_HEAP_BASE; slice < top; slice += GOW_HOST_COMMIT_GRANULE) {
+		uint32_t end = slice + GOW_HOST_COMMIT_GRANULE < top ? slice + GOW_HOST_COMMIT_GRANULE : top;
+		if (!gow_guest_range_valid(slice, end - slice) || !gow_host_resident(G(slice)))
 			continue;
 		const uint8_t *p = G(slice);
 		for (uint32_t o = 0; o + 20u <= end - slice; o += 4) {
