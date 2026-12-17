@@ -235,6 +235,14 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 - **Crash after some minutes:** the vertex ring wrote past its own end.
 - **Cutscenes:** they fill the screen, without the original video's black borders.
 
+### Anti-aliasing
+
+The 3D scenes (the world, Kratos and the enemies) are drawn with 2x MSAA in the Xbox 360's eDRAM: the GPU's resolve
+averages two samples a pixel, so the edges of Kratos, the pillars and the scenery are no longer jagged. The 2D surfaces
+(HUD, menus, the fog's factor) stay at one sample. On the console MSAA is nearly free on the GPU (the frame rate is
+limited by the CPU); on X360 Mobile it costs the phone's GPU, so `no_antialias.txt` turns it off there.
+`antialias4.txt` asks for 4 samples. Not yet checked on the console.
+
 ### Known issues
 
 - **Typhon's scenery (God of War II)** was reported with wrong textures on the console. Typhon's cave looks right on X360
@@ -272,6 +280,8 @@ God Of War Collection/
                    uses the game's original texts, with the PlayStation button names
   language.txt     (made by the game) the chosen language: en, pt-BR or es
   handheld.txt     (optional, empty) the Vita's controls (L/R and touch panels) instead of the PS TV / PS2 ones
+  no_antialias.txt (optional, empty) turns anti-aliasing off (on X360 Mobile it costs the phone's GPU: 22 -> 15 fps)
+  antialias4.txt   (optional, empty) 4 samples a pixel instead of 2 (uses most of eDRAM; untested on the console)
   movies_x360/     the converted cutscenes (tools/convert_movies.sh): without it, videos play through Bink and stutter
   draw_thread.txt  (optional) fixes where drawing runs instead of letting the game choose: "0" on the Render thread,
                    "1", "3" or "5" on a thread of its own on that hardware thread

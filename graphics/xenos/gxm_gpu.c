@@ -989,6 +989,7 @@ typedef struct {
 	bool made, content;
 	uint32_t color_tile, depth_tile;
 	uint32_t used;
+	uint32_t samples; /* 1, or the anti-aliasing's 2 or 4 for scenes with a depth surface (g_msaa) */
 } Rt;
 static Rt g_rts[MAX_RTS];
 static Rt *g_cur;
@@ -1029,9 +1030,33 @@ static void state_reset(void)
 	g_native_vs_set = g_native_ps_set = 0;
 }
 
+/* anti-aliasing (the user: "remove the jaggies"): the scenes drawn with a depth surface (the world, Kratos) take 2
+ * samples a pixel in eDRAM, which the resolve into the surface's texture averages; the 2D surfaces (the display's,
+ * the fog's factor, the HUD) stay at 1. 4 samples with antialias4.txt beside the XEX (a 720x408 scene then takes 1836
+ * of eDRAM's 2048 tiles with its depth, so other surfaces are let go and drawn back more often), none with
+ * no_antialias.txt */
+static uint32_t g_msaa;
+static uint32_t msaa_samples(void)
+{
+	if (!g_msaa) {
+		FILE *f = fopen("no_antialias.txt", "rb");
+		g_msaa = 2u;
+		if (f) {
+			fclose(f);
+			g_msaa = 1u;
+		} else if ((f = fopen("antialias4.txt", "rb")) != 0) {
+			fclose(f);
+			g_msaa = 4u;
+		}
+		xsdk_log_write("gow: GPU: anti-aliasing: %u samples a pixel in the 3D scenes", (unsigned)g_msaa);
+	}
+	return g_msaa;
+}
+
 static void set_target(Rt *rt)
 {
-	uint32_t tiles = xsdk_gpu_target_tiles(rt->aw, rt->ah), ct = rt->color_tile, dt = rt->depth_tile;
+	uint32_t samples = rt->samples ? rt->samples : 1u;
+	uint32_t tiles = xsdk_gpu_target_sample_tiles(rt->aw, rt->ah, samples), ct = rt->color_tile, dt = rt->depth_tile;
 	if (ct + tiles > XSDK_EDRAM_TILES || dt + tiles > XSDK_EDRAM_TILES) {
 		/* never by the allocation below: memory written over (ring_alloc once did), and xsdk's assertion would end the
 		 * game */
@@ -1047,7 +1072,7 @@ static void set_target(Rt *rt)
 		if (dt + tiles > XSDK_EDRAM_TILES)
 			dt = XSDK_EDRAM_TILES - tiles;
 	}
-	xsdk_gpu_set_target_at(rt->aw, rt->ah, ct, dt);
+	xsdk_gpu_set_target_samples_at(rt->aw, rt->ah, samples, ct, dt);
 	state_reset();
 }
 
@@ -1060,6 +1085,7 @@ static struct {
 	uint32_t kind, key, w, h, tile, tiles;
 	bool live;
 	uint32_t frame; /* the game's frame it was last drawn in (g_game_frame) */
+	uint32_t samples;
 } g_ed[MAX_BLOCKS];
 /* the game's frames, counted where it ends one (gxm_gpu_frame_done). Not g_frame, the pictures shown: those come from
  * the game's display thread, at times between two scenes of the next frame, whose depth then passed for the frame
@@ -1098,11 +1124,13 @@ static void edram_forget_colour(void)
  * depth, any block as large serving). Colour goes upward from eDRAM's start, depth downward from its end: when they
  * meet, colour is let go and depth kept (letting all go each time eDRAM filled up, the menu's 7 surfaces did it every
  * frame or so, and Kratos lost the depth he was being drawn against: patches of the fire behind him, tile by tile) */
-static bool edram_block(uint32_t kind, uint32_t key, uint32_t w, uint32_t h, uint32_t tiles, uint32_t *tile, bool *fresh)
+static bool edram_block(uint32_t kind, uint32_t key, uint32_t w, uint32_t h, uint32_t samples, uint32_t tiles,
+	uint32_t *tile, bool *fresh)
 {
 	int free_slot = -1;
 	for (int i = 0; i < MAX_BLOCKS; ++i) {
 		bool same = g_ed[i].live && g_ed[i].kind == kind && g_ed[i].key == key &&
+			g_ed[i].samples == samples &&
 			(key == 0xFFFFFFFFu ? g_ed[i].tiles >= tiles : g_ed[i].w == w && g_ed[i].h == h);
 		if (same) {
 			*tile = g_ed[i].tile;
@@ -1133,7 +1161,7 @@ static bool edram_block(uint32_t kind, uint32_t key, uint32_t w, uint32_t h, uin
 		at = g_edram_next;
 		g_edram_next += tiles;
 	}
-	g_ed[free_slot] = (typeof(g_ed[0])){kind, key, w, h, at, tiles, true, g_game_frame};
+	g_ed[free_slot] = (typeof(g_ed[0])){kind, key, w, h, at, tiles, true, g_game_frame, samples};
 	*tile = at;
 	*fresh = true;
 	return true;
@@ -1548,13 +1576,16 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 	g_cur = rt;
 	++g_nscenes;
 	++g_scene_id;
-	uint32_t tiles = xsdk_gpu_target_tiles(aw, ah), ctile = 0, dtile = 0;
+	uint32_t samples = depth_key && aw >= 320u && ah >= 192u ? msaa_samples() : 1u;
+	if (rt->samples != samples)
+		rt->samples = samples; /* (its colour block at the other count isn't matched: a new one, drawn back from the texture) */
+	uint32_t tiles = xsdk_gpu_target_sample_tiles(aw, ah, samples), ctile = 0, dtile = 0;
 	bool cfresh = true, dfresh = true;
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		/* no depth surface: a scratch depth block (depth is off for such scenes) */
 		/* depth first: making room for it lets colour go, the block just taken with it */
-		if (edram_block(1, depth_key ? depth_key : 0xFFFFFFFFu, aw, ah, tiles, &dtile, &dfresh) &&
-			edram_block(0, target, aw, ah, tiles, &ctile, &cfresh))
+		if (edram_block(1, depth_key ? depth_key : 0xFFFFFFFFu, aw, ah, samples, tiles, &dtile, &dfresh) &&
+			edram_block(0, target, aw, ah, samples, tiles, &ctile, &cfresh))
 			break;
 		edram_forget_all();
 	}
@@ -1674,9 +1705,9 @@ static const XsdkTexture *depth_texture_of(uint32_t key)
 	}
 	if (g_dt.scene != g_scene_id || g_dt.key != key) {
 		/* colour on the depth's own tiles, unwritten: a colour block elsewhere, w x h from it, could run past eDRAM */
-		xsdk_gpu_set_target_at(w, h, g_ed[b].tile, g_ed[b].tile);
+		xsdk_gpu_set_target_samples_at(w, h, g_ed[b].samples ? g_ed[b].samples : 1u, g_ed[b].tile, g_ed[b].tile);
 		xsdk_gpu_set_resolve_clears(false, false);
-		xsdk_gpu_resolve_depth_texture(&g_dt.tex);
+		xsdk_gpu_resolve_depth_texture(&g_dt.tex); /* (sample 0 of each pixel at 2 and 4) */
 		set_target(g_cur);
 		g_dt.scene = g_scene_id;
 		g_dt.key = key;
