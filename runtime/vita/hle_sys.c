@@ -895,29 +895,45 @@ static uint32_t step_vblanks(uint32_t n)
 		 * heavy, back to 60 as soon as it's light again. So down after 4 frames over the cadence by 5% (at once for
 		 * more than a whole step over), up after a second with the work within the faster one (5% under), and a
 		 * second held after going down (it was 3 s, up to 20) */
+		/* (17 December, the console's next log) the user: "the frame rate changes quickly; enemies and the gameplay
+		 * sped up at moments in combat": GoW II's fights take 30 to 37 ms a frame, around 30's edge, and the cadence
+		 * went 30, 20, 30, 60, 30 every few seconds; at each change the world's speed changed too (frames late at a
+		 * cadence run the world slower, the next cadence puts it back to the real time: a lurch). Now 30 is the
+		 * resting place: 20 only after a second of work over 37.5 ms a frame (a frame of 34 ms at 30 slows the world
+		 * by a few percent, smoothly), back to 30 after a second under 31.7 ms; 60 after two seconds under 15 ms,
+		 * down from it after 4 frames over (as before), and each time 60 lasts under 10 s the next try waits twice
+		 * as long (2 s up to 32 s; 30 s at 60 resets it) */
+		static uint32_t up_wait = 120u, at_sixty, flips;
 		wema += (work - wema) * 0.2f;
 		float need = wema / 16.667f; /* vblanks of work a frame */
 		if (hold)
 			--hold;
-		if (need > cadence + 1.f && cadence < 3.f) {
-			cadence = need <= 2.05f ? 2.f : 3.f;
-			calm = over = 0;
-			hold = 60u;
-		} else if (need > cadence * 1.05f && cadence < 3.f) {
+		if (cadence == 1.f && ++at_sixty == 1800u)
+			up_wait = 120u;
+		float was_cadence = cadence;
+		if (cadence < 3.f && need > (cadence == 1.f ? 1.05f : 2.25f)) {
 			calm = 0;
-			if (++over >= 4u) {
+			if (++over >= (cadence == 1.f ? 4u : 60u)) {
+				if (cadence == 1.f && at_sixty < 600u)
+					up_wait = up_wait * 2u > 1920u ? 1920u : up_wait * 2u;
 				cadence += 1.f;
 				over = 0;
-				hold = 60u;
+				hold = cadence == 2.f ? up_wait : 60u;
 			}
-		} else if (cadence > 1.f && !hold && need <= (cadence - 1.f) * 0.95f) {
+		} else if (cadence > 1.f && !hold && need <= (cadence == 3.f ? 1.9f : 0.9f)) {
 			over = 0;
-			if (++calm >= 60u) {
+			if (++calm >= (cadence == 3.f ? 60u : 120u)) {
 				cadence -= 1.f;
 				calm = 0;
 			}
 		} else {
 			calm = over = 0;
+		}
+		if (cadence != was_cadence) {
+			at_sixty = 0;
+			if (flips++ < 200u)
+				xsdk_log_write("vita: frame rate: cadence %.0f fps (the game's work %.1f ms a frame)", 60. / cadence,
+					wema);
 		}
 		owed += cadence;
 		steps = (uint32_t)owed;

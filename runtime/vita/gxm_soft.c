@@ -2504,12 +2504,21 @@ static void key_emit(GxmSoftState *s, const char *why)
 	float cx = (g_key.x0 + g_key.x1) * 0.5f, cy = (g_key.y0 + g_key.y1) * 0.5f, h = g_key.y1 - g_key.y0;
 	if (h > 22.f)
 		h = 22.f; /* the PS TV's wider key: the button as large as the Vita's */
+	/* (17 December) the user: "in GoW II's subtitles and dialogues an RT shows over the text": the trigger was drawn
+	 * 28 to 44 pixels high on a key 12 to 27 high, over the lines above and below it. Now as high as the key and a
+	 * third (18 to 36 pixels), and said in the log with its place */
+	float tk = (g_key.y1 - g_key.y0) * 0.65f;
+	tk = tk < 9.f ? 9.f : tk > 18.f ? 18.f : tk;
+	if (chest || g_key.digit == 2) {
+		static unsigned said_t;
+		if (said_t++ < 40u)
+			xsdk_log_write("vita: GXM: RT on a key %.0fx%.0f at %.0f,%.0f (%s), %.0f high", g_key.x1 - g_key.x0,
+				g_key.y1 - g_key.y0, g_key.x0, g_key.y0, chest ? "GoW II's L" : "a 2", tk * 2.f);
+	}
 	if (chest) {
-		float t = h < 14.f ? 14.f : h; /* the Vita's key (12 high): the trigger as tall as the box's width */
-		gxm_gpu_trigger(cx - t, cy - t, cx + t, cy + t, 1, g_key.alpha, &g_key.st);
+		gxm_gpu_trigger(cx - tk, cy - tk, cx + tk, cy + tk, 1, g_key.alpha, &g_key.st);
 	} else if (g_key.digit == 2)
-		/* (the trigger's art fills less of its square than the shoulder button's: as high as LB / RB beside it) */
-		gxm_gpu_trigger(cx - h, cy - h, cx + h, cy + h, g_key.letter, g_key.alpha, &g_key.st);
+		gxm_gpu_trigger(cx - tk, cy - tk, cx + tk, cy + tk, g_key.letter, g_key.alpha, &g_key.st);
 	else {
 		if (g_key.digit && !g_key.big)
 			h *= 0.85f; /* (two of them side by side in a message touched) */
@@ -2854,11 +2863,20 @@ static void safe_area(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t ind
 	/* only on a screen whose prompts touch the edge (the start screen's, from 23 px): the power-up menu's ("Y = Voltar",
 	 * from the middle) is inside, and moving its buttons and not its letters put the buttons over the letters. The
 	 * draws of the frame before the edge's count (the prompts come in the same order each frame) */
+	/* (17 December) the user: "when I upgrade a weapon or a magic, the menu's texts and icons distort and move": an
+	 * upgrade's flash or flying pieces touching the left edge counted as the start screen's prompts, and the menu's
+	 * lower-left pieces moved, some and not others. Now only a piece of a prompt's size marks the edge (a button's
+	 * disc or a word: under 12% of the width, 8% of the height) */
 	static uint32_t edge_at;
 	static bool edge_seen;
-	if (lx < W * 0.05f) {
+	if (lx < W * 0.05f && hx - lx < W * 0.12f && hy - ly < H * 0.08f) {
 		edge_at = g_vgen;
 		edge_seen = true;
+	} else if (lx < W * 0.05f) {
+		static unsigned said_big;
+		if (said_big++ < 8u)
+			xsdk_log_write("vita: GXM: a piece %.0fx%.0f at %.0f,%.0f on the left edge, bottom: not a prompt (nothing moved for it)",
+				hx - lx, hy - ly, lx, ly);
 	}
 	if (!edge_seen || g_vgen - edge_at > 4000u)
 		return;
@@ -2922,7 +2940,7 @@ uint64_t gow_hle_now_us(void);
 
 static struct {
 	bool on;
-	float x0, y0, x1, y1;
+	float x0, y0, x1, y1, r;
 	uint32_t frame, target;
 } g_qte;
 
@@ -2990,15 +3008,23 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 	}
 	bool on_stone = g_stone.frame == g_frame && g_stone.target == s->target && cx > g_stone.x0 && cx < g_stone.x1 &&
 		cy > g_stone.y0 && cy < g_stone.y1 && bw < (g_stone.x1 - g_stone.x0) * 1.1f;
+	/* (17 December, the console: "the B shows over the old circle button with its old animations; leave just the B
+	 * pulsing as over the enemies") the circle's layers were left out only after the B in the same frame and within
+	 * the prompt's size: those drawn before it in a frame (its inner layers, 207 and 228 indices), the rings growing
+	 * out past 160 pixels and the long flashes stayed. Now every flat piece on the prompt's place is left out, in its
+	 * frame and the 3 after (in those the first red ring becomes the B, its size kept), and on a key's B's place as
+	 * long as that B shows */
+	bool ring_now = button == 1 && ring_shape && ucol[3] >= 0.05f;
+	bool on_qte = g_qte.on && g_qte.target == s->target && g_frame - g_qte.frame <= 3u && cx >= g_qte.x0 - 8.f &&
+		cx <= g_qte.x1 + 8.f && cy >= g_qte.y0 - 8.f && cy <= g_qte.y1 + 8.f && big < 320.f;
+	if (on_qte && (g_qte.frame == g_frame || !ring_now))
+		return true; /* a layer or animation of the old circle, under or over the B */
+	if (g_key_qte.target == s->target && g_key_qte.frame && g_frame - g_key_qte.frame <= 40u && big < 320.f &&
+		cx >= g_key_qte.x0 - 40.f && cx <= g_key_qte.x1 + 40.f && cy >= g_key_qte.y0 - 25.f && cy <= g_key_qte.y1 + 25.f &&
+		(g_key_qte.drawn == g_frame || !ring_now))
+		return true; /* (a key's B: the circle's layers and the key's pieces near it left out) */
 	if (big < ((on_stone && !g_stone.gow2) || tapped ? 10.f : 30.f) || big > 160.f || (!tapped && (bw > bh * 1.9f || bh > bw * 1.9f)))
 		return false;
-	if (g_qte.on && g_qte.frame == g_frame && g_qte.target == s->target && cx >= g_qte.x0 - 8.f &&
-		cx <= g_qte.x1 + 8.f && cy >= g_qte.y0 - 8.f && cy <= g_qte.y1 + 8.f)
-		return true; /* a layer under or over the prompt drawn */
-	/* (a key's B drawn this frame: the circle's layers and the key's pieces near it left out) */
-	if (g_key_qte.frame == g_frame && g_key_qte.target == s->target && cx >= g_key_qte.x0 - 40.f && cx <= g_key_qte.x1 + 40.f &&
-		cy >= g_key_qte.y0 - 25.f && cy <= g_key_qte.y1 + 25.f && (count >= 96u || button >= 0))
-		return true;
 	if (button < 0 || button > 3 || ucol[3] < 0.05f || (button == 1) != ring_shape)
 		return false;
 	/* God of War's prompts lie on the stone disc (but the red ring of a button to press again and again): the blue and
@@ -3023,13 +3049,18 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 				"ABXY"[button], bw, bh, lx, ly, (unsigned)count);
 		return false;
 	}
+	float r = bh * 0.62f, press = qte_press(1.8f);
+	if (on_stone)
+		r = (g_stone.y1 - g_stone.y0) * (g_stone.gow2 ? 0.4f : 0.5f);
+	/* the B as large as a moment ago: the circle's own pulse (or another of its layers becoming the B) doesn't make
+	 * it grow and shrink; it pulses as over the enemies (qte_press) */
+	if (on_qte && g_qte.r > 2.f)
+		r = g_qte.r + (r - g_qte.r) * 0.05f;
 	g_qte.on = true;
 	g_qte.x0 = lx; g_qte.y0 = ly; g_qte.x1 = hx; g_qte.y1 = hy;
 	g_qte.frame = g_frame;
 	g_qte.target = s->target;
-	float r = bh * 0.62f, press = qte_press(1.8f);
-	if (on_stone)
-		r = (g_stone.y1 - g_stone.y0) * (g_stone.gow2 ? 0.4f : 0.5f);
+	g_qte.r = r;
 	if (tapped) { /* the game's own press: the ring at rest is about 1.4 as wide as high, pressed over twice */
 		r = bw * 0.5f;
 		press = 1.f - fminf(fmaxf((bh / bw - 0.35f) / 0.35f, 0.f), 1.f);
@@ -3250,6 +3281,25 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 	float bw = hx - lx, bh = hy - ly;
 	bool squarish = bw > 4.f && bh > 4.f && bw < bh * 1.7f && bh < bw * 1.7f;
 #ifdef UI_XBOX
+	/* (17 December) the old circle's animations, textured: GoW II's prompt bottom left (the phone, the palace: the
+	 * circle's red glow in four quads of 48x22, a 128x128 texture, and three plates of about 105x49, a 64x64 one,
+	 * grey, dark and white) stayed around the B. Left out where the B shows (the prompt's place in its frame and the 3
+	 * after, a key's B as long as it holds) */
+	if (UI_ON() && !flat && !d->vp.model && hx - lx < 170.f && hy - ly < 90.f) {
+		float mx = (lx + hx) * 0.5f, my = (ly + hy) * 0.5f;
+		bool at_b = (g_qte.on && g_qte.target == s->target && g_frame - g_qte.frame <= 3u && mx >= g_qte.x0 - 8.f &&
+			mx <= g_qte.x1 + 8.f && my >= g_qte.y0 - 8.f && my <= g_qte.y1 + 8.f) ||
+			(g_key_qte.frame && g_key_qte.target == s->target && g_frame - g_key_qte.frame <= 40u &&
+			 mx >= g_key_qte.x0 - 20.f && mx <= g_key_qte.x1 + 20.f && my >= g_key_qte.y0 - 12.f && my <= g_key_qte.y1 + 12.f);
+		if (at_b) {
+			static unsigned said;
+			if (said++ < 12u)
+				xsdk_log_write("vita: GXM: the old circle's piece on the B left out: %u indices %.0fx%.0f at %.0f,%.0f, texture "
+					"%ux%u, colour %.2f %.2f %.2f %.2f", (unsigned)count, hx - lx, hy - ly, lx, ly, (unsigned)d->tw,
+					(unsigned)d->th, ucol[0], ucol[1], ucol[2], ucol[3]);
+			return true;
+		}
+	}
 	if (UI_ON() && flat && !(g_icon.held && g_icon.target == s->target && lx >= g_icon.x0 - 2.f &&
 		hx <= g_icon.x1 + 2.f && ly >= g_icon.y0 - 2.f && hy <= g_icon.y1 + 2.f) &&
 		replace_qte(s, count, lx, ly, hx, hy, ucol))
