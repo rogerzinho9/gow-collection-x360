@@ -15,6 +15,10 @@
 
 #if defined(__PPC__) || defined(__powerpc__)
 #include "xsdk/thread.h"
+#if __has_include("xsdk/system.h")
+#include "xsdk/system.h"
+#define GOW_HAVE_SYSTEM_LANGUAGE 1
+#endif
 #endif
 
 #define SCE_KERNEL_ERROR_UNKNOWN_UID 0x80020001u
@@ -386,8 +390,10 @@ void gow_hle_ctrl_set_sticks(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry)
 /* ---- the games' language: English, Brazilian Portuguese (the translated copies of the games' files in pt-BR/ beside
  * the XEX, tools/make_translation.py) or Spanish (the games' own: told the system speaks Spanish, they load their
  * r_perms / r_plocs / r_shells WADs and the Spanish voices; es/ beside the XEX has copies whose texts name the Xbox
- * pad's buttons, and is optional). Chosen on a screen before the collection starts (gow_lang_screen,
- * graphics/xenos/gxm_gpu.c draws it), kept in language.txt, and handed to the other XEX in its launch data. ---- */
+ * pad's buttons, and is optional). The console's language (its settings: Portuguese, Spanish, anything else English),
+ * kept in language.txt, and handed to the other XEX in its launch data. (Until 2026-12-17 chosen on a screen before
+ * the collection started, gow_lang_screen, graphics/xenos/gxm_gpu.c; the user: "remove the language screen, let the
+ * game start in the console's language". The screen's code stays, not shown.) ---- */
 enum { LANG_EN, LANG_PT_BR, LANG_ES, LANG_COUNT }; /* the order of the flags on the screen (tools/make_xbox_ui.py) */
 static const char *const g_lang_codes[LANG_COUNT] = {"en", "pt-BR", "es"};
 static volatile int g_lang = -1;               /* -1 not chosen yet */
@@ -428,19 +434,15 @@ void gow_lang_choose(const char *launch_data)
 		xsdk_log_write("vita: language: %s (from the launch data)", gow_lang_code());
 		return;
 	}
-	char buf[16] = "";
-	FILE *f = fopen("language.txt", "rb");
-	if (f) {
-		size_t n = fread(buf, 1, sizeof buf - 1u, f);
-		buf[n] = 0;
-		fclose(f);
-		if (lang_of(buf) >= 0)
-			g_lang_sel = lang_of(buf);
-	}
-	g_lang_screen = true;
-	xsdk_log_write("vita: language screen (%s chosen before)", g_lang_codes[g_lang_sel]);
-	while (g_lang_screen)
-		xsdk_thread_sleep(16);
+	uint32_t console = 0;
+#ifdef GOW_HAVE_SYSTEM_LANGUAGE
+	console = xsdk_system_language();
+	gow_lang_set(console == XSDK_LANGUAGE_PORTUGUESE ? LANG_PT_BR : console == XSDK_LANGUAGE_SPANISH ? LANG_ES : LANG_EN);
+#else
+	gow_lang_set(LANG_EN);
+#endif
+	xsdk_log_write("vita: language %s from the console's settings (its language %u: 9 Portuguese, 5 Spanish, 1 English)",
+		gow_lang_code(), (unsigned)console);
 }
 
 bool gow_lang_screen(int *sel)

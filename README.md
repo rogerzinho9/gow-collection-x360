@@ -27,7 +27,7 @@ For God of War II, the percentage estimates how much of the game works end to en
 | Smooth cutscenes (videos converted to MPEG-1, `movies_x360/`) | ✅ | ✅ |
 | Gameplay | ✅ played from the ship to the end | ✅ tested from Rhodes to the Barbarian King's return |
 | Audio (music, voices, effects) | ✅ | ✅ |
-| Language: English, Brazilian Portuguese or Spanish (chosen on a start-up screen) | ✅ | ✅ |
+| Language: English, Brazilian Portuguese or Spanish (the console's language) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
 | Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
 | Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery shows wrong textures; snow fixed, not yet checked on the console |
@@ -191,15 +191,15 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
   selected, so pressing A twice cancelled silently. The port now answers Yes and the game goes straight to the save list.
 - **GoW II tutorial:** "Light Attack" showed B; it now shows X (the game draws that square in red).
 - **Save dates** (they appeared as 1905): the date conversion and the files' dates were fixed.
-- **Spanish:** a third flag on the language screen. These are the American release's (En/Fr/Es) official texts, menus and
+- **Spanish:** used when the console is set to Spanish. These are the American release's (En/Fr/Es) official texts, menus and
   voices: the game loads them by itself when the system answers "Spanish". The copies in `es/` replace the PlayStation
   button names with the Xbox ones and repair God of War's texts, which lost letters after accents.
-- **Brazilian Portuguese:** at start-up, a screen with the US, Brazilian and Spanish flags picks the language (D-pad and
-  A). In Portuguese, the health warning, menus, subtitles, tutorials and texts of both games come from the Android
+- **Brazilian Portuguese:** the games start in the console's language (Settings > System > Language): Portuguese
+  gives Brazilian Portuguese, Spanish gives Spanish, any other language English. In Portuguese, the health warning, menus, subtitles, tutorials and texts of both games come from the Android
   version's translation, applied by this repository's tools (`tools/make_translation.py`, `tools/flp_labels.py`,
   `tools/make_font_ptbr.py`) to copies of the game files in `pt-BR/`. The font gained `ã` and `õ`, and accented capitals
   appear as accented small capitals (`VOCê`), because the game font uses the accented capitals for button icons. The
-  choice is kept in `language.txt` and carries over to `gow2.xex`.
+  language is written to `language.txt` and carries over to `gow2.xex`.
 - **PS2-style controls:** the port presents itself to the game as a PS TV, which has real L2/R2/L3/R3 buttons and
   doesn't use the touch panels: LB block, RB grab/interact, LT magic, RT open chests, doors and mechanisms, LS + RS Rage
   of the Gods. In GoW II, RT also interacts, as in GoW I. Menu icons appear as Xbox buttons. `handheld.txt` next to
@@ -279,7 +279,7 @@ God Of War Collection/
                    English files
   es/              Spanish (see "Spanish"): exec/gow1_psp2_SCEA.psarc, exec/gow2_psp2_SCEA.psarc; without it, Spanish
                    uses the game's original texts, with the PlayStation button names
-  language.txt     (made by the game) the chosen language: en, pt-BR or es
+  language.txt     (made by the game) the language in use: en, pt-BR or es
   handheld.txt     (optional, empty) the Vita's controls (L/R and touch panels) instead of the PS TV / PS2 ones
   no_antialias.txt (optional, empty) turns anti-aliasing off (on X360 Mobile it costs the phone's GPU: 22 -> 15 fps)
   antialias.txt    (optional, empty) anti-aliasing in God of War II too (off there by default)
