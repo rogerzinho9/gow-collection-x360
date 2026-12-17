@@ -6,6 +6,7 @@
 #include "vita_runtime.h"
 
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -926,6 +927,97 @@ static void gow_hle_block_begin_from(uint32_t prefer, void *from)
 
 void gow_hle_block_begin(void) { gow_hle_block_begin_from(0, __builtin_return_address(0)); }
 
+/* (17 December) where the Particle Thread is quickest, measured as the game runs. It shares core 2 (hardware thread 4)
+ * with sound, movies and the texture worker (5); in God of War II's console log, frames whose particles took over 8 ms
+ * had the main thread waiting twice as long for them (8.2 against 4.4 ms) and ran at 29.6 fps against 36. Core 1's
+ * second thread (3) has only files and saves beside Render (10 ms a frame). Where the particles are busy over a
+ * fifth of the time, now and then 2 seconds where they are (a), 2 on the other (b) and 2 where they were again: b is
+ * kept when its busy share is 10% under both a's, and a scene that changed meanwhile (the a's 15% apart) says nothing.
+ * The draw thread doesn't try the place the particles hold (gow_hle_particle_hw). particle_thread.txt beside the XEX
+ * with 3 or 4 in it fixes the place. */
+static volatile uint32_t g_particle_hw = 4u;
+uint32_t gow_hle_particle_hw(void) { return __atomic_load_n(&g_particle_hw, __ATOMIC_RELAXED); }
+#if defined(__PPC__) || defined(__powerpc__)
+extern uint32_t gow_gxm_draw_hw(void);
+static void particle_tune(uint64_t now)
+{
+	enum { WINDOW = 2000000000u };
+	static int fixed = -1;
+	static uint64_t start, waited0, next;
+	static unsigned step, pause_s = 10u;
+	static float share[3];
+	static uint32_t home = 4u, other;
+	if (fixed < 0) {
+		FILE *f = fopen("particle_thread.txt", "rb");
+		fixed = 0;
+		if (f) {
+			int c = fgetc(f);
+			fclose(f);
+			if (c == '3' || c == '4') {
+				fixed = 1;
+				home = (uint32_t)(c - '0');
+				__atomic_store_n(&g_particle_hw, home, __ATOMIC_RELAXED);
+				xsdk_thread_move(home);
+				xsdk_log_write("vita: thread Particle Thread on hardware thread %u (particle_thread.txt)", (unsigned)home);
+			}
+		}
+	}
+	if (fixed)
+		return;
+	uint64_t waited = __atomic_load_n(&g_particle_wait_ns, __ATOMIC_RELAXED);
+	if (!start || now < start) {
+		start = now;
+		waited0 = waited;
+		return;
+	}
+	if (now - start < WINDOW)
+		return;
+	float busy = 1.f - (float)(waited - waited0) / (float)(now - start);
+	busy = busy < 0.f ? 0.f : busy;
+	start = now;
+	waited0 = waited;
+	if (!step) {
+		if (busy < 0.2f || now < next)
+			return;
+		other = home == 4u ? 3u : 4u;
+		if (gow_gxm_draw_hw() == other) {
+			next = now + 10000000000ull;
+			return;
+		}
+		step = 1; /* the next window is a's */
+		return;
+	}
+	share[step - 1u] = busy;
+	if (step == 1u) {
+		step = 2;
+		__atomic_store_n(&g_particle_hw, other, __ATOMIC_RELAXED);
+		xsdk_thread_move(other);
+		return;
+	}
+	if (step == 2u) {
+		step = 3;
+		__atomic_store_n(&g_particle_hw, home, __ATOMIC_RELAXED);
+		xsdk_thread_move(home);
+		return;
+	}
+	step = 0;
+	float a0 = share[0], b = share[1], a1 = share[2];
+	bool same = fabsf(a0 - a1) < 0.15f * a0, better = same && b < 0.9f * fminf(a0, a1);
+	static unsigned said;
+	if (said++ < 40u)
+		xsdk_log_write("vita: particles on %u: busy %.0f%% and %.0f%% of the time, on %u: %.0f%%: %s", (unsigned)home,
+			a0 * 100.f, a1 * 100.f, (unsigned)other, b * 100.f, !same ? "the scene changed" : better ? "moved" : "stays");
+	if (better) {
+		home = other;
+		__atomic_store_n(&g_particle_hw, home, __ATOMIC_RELAXED);
+		xsdk_thread_move(home);
+	}
+	if (same)
+		pause_s = better ? 10u : pause_s < 120u ? pause_s * 2u : 120u;
+	next = now + pause_s * 1000000000ull;
+}
+#endif
+
 void gow_hle_block_end(void)
 {
 	if ((!t_self || is_render()) && !t_fios && t_main_depth > 0 && --t_main_depth == 0) {
@@ -933,6 +1025,9 @@ void gow_hle_block_end(void)
 		if (t_is_render == 2) {
 			__atomic_add_fetch(&g_particle_wait_ns, waited, __ATOMIC_RELAXED);
 			waited = 0; /* (it waits for its work: no long-wait lines) */
+#if defined(__PPC__) || defined(__powerpc__)
+			particle_tune(wait_clock_ns());
+#endif
 		} else if (t_self)
 			g_render_wait_ns += waited;
 		else

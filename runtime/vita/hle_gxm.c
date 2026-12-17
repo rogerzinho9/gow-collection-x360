@@ -614,6 +614,9 @@ static void dq_start(void)
  * each; b is kept when its frames are 4% shorter than both. A scene that changed meanwhile (the two a's apart) says
  * nothing, and one back at 60 fps after the first a ends the trial (there is nothing to gain, and b may lose). b is the
  * other hardware thread; Render itself, the slowest in every trial of the console's, one time in four. */
+uint32_t gow_gxm_draw_hw(void) { return g_dq_on > 0 ? __atomic_load_n(&g_dq_hw, __ATOMIC_RELAXED) : 0u; }
+extern uint32_t gow_hle_particle_hw(void);
+
 static void dq_tune(uint64_t now)
 {
 	enum { SKIP = 5, TIMED = 30 };
@@ -640,6 +643,10 @@ static void dq_tune(uint64_t now)
 			return;
 		}
 		trying = !at ? 1u + turn++ % 2u : turn++ % 4u == 3u ? 0u : 3u - at;
+		if (places[trying] && places[trying] == gow_hle_particle_hw()) { /* the particles' place: not tried */
+			next = now + pause_s * 1000000ull;
+			return;
+		}
 		step = 1, n = 0;
 		sum[0] = sum[1] = sum[2] = 0.f;
 		return;
