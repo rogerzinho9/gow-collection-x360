@@ -829,6 +829,11 @@ static bool file_here_once_switch(void)
 	return on;
 }
 
+/* the last frame's work (the busier of the main and Render threads, their waits left out), for the draw thread's
+ * placement trials (hle_gxm.c dq_tune): a frame's length says nothing at a fixed cadence */
+static volatile float g_last_work_ms = 33.3f;
+float gow_hle_last_work_ms(void) { return g_last_work_ms; }
+
 static uint32_t step_vblanks(uint32_t n)
 {
 	static uint64_t last;
@@ -870,6 +875,7 @@ static uint32_t step_vblanks(uint32_t n)
 	was_main = mw;
 	was_render = rw;
 	was_now = now;
+	g_last_work_ms = work;
 	work_ms += (work - work_ms) * 0.1f;
 	++since_switch;
 	/* 30 to 60 fps (the user: "the whole game at 60 without stalls"; the console's logic thread takes 18 ms a frame

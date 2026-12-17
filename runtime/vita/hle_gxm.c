@@ -634,9 +634,25 @@ static void dq_tune(uint64_t now)
 			goto back;
 		return;
 	}
+	/* (17 December) timed by the frame's work, not its length: at the fixed cadences (30 most of the time, 20, 60)
+	 * every frame lasts 33.3 or 50 ms whatever the draw thread's place, and the console's trials all came out the
+	 * same ("33.3 and 33.3, on 3: 33.3"): nothing was ever learned in GoW II's heavy scenes. The work is the busier of
+	 * the main thread (on core 0 beside hardware thread 1), Render (on core 1 beside 3), their waits left out, and the
+	 * draw path */
+	extern float gow_hle_last_work_ms(void);
+	ms = gow_hle_last_work_ms();
+	{ /* and the draw path, when it is the longest (the main thread then waits for Render, Render for the draws) */
+		static uint64_t draw_was;
+		uint64_t dns, dn, nat;
+		gxm_soft_counters(&dns, &dn, &nat);
+		float draw = draw_was && dns >= draw_was ? (float)(dns - draw_was) * 1e-6f : 0.f;
+		draw_was = dns;
+		if (draw > ms && draw < 120.f)
+			ms = draw;
+	}
 	avg += (ms - avg) * 0.05f;
 	if (!step) {
-		if (avg < 17.5f || now < next)
+		if (avg < 15.f || now < next)
 			return;
 		if (!dq_make()) {
 			g_dq_auto = false;
@@ -656,8 +672,8 @@ static void dq_tune(uint64_t now)
 	if (n < SKIP + TIMED)
 		return;
 	n = 0;
-	if (step == 1u && sum[0] < 17.f * TIMED)
-		goto back; /* (at 60 fps already: nothing to gain) */
+	if (step == 1u && sum[0] < 14.f * TIMED)
+		goto back; /* (light enough for 60 already: nothing to gain) */
 	if (step < 3u) {
 		unsigned p = places[step == 1u ? trying : at];
 		++step;
@@ -669,7 +685,7 @@ static void dq_tune(uint64_t now)
 	{
 		float a0 = sum[0] / TIMED, b = sum[1] / TIMED, a1 = sum[2] / TIMED;
 		bool same = fabsf(a0 - a1) < 0.12f * a0, better = same && b < 0.96f * fminf(a0, a1);
-		xsdk_log_write("vita: GXM: draws on %u: %.1f and %.1f ms a frame, on %u: %.1f: %s (0 is Render, 1 and 3 the hardware threads)",
+		xsdk_log_write("vita: GXM: draws on %u: work %.1f and %.1f ms a frame, on %u: %.1f: %s (0 is Render, 1 and 3 the hardware threads)",
 			places[at], a0, a1, places[trying], b, !same ? "the scene changed" : better ? "moved" : "stays");
 		if (better)
 			g_dq_at = trying;
