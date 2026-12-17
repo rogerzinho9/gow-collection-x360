@@ -1039,14 +1039,21 @@ static uint32_t g_msaa;
 static uint32_t msaa_samples(void)
 {
 	if (!g_msaa) {
+		/* God of War II: off unless antialias.txt or antialias4.txt is beside the XEX (the console froze loading a save
+		 * in its first build with it, a freeze the phone doesn't show) */
+		extern const char *gow_vita_program(void);
+		bool gow2 = !strcmp(gow_vita_program(), "gow2");
 		FILE *f = fopen("no_antialias.txt", "rb");
-		g_msaa = 2u;
+		g_msaa = gow2 ? 1u : 2u;
 		if (f) {
 			fclose(f);
 			g_msaa = 1u;
 		} else if ((f = fopen("antialias4.txt", "rb")) != 0) {
 			fclose(f);
 			g_msaa = 4u;
+		} else if (gow2 && (f = fopen("antialias.txt", "rb")) != 0) {
+			fclose(f);
+			g_msaa = 2u;
 		}
 		xsdk_log_write("gow: GPU: anti-aliasing: %u samples a pixel in the 3D scenes", (unsigned)g_msaa);
 	}
