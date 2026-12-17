@@ -889,18 +889,25 @@ static uint32_t step_vblanks(uint32_t n)
 	if (sixty_allowed() && !file_here_once_switch()) {
 		static float cadence = 2.f, owed = 0.f, wema = 20.f;
 		static uint32_t calm, over;
-		wema += (work - wema) * 0.15f;
+		/* (17 December) the cadence went up and down between 60, 40, 30 and 24 a few times a minute, a step at once at
+		 * times (the user: "fix the sudden fps drops between light, medium and heavy parts; a middle ground, balanced"):
+		 * now with room between going down and going up. Down half a step after 12 frames over the cadence by 10%
+		 * (at once only for more than a whole step over); up half a step after 45 frames within it, no margin (16.2 ms
+		 * still takes 60). Between the two it stays */
+		wema += (work - wema) * 0.1f;
 		float need = wema / 16.667f; /* vblanks of work a frame */
-		float want = need <= 1.05f ? 1.f : need <= 1.55f ? 1.5f : need <= 2.05f ? 2.f : need <= 2.55f ? 2.5f : 3.f;
-		if (want > cadence) {
+		if (need > cadence + 1.f && cadence < 3.f) {
+			cadence = need <= 2.05f ? 2.f : need <= 2.55f ? 2.5f : 3.f;
+			calm = over = 0;
+		} else if (need > cadence * (cadence <= 1.f ? 1.06f : 1.1f) && cadence < 3.f) {
 			calm = 0;
-			if (++over >= 6u || need > cadence + 1.f) {
-				cadence = want;
+			if (++over >= 12u) {
+				cadence += 0.5f;
 				over = 0;
 			}
-		} else if (want < cadence) {
+		} else if (cadence > 1.f && need <= cadence - 0.5f + 0.02f) {
 			over = 0;
-			if (++calm >= 20u) {
+			if (++calm >= 45u) {
 				cadence -= 0.5f;
 				calm = 0;
 			}

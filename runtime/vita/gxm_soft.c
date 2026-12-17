@@ -2952,6 +2952,26 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 	 * right, an upgrade's while its button is held: 90 indices at most), which had a B drawn over them */
 	int button = qte_colour(ucol);
 	bool ring_shape = count >= 100u, tapped = button == 1 && count == 288u;
+	/* GoW II's key to press again and again (a gate, a power): the R1 key turns into the red circle in 96-index pieces,
+	 * grey to red, wide to round (69x28 to 47x47), around the key's place; they stayed under the B (the user: "the
+	 * button shows over the old buttons; leave just the B, pulsing as over the enemies") */
+	bool morph = count == 96u && ucol[3] > 0.3f && ucol[0] >= ucol[1] && fabsf(ucol[1] - ucol[2]) < 0.03f &&
+		((g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target && cx >= g_key_seen.x0 - 50.f &&
+			cx <= g_key_seen.x1 + 50.f && cy >= g_key_seen.y0 - 30.f && cy <= g_key_seen.y1 + 30.f) ||
+		 key_qte_at(s->target, lx - 40.f, ly - 20.f, hx + 40.f, hy + 20.f));
+	if (morph) {
+		if (g_qte.on && g_qte.frame == g_frame && g_qte.target == s->target)
+			return true; /* the B of this frame drawn: the pieces after it left out */
+		button = 1;
+		ring_shape = true;
+		bw = bh = 24.f; /* the size of the circle's own prompt there (42x24), on the key's middle: the B stays put */
+		if (g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target) {
+			cx = (g_key_seen.x0 + g_key_seen.x1) * 0.5f;
+			cy = (g_key_seen.y0 + g_key_seen.y1) * 0.5f;
+		}
+		lx = cx - 21.f; hx = cx + 21.f; ly = cy - 12.f; hy = cy + 12.f;
+		big = 42.f;
+	}
 	bool on_stone = g_stone.frame == g_frame && g_stone.target == s->target && cx > g_stone.x0 && cx < g_stone.x1 &&
 		cy > g_stone.y0 && cy < g_stone.y1 && bw < (g_stone.x1 - g_stone.x0) * 1.1f;
 	if (big < ((on_stone && !g_stone.gow2) || tapped ? 10.f : 30.f) || big > 160.f || (!tapped && (bw > bh * 1.9f || bh > bw * 1.9f)))
@@ -2959,6 +2979,10 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 	if (g_qte.on && g_qte.frame == g_frame && g_qte.target == s->target && cx >= g_qte.x0 - 8.f &&
 		cx <= g_qte.x1 + 8.f && cy >= g_qte.y0 - 8.f && cy <= g_qte.y1 + 8.f)
 		return true; /* a layer under or over the prompt drawn */
+	/* (a key's B drawn this frame: the circle's layers and the key's pieces near it left out) */
+	if (g_key_qte.frame == g_frame && g_key_qte.target == s->target && cx >= g_key_qte.x0 - 40.f && cx <= g_key_qte.x1 + 40.f &&
+		cy >= g_key_qte.y0 - 25.f && cy <= g_key_qte.y1 + 25.f && (count >= 96u || button >= 0))
+		return true;
 	if (button < 0 || button > 3 || ucol[3] < 0.05f || (button == 1) != ring_shape)
 		return false;
 	/* God of War's prompts lie on the stone disc (but the red ring of a button to press again and again): the blue and
