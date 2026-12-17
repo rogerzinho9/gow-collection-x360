@@ -15,7 +15,7 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 | | Playable (estimate) | Status |
 |---|---|---|
 | **God of War** | **Playable to the end** | Collection menu, menus, cutscenes and gameplay work; played through on a real Xbox 360, from the ship through Athens, the Desert of Lost Souls, Pandora's Temple and Hades back to Athens and the end (16 December 2026); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates |
-| **God of War II** | **~50%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes to the Steeds of Time |
+| **God of War II** | **~65%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time and the Island of Lakhesis to the Barbarian King's return (17 December 2026) |
 
 For God of War II, the percentage estimates how much of the game works end to end, not how much of the code is done:
 
@@ -25,7 +25,7 @@ For God of War II, the percentage estimates how much of the game works end to en
 | Game menus (title, pause, options, power-up) | ✅ | ✅ (less tested) |
 | Cutscenes (Bink videos) with correct colours | ✅ | ✅ |
 | Smooth cutscenes (videos converted to MPEG-1, `movies_x360/`) | ✅ | ✅ |
-| Gameplay | ✅ played from the ship to the end | ✅ tested from Rhodes to the Steeds of Time |
+| Gameplay | ✅ played from the ship to the end | ✅ tested from Rhodes to the Barbarian King's return |
 | Audio (music, voices, effects) | ✅ | ✅ |
 | Language: English, Brazilian Portuguese or Spanish (chosen on a start-up screen) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
