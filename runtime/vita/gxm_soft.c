@@ -2403,6 +2403,7 @@ static struct {
 	GxmGpuDraw st;
 } g_key, g_key_seen; /* g_key_seen: the last key taken, at g_key_seen_frame */
 static uint32_t g_key_seen_frame;
+static uint32_t g_hint_dump_frame; /* GoW II's "L1 + R1" hint: its pieces said in the log this frame and the next */
 
 /* a quick time event's B drawn on a key's place (GoW II's gates: the R1 key, then the circle to press again and again
  * on it): the key and the white disc under it are left out while it shows, the B alone pulsing (the user: "leave just
@@ -2531,6 +2532,24 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	const float *mp, const float ucol[4])
 {
 	GxmSoftState *s = d->s;
+	if (g_hint_dump_frame && g_frame - g_hint_dump_frame <= 1u && !d->vp.model && count <= 300u) {
+		bool u32d = index_type == 0x01000000u;
+		float dlx = 1e9f, dly = 1e9f, dhx = -1e9f, dhy = -1e9f, du = 0.f, dv = 0.f;
+		uint32_t ok = 0;
+		for (uint32_t i = 0; i < count; ++i) {
+			Vtx t;
+			if (!vertex(d, vp, u32d ? RD32(indices + i * 4u) : RD16(indices + i * 2u), mp, ucol, &t))
+				break;
+			++ok;
+			dlx = fminf(dlx, t.x); dhx = fmaxf(dhx, t.x); dly = fminf(dly, t.y); dhy = fmaxf(dhy, t.y);
+			du += t.u; dv += t.v;
+		}
+		if (ok == count && dly > 260.f && dlx < 360.f)
+			xsdk_log_write("vita: GXM: hint piece (frame %u): %u indices %.0fx%.0f at %.0f,%.0f, texture %ux%u, uv %.3f %.3f, colour "
+				"%.2f %.2f %.2f %.2f", (unsigned)(g_frame - g_hint_dump_frame), (unsigned)count, dhx - dlx, dhy - dly, dlx, dly,
+				(unsigned)(s->textures[0][2] & 0xFFFFu), (unsigned)(s->textures[0][2] >> 16), du / (float)count, dv / (float)count,
+				ucol[0], ucol[1], ucol[2], ucol[3]);
+	}
 	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || count == 51u || (count == 81u && g_key.held) ||
 		(count == 6u && (g_key.held || g_frame - g_key_seen_frame < 60u)))) {
 		if (g_key.held)
@@ -2569,7 +2588,16 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	}
 	bool key_glyph = glyph_key >= 0 || glyph_digit;
 	float near = key_glyph ? 8.f : 3.f;
-	if (count == 6u && !g_key.held && tw >= 128u && g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target &&
+	float mu = su / (float)count, mv = sv / (float)count;
+	bool rage_l = count == 6u && tw >= 128u && mu >= 0.895f && mv >= 0.905f && mu <= 0.94f && mv <= 0.955f;
+	if (rage_l) { /* diagnostics: the hint's pieces, two frames, to draw it as LB + RB later */
+		static unsigned dumps;
+		if (dumps < 3u && g_hint_dump_frame + 30u < g_frame) {
+			++dumps;
+			g_hint_dump_frame = g_frame;
+		}
+	}
+	if (count == 6u && !rage_l && !g_key.held && tw >= 128u && g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target &&
 		lx >= g_key_seen.x0 - near && hx <= g_key_seen.x1 + near && ly >= g_key_seen.y0 - near &&
 		hy <= g_key_seen.y1 + (g_key_seen.big ? 8.f : 3.f) + (key_glyph ? 5.f : 0.f)) {
 		g_key = g_key_seen;
@@ -2642,7 +2670,10 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 		if (said++ < 6u)
 			xsdk_log_write("vita: GXM: a key's box lit (%.2f) %.0fx%.0f at %.0f,%.0f: kept as the key", ucol[0], w, h, lx, ly);
 	}
-	if (tw == 4u && th == 4u && grey && (ucol[0] < 0.2f || lit) && w > 0.f && ((count == 69u && w < 100.f && h < 48.f) || tap)) {
+	/* (17 December, the console: GoW II's "L1 + R1" hint presses its keys, their boxes squashed to 55x8 with the
+	 * letters above: taken for keys without a label and left out, the letters then read as the door's RB key's
+	 * ("LT" and "L1" in turns, the user's video). A key's box is 10 pixels high at least) */
+	if (tw == 4u && th == 4u && grey && (ucol[0] < 0.2f || lit) && w > 0.f && ((count == 69u && w < 100.f && h < 48.f && h >= 10.f) || tap)) {
 		g_key.held = true;
 		g_key.big = !tap && (w >= 48.f || h >= 24.f);
 		g_key.tap = tap;
@@ -2866,10 +2897,12 @@ static void safe_area(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t ind
 	/* (17 December) the user: "when I upgrade a weapon or a magic, the menu's texts and icons distort and move": an
 	 * upgrade's flash or flying pieces touching the left edge counted as the start screen's prompts, and the menu's
 	 * lower-left pieces moved, some and not others. Now only a piece of a prompt's size marks the edge (a button's
-	 * disc or a word: under 12% of the width, 8% of the height) */
+	 * disc or a word: under 15% of the width, 12% of the height). (The first try, 12% and 8%, left out GoW II's
+	 * "L1 + R1" hint, its pieces 73x33 and 78x35 on the edge: some of it moved and some not, its letters off their
+	 * boxes, and the L was read as another key's label: "LT" and the PlayStation's "L1" in turns, the user's video) */
 	static uint32_t edge_at;
 	static bool edge_seen;
-	if (lx < W * 0.05f && hx - lx < W * 0.12f && hy - ly < H * 0.08f) {
+	if (lx < W * 0.05f && hx - lx < W * 0.15f && hy - ly < H * 0.12f) {
 		edge_at = g_vgen;
 		edge_seen = true;
 	} else if (lx < W * 0.05f) {
@@ -3014,7 +3047,9 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 	 * out past 160 pixels and the long flashes stayed. Now every flat piece on the prompt's place is left out, in its
 	 * frame and the 3 after (in those the first red ring becomes the B, its size kept), and on a key's B's place as
 	 * long as that B shows */
-	bool ring_now = button == 1 && ring_shape && ucol[3] >= 0.05f;
+	/* (the console, the next day: a mid-screen QTE's X, 36 indices, was itself taken for a layer of the old circle
+	 * in the 3 frames after its own: shown a frame in four, blinking. Any button's prompt shape is a prompt) */
+	bool ring_now = button >= 0 && button <= 3 && (button == 1) == ring_shape && ucol[3] >= 0.05f;
 	bool on_qte = g_qte.on && g_qte.target == s->target && g_frame - g_qte.frame <= 3u && cx >= g_qte.x0 - 8.f &&
 		cx <= g_qte.x1 + 8.f && cy >= g_qte.y0 - 8.f && cy <= g_qte.y1 + 8.f && big < 320.f;
 	if (on_qte && (g_qte.frame == g_frame || !ring_now))
