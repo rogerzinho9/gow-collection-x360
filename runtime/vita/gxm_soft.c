@@ -2404,14 +2404,25 @@ static struct {
 } g_key, g_key_seen; /* g_key_seen: the last key taken, at g_key_seen_frame */
 static uint32_t g_key_seen_frame;
 
+/* a quick time event's B drawn on a key's place (GoW II's gates: the R1 key, then the circle to press again and again
+ * on it): the key and the white disc under it are left out while it shows, the B alone pulsing (the user: "leave just
+ * the B pulsing instead of over the PlayStation's icons") */
+static struct { float x0, y0, x1, y1; uint32_t frame, target; } g_key_qte;
+static bool key_qte_at(uint32_t target, float x0, float y0, float x1, float y1)
+{
+	return g_key_qte.frame && g_frame - g_key_qte.frame <= 3u && g_key_qte.target == target && x0 < g_key_qte.x1 + 12.f &&
+		x1 > g_key_qte.x0 - 12.f && y0 < g_key_qte.y1 + 12.f && y1 > g_key_qte.y0 - 12.f;
+}
+
 static int key_of_uv(float u, float v)
 {
-	static const float rect[6][5] = {
+	static const float rect[7][5] = {
 		{0.07f, 0.76f, 0.15f, 0.86f, 0}, {0.25f, 0.92f, 0.33f, 1.00f, 0}, /* L */
 		{0.24f, 0.22f, 0.34f, 0.32f, 1}, {0.37f, 0.68f, 0.46f, 0.77f, 1}, /* R */
 		{0.49f, 0.68f, 0.57f, 0.77f, 1}, {0.34f, 0.92f, 0.42f, 1.00f, 0}, /* the font's other R and L */
+		{0.895f, 0.905f, 0.94f, 0.955f, 0}, /* GoW II's "L1 + R1" (the rage), its L: the console's log, uv 0.916 0.928 */
 	};
-	for (int k = 0; k < 6; ++k)
+	for (int k = 0; k < 7; ++k)
 		if (u >= rect[k][0] && v >= rect[k][1] && u <= rect[k][2] && v <= rect[k][3])
 			return (int)rect[k][4];
 	return -1;
@@ -2456,6 +2467,8 @@ static void key_emit(GxmSoftState *s, const char *why)
 			g_key.letter < 0 ? "" : chest || name || g_key.digit == 2 ? "T" : "B", chest ? " (GoW II's chest key)" : why);
 	if (g_key.letter < 0 || g_key.target != s->target)
 		return;
+	if (key_qte_at(s->target, g_key.x0, g_key.y0, g_key.x1, g_key.y1))
+		return; /* the B pressed on it shows alone */
 	if (name) {
 		/* the chests', doors' and altars' key in God of War: the name alone (the user: "leave just the name RT instead of
 		 * the icon"), box and letters in one image. The game's own letters, each over its shadow over the box, came out
@@ -2563,7 +2576,9 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 			/* not a key's label: the box is lost, the text drawn */
 			static unsigned said;
 			if (said++ < 8u)
-				xsdk_log_write("vita: GXM: a key with a label at uv %.3f, %.3f not known (left as drawn)", u, v);
+				xsdk_log_write("vita: GXM: a key with a label at uv %.3f, %.3f not known (left as drawn): key %.0fx%.0f at "
+					"%.0f,%.0f, texture %ux%u", u, v, g_key.x1 - g_key.x0, g_key.y1 - g_key.y0, g_key.x0, g_key.y0,
+					(unsigned)tw, (unsigned)th);
 			g_key.held = false;
 			return false;
 		}
@@ -2981,7 +2996,16 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 	}
 	r *= 1.f - 0.18f * press;
 	cy += r * 0.12f * press;
-	gxm_gpu_icon(cx, cy, r, r, 0, button, ucol[3] * 0.6f, 0.f, &st);
+	/* on a key's place (a gate's R1, the circle pressed on it): opaque, and the key left out (key_qte_at) */
+	bool on_key = g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target && cx >= g_key_seen.x0 - 12.f &&
+		cx <= g_key_seen.x1 + 12.f && cy >= g_key_seen.y0 - 12.f && cy <= g_key_seen.y1 + 12.f;
+	if (on_key || key_qte_at(s->target, lx, ly, hx, hy)) {
+		g_key_qte.x0 = lx; g_key_qte.y0 = ly; g_key_qte.x1 = hx; g_key_qte.y1 = hy;
+		g_key_qte.frame = g_frame;
+		g_key_qte.target = s->target;
+		on_key = true;
+	}
+	gxm_gpu_icon(cx, cy, r, r, 0, button, on_key ? fminf(ucol[3] * 1.2f, 1.f) : ucol[3] * 0.6f, 0.f, &st);
 	static unsigned said;
 	if (said++ < 6u)
 		xsdk_log_write("vita: GXM: quick time event's prompt %.0fx%.0f at %.0f,%.0f (%u indices) as %c, seen through",
@@ -3170,6 +3194,8 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 		g_stone.frame = g_frame;
 		g_stone.target = s->target;
 		g_stone.gow2 = true;
+		if (key_qte_at(s->target, lx, ly, hx, hy))
+			return true; /* (under the B on a key's place: the B alone) */
 		return false;
 	}
 #endif
