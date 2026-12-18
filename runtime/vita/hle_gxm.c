@@ -411,9 +411,9 @@ static void h_ok(Cpu *c) { RET(GXM_OK); }
  * gxm_soft.c at a time: a scene drawn the old way waits for the queue first.
  * On the console, on 5, the draw path took about twice as long (21.6 -> 46.6 ms a frame in God of War II's 600-800 mesh
  * scenes, 19.8 -> 16.2 fps): that core's other thread is the particles'. 3 (Render's own core) and 1 (the main thread's)
- * share theirs too, so which gains depends on the scene. Both games start on the one their console logs of 2026-12-14
- * found quicker, 3 in God of War (36 ms a frame, 42 on Render) and 1 in God of War II (39 to 44, 52 to 54 on Render),
- * with nothing lost in light scenes; dq_tune tries the others where the game runs under 30 fps and keeps what is
+ * share theirs too, so which gains depends on the scene. Both games start on 3: God of War's console log of 2026-12-14
+ * found it quicker (36 ms a frame, 42 on Render), and God of War II's of 2026-12-17, the first timed by the frame's
+ * work, in 9 of 11 trials against 1 (3 to 16% less; one scene was 30% slower on it). dq_tune tries the others where the game runs under 30 fps and keeps what is
  * quicker. draw_thread.txt beside the XEX fixes it: 1, 3 or 5 in it is the hardware thread to use, 0
  * leaves the draws on Render. */
 typedef struct {
@@ -584,7 +584,7 @@ static void dq_start(void)
 	g_dq_hw = 3u;
 	FILE *f = fopen("draw_thread.txt", "rb");
 	if (!f) {
-		unsigned at = !strcmp(gow_vita_program(), "gow2") ? 2u : 1u;
+		unsigned at = 1u; /* hardware thread 3 */
 		if (!dq_make()) /* (said) */
 			return;
 		g_dq_auto = true;
