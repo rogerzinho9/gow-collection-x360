@@ -1882,6 +1882,383 @@ void gow_vita_dump_threads(const char *why)
 	gow_hle_dump_mutexes();
 }
 
+/* ---- the particles, native (tools/recomp_hooks.py particle_hooks) ----
+ * gow1_81118b58 and gow2_8114ebb4 (the same instructions) make one particle of a system: its random values, its place
+ * and colours at its age, then its sprite. God of War II's console log of 17 December has the Particle Thread busy 16
+ * to 28 ms in the scenes under 27 fps, with the main thread waiting for it. Two parts went through memory for each
+ * number, which on Xenon waits for every store to be read back:
+ *
+ * gow_particle_random, the random values: for each of 8 slots used (descriptor +0x30), value = base + state * range,
+ * four lanes, and the state steps, x = (x * 65536 * 75 mod 65537) / 65536 a lane; then for each of 8 more (+0x40) only
+ * the last lane is kept. Here in floats all along: x * 65536 is an integer up to 65536, times 75 under 2^24, so every
+ * step is exact.
+ * gow_particle_eval, the values at the particle's age: for each of 8 slots a function by its kind, the common ones
+ * here (constant, speed, speed and acceleration, with the previous frame's too, product). It stops at another kind,
+ * which the game's code does, and goes on after it.
+ *
+ * Each call's first 2000 are checked against the same arithmetic a float at a time; a difference leaves them to the
+ * original. */
+static uint32_t g_part_checks[2], g_part_bad;
+
+static float part_f(uint32_t a)
+{
+	uint32_t b = RD32(a);
+	float f;
+	memcpy(&f, &b, 4);
+	return f;
+}
+static bool part_same(uint32_t a, float want)
+{
+	float got = part_f(a);
+	return got == want || (got != got && want != want) || (__builtin_fabsf(got) < 1.2e-38f && __builtin_fabsf(want) < 1.2e-38f);
+}
+static void part_checked(int which, uint32_t bad)
+{
+	static const char *const name[2] = {"random values", "motion"};
+	if (bad) {
+		__atomic_store_n(&g_part_bad, 1u, __ATOMIC_RELAXED);
+		xsdk_log_write("gow: particles' %s check: %u values differ: the original from now on", name[which], (unsigned)bad);
+	} else if (__atomic_add_fetch(&g_part_checks[which], 1u, __ATOMIC_RELAXED) == 2000u) {
+		xsdk_log_write("gow: particles' %s check: 2000 calls alike: native from now on", name[which]);
+	}
+}
+
+/* the arithmetic of the original, a float at a time. regs: the register file's floats (64 of 4), copied from regs_at */
+#define PART_REGS 64u
+void gow_particle_random_ref(float (*regs)[4], float state[4], uint32_t desc)
+{
+	uint32_t p = 1;
+	for (uint32_t i = 0; i < 16u; ++i) {
+		int32_t d = (int16_t)RD16(desc + 0x30u + 2u * i);
+		if (d < 0)
+			continue;
+		float v[4];
+		for (int k = 0; k < 4; ++k) {
+			v[k] = regs[p][k] + state[k] * regs[p + 1u][k];
+			int32_t n = (int32_t)(0.5f + state[k] * 65536.0f) * 75;
+			state[k] = (float)(n % 65537) * (1.0f / 65536.0f);
+		}
+		if (i < 8u)
+			memcpy(regs[d], v, sizeof v);
+		else
+			regs[d][3] = v[3];
+		p += 2u;
+	}
+}
+uint32_t gow_particle_eval_ref(float out[][4], uint32_t desc, uint32_t regs, uint32_t i, uint32_t end, const float t[4])
+{
+	uint32_t n = 0;
+	for (; i < end; ++i) {
+		int32_t kind = (int16_t)RD16(desc + 0x70u + 2u * i);
+		if (kind < 0)
+			continue;
+		uint32_t src = regs + 16u * (uint32_t)(int32_t)(int16_t)RD16(desc + 0x80u + 2u * i);
+		for (uint32_t k = 0; k < 4u; ++k) {
+			float a = part_f(src + 4u * k), b = part_f(src + 16u + 4u * k), c = part_f(src + 32u + 4u * k),
+				d = part_f(src + 48u + 4u * k);
+			switch (kind) {
+			case 0: out[n][k] = a; break;
+			case 1: out[n][k] = (a - b) * t[2]; out[n + 1u][k] = a; break;
+			case 2: case 3: out[n][k] = a + b * t[0]; break;
+			case 4: case 5: out[n][k] = (a + b * t[0]) + c * t[1]; break;
+			case 11: out[n][k] = a + b * t[2]; out[n + 1u][k] = a + b * t[0]; break;
+			case 12: out[n][k] = (a + b * t[2]) + c * t[3]; out[n + 1u][k] = (a + b * t[0]) + c * t[1]; break;
+			case 16: out[n][k] = a * b; break;
+			case 17: out[n][k] = a * (b + c * t[0]); break;
+			case 18: out[n][k] = a * ((b + c * t[0]) + d * t[1]); break;
+			default: break;
+			}
+		}
+		n += kind == 1 || kind == 11 || kind == 12 ? 2u : kind <= 5 || (kind >= 16 && kind <= 18) ? 1u : 0u;
+	}
+	return n;
+}
+
+#if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
+static const __vector unsigned char k_part_swap = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+static const __vector float k_part_negz = {-0.f, -0.f, -0.f, -0.f};
+/* 16 bytes at a guest address of any word alignment (the game's stack isn't 16-byte aligned there) */
+static inline __vector float part_ld(uint32_t a)
+{
+	const unsigned char *p = (const unsigned char *)G(a);
+	__vector unsigned char v = vec_perm(vec_ld(0, p), vec_ld(15, p), vec_lvsl(0, p));
+	return (__vector float)vec_perm(v, v, k_part_swap);
+}
+static inline __vector unsigned int part_turn(uint32_t a, __vector float v)
+{
+	__vector unsigned char s = vec_perm((__vector unsigned char)v, (__vector unsigned char)v, k_part_swap);
+	return (__vector unsigned int)vec_perm(s, s, vec_lvsr(0, (const unsigned char *)G(a)));
+}
+static inline void part_st(uint32_t a, __vector float v)
+{
+	__vector unsigned int s = part_turn(a, v);
+	unsigned int *p = (unsigned int *)G(a);
+	vec_ste(s, 0, p);
+	vec_ste(s, 4, p);
+	vec_ste(s, 8, p);
+	vec_ste(s, 12, p);
+}
+/* a block of guest memory that can be used through one pointer each 16 bytes: no 16 MiB slice's edge in it */
+static inline bool part_ok(uint32_t a, uint32_t size)
+{
+	return !(a & 3u) && (a & 0xffffffu) >= 16u && (a & 0xffffffu) + size <= 0xfffff0u;
+}
+#endif
+
+int gow_particle_random(uint32_t regs, uint32_t params, uint32_t state, uint32_t desc)
+{
+#if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
+	if (g_part_bad || params != regs + 16u || !part_ok(regs, 16u * PART_REGS) || !part_ok(state, 16u))
+		return 0;
+	const __vector float c65536 = {65536.f, 65536.f, 65536.f, 65536.f}, half = {.5f, .5f, .5f, .5f};
+	const __vector float c75 = {75.f, 75.f, 75.f, 75.f}, c65537 = {65537.f, 65537.f, 65537.f, 65537.f};
+	const __vector float inv = {1.f / 65537.f, 1.f / 65537.f, 1.f / 65537.f, 1.f / 65537.f};
+	const __vector float down = {1.f / 65536.f, 1.f / 65536.f, 1.f / 65536.f, 1.f / 65536.f};
+	const __vector float zero = (__vector float)vec_splat_u32(0);
+	__vector float x = part_ld(state);
+	__vector float n = vec_trunc(vec_madd(x, c65536, half));
+	if (!vec_all_le(vec_abs(n), c65536)) /* (a first state out of 0 to 1: the original) */
+		return 0;
+	int32_t d[16];
+	uint32_t used = 0;
+	for (uint32_t i = 0; i < 16u; ++i) {
+		d[i] = (int16_t)RD16(desc + 0x30u + 2u * i);
+		if (d[i] >= (int32_t)PART_REGS)
+			return 0;
+		used += d[i] >= 0;
+	}
+	if (!used)
+		return 1;
+	bool check = __atomic_load_n(&g_part_checks[0], __ATOMIC_RELAXED) < 2000u;
+	if (check && !gow_guest_range_valid(regs, 16u * PART_REGS))
+		return 0;
+	float want[PART_REGS][4], ws[4];
+	if (check) {
+		for (uint32_t k = 0; k < 4u * PART_REGS; ++k)
+			want[k / 4u][k % 4u] = part_f(regs + 4u * k);
+		for (uint32_t k = 0; k < 4u; ++k)
+			ws[k] = part_f(state + 4u * k);
+		gow_particle_random_ref(want, ws, desc);
+	}
+	uint32_t p = params;
+	for (uint32_t i = 0; i < 16u; ++i) {
+		if (d[i] < 0)
+			continue;
+		__vector float v = vec_add(part_ld(p), vec_madd(x, part_ld(p + 16u), k_part_negz));
+		uint32_t to = regs + 16u * (uint32_t)d[i];
+		if (i < 8u)
+			part_st(to, v);
+		else
+			vec_ste(part_turn(to, v), 12, (unsigned int *)G(to));
+		p += 32u;
+		__vector float m = vec_madd(n, c75, k_part_negz);
+		n = vec_add(vec_nmsub(vec_trunc(vec_madd(m, inv, k_part_negz)), c65537, m), zero);
+		x = vec_madd(n, down, zero);
+	}
+	part_st(state, x);
+	if (check) {
+		uint32_t bad = 0;
+		for (uint32_t k = 0; k < 4u * PART_REGS; ++k)
+			if (!part_same(regs + 4u * k, want[k / 4u][k % 4u])) {
+				uint32_t b;
+				memcpy(&b, &want[k / 4u][k % 4u], 4);
+				if (!bad++)
+					xsdk_log_write("gow: particles' random values check: word %u: %08X, the original %08X", (unsigned)k,
+						(unsigned)RD32(regs + 4u * k), (unsigned)b);
+				WR32(regs + 4u * k, b);
+			}
+		for (uint32_t k = 0; k < 4u; ++k)
+			if (!part_same(state + 4u * k, ws[k])) {
+				uint32_t b;
+				memcpy(&b, &ws[k], 4);
+				++bad;
+				WR32(state + 4u * k, b);
+			}
+		part_checked(0, bad);
+	}
+	return 1;
+#else
+	float r[PART_REGS][4], x[4]; /* (the PC tests: the reference, through the same hook) */
+	(void)params;
+	for (uint32_t k = 0; k < 4u * PART_REGS; ++k)
+		r[k / 4u][k % 4u] = part_f(regs + 4u * k);
+	for (uint32_t k = 0; k < 4u; ++k)
+		x[k] = part_f(state + 4u * k);
+	gow_particle_random_ref(r, x, desc);
+	for (uint32_t k = 0; k < 4u * (PART_REGS + 1u); ++k) {
+		uint32_t b;
+		memcpy(&b, k < 4u * PART_REGS ? &r[k / 4u][k % 4u] : &x[k % 4u], 4);
+		WR32(k < 4u * PART_REGS ? regs + 4u * k : state + 4u * (k % 4u), b);
+	}
+	return 1;
+#endif
+}
+
+/* from slot i: the next slot to do (8: all done), and the outputs written << 8. t: the age, half its square, and both
+ * for the previous frame */
+uint32_t gow_particle_eval(uint32_t slots, uint32_t regs, uint32_t out, uint32_t i, float t0, float t1, float t2, float t3)
+{
+#if defined(__ALTIVEC__) && (defined(__PPC__) || defined(__powerpc__))
+	uint32_t first = i, n = 0;
+	if (g_part_bad || i >= 8u || !part_ok(regs, 16u * (PART_REGS + 3u)) || !part_ok(out, 16u * 16u))
+		return i;
+	const uint32_t desc = slots - 2u * i; /* (slots: the descriptor + 2 a slot, as the loop steps it) */
+	/* (bit k: kind k is done here; 6, 7, 9, 10, 13 and 14 give nothing) */
+	const uint32_t known = 1u << 0 | 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4 | 1u << 5 | 1u << 6 | 1u << 7 | 1u << 9 | 1u << 10 |
+		1u << 11 | 1u << 12 | 1u << 13 | 1u << 14 | 1u << 16 | 1u << 17 | 1u << 18;
+	int32_t kind[8], from[8];
+	uint32_t end = 8u;
+	for (uint32_t s = i; s < 8u; ++s) {
+		kind[s] = (int16_t)RD16(desc + 0x70u + 2u * s);
+		if (kind[s] < 0)
+			continue;
+		from[s] = (int16_t)RD16(desc + 0x80u + 2u * s);
+		if (kind[s] > 18 || !(known >> kind[s] & 1u) || from[s] < 0 || from[s] >= (int32_t)PART_REGS) {
+			end = s;
+			break;
+		}
+	}
+	if (end == i)
+		return i;
+	union { __vector float v; float f[4]; } T = {.f = {t0, t1, t2, t3}};
+	const __vector float a0 = vec_splat(T.v, 0), h0 = vec_splat(T.v, 1), a1 = vec_splat(T.v, 2), h1 = vec_splat(T.v, 3);
+#define PMUL(x, y) vec_madd(x, y, k_part_negz)
+	for (; i < end; ++i) {
+		if (kind[i] < 0)
+			continue;
+		uint32_t src = regs + 16u * (uint32_t)from[i], to = out + 16u * n;
+		__vector float a, b, c;
+		switch (kind[i]) {
+		case 0:
+			part_st(to, part_ld(src));
+			n += 1u;
+			break;
+		case 1:
+			a = part_ld(src);
+			part_st(to, PMUL(vec_sub(a, part_ld(src + 16u)), a1));
+			part_st(to + 16u, a);
+			n += 2u;
+			break;
+		case 2:
+		case 3:
+			part_st(to, vec_add(part_ld(src), PMUL(part_ld(src + 16u), a0)));
+			n += 1u;
+			break;
+		case 4:
+		case 5:
+			part_st(to, vec_add(vec_add(part_ld(src), PMUL(part_ld(src + 16u), a0)), PMUL(part_ld(src + 32u), h0)));
+			n += 1u;
+			break;
+		case 11:
+			a = part_ld(src), b = part_ld(src + 16u);
+			part_st(to, vec_add(a, PMUL(b, a1)));
+			part_st(to + 16u, vec_add(a, PMUL(b, a0)));
+			n += 2u;
+			break;
+		case 12:
+			a = part_ld(src), b = part_ld(src + 16u), c = part_ld(src + 32u);
+			part_st(to, vec_add(vec_add(a, PMUL(b, a1)), PMUL(c, h1)));
+			part_st(to + 16u, vec_add(vec_add(a, PMUL(b, a0)), PMUL(c, h0)));
+			n += 2u;
+			break;
+		case 16:
+			part_st(to, PMUL(part_ld(src), part_ld(src + 16u)));
+			n += 1u;
+			break;
+		case 17:
+			part_st(to, PMUL(part_ld(src), vec_add(part_ld(src + 16u), PMUL(part_ld(src + 32u), a0))));
+			n += 1u;
+			break;
+		case 18:
+			b = vec_add(vec_add(part_ld(src + 16u), PMUL(part_ld(src + 32u), a0)), PMUL(part_ld(src + 48u), h0));
+			part_st(to, PMUL(part_ld(src), b));
+			n += 1u;
+			break;
+		default:
+			break;
+		}
+	}
+#undef PMUL
+	if (__atomic_load_n(&g_part_checks[1], __ATOMIC_RELAXED) < 2000u) {
+		float want[16][4];
+		uint32_t bad = gow_particle_eval_ref(want, desc, regs, first, end, T.f) != n;
+		for (uint32_t k = 0; k < 4u * n; ++k)
+			if (!part_same(out + 4u * k, want[k / 4u][k % 4u])) {
+				uint32_t b;
+				memcpy(&b, &want[k / 4u][k % 4u], 4);
+				if (!bad++)
+					xsdk_log_write("gow: particles' motion check: word %u: %08X, the original %08X", (unsigned)k,
+						(unsigned)RD32(out + 4u * k), (unsigned)b);
+				WR32(out + 4u * k, b);
+			}
+		part_checked(1, bad);
+	}
+	return i | n << 8;
+#else
+	const float t[4] = {t0, t1, t2, t3};
+	const uint32_t desc = slots - 2u * i;
+	uint32_t end = i, n;
+	float o[17][4];
+	for (; end < 8u; ++end) {
+		int32_t kind = (int16_t)RD16(desc + 0x70u + 2u * end);
+		if (kind == 8 || kind == 15 || kind > 18)
+			break;
+	}
+	n = gow_particle_eval_ref(o, desc, regs, i, end, t);
+	for (uint32_t k = 0; k < 4u * n; ++k) {
+		uint32_t b;
+		memcpy(&b, &o[k / 4u][k % 4u], 4);
+		WR32(out + 4u * k, b);
+	}
+	return end | n << 8;
+#endif
+}
+
+/* ---- the C library's sine and cosine (fn_82025498: sin(x + q * 90 degrees)), native ----
+ * Every sprite turned asks for both, and so does the games' other code. The original takes the angle apart in halves
+ * of its bits, in memory. The same operations here in the same order, so the same results to the last bit (every float
+ * up to 2607.5, sine and cosine, compared with the recompiled original on the PC); others are left to it. */
+float gow_sin_quarter(float x, uint32_t q)
+{
+	double s = (double)(x * 0x1.45f3060000000p-1f);
+	double a = __builtin_fabs(s + (s >= 0.0 ? 0.5 : -0.5));
+	a = (double)(float)a; /* (the sum is a float's) */
+	volatile const double big = 4503599627370496.0;
+	double b = big, r = (a + b) - b;
+	if (r > a)
+		r -= 1.0;
+	float y = x;
+	if (r != 0.0) {
+		float n = (float)(s >= 0.0 ? r : -r) * 0.000061035156250f; /* (2^-14) */
+		y = y - n * 0x1.9200000000000p+14f;
+		y = y - n * 0x1.fb40000000000p+2f;
+		y = y - n * 0x1.4440000000000p-10f;
+		y = y - n * 0x1.6800000000000p-25f;
+		y = y - n * 0x1.8460000000000p-34f;
+		q += (uint32_t)(s >= 0.0 ? (int32_t)r : -(int32_t)r);
+	}
+	if (-0.000244140625f < y && y < 0.000244140625f) {
+		if (q & 1u)
+			y = 1.0f;
+	} else {
+		float z = y * y;
+		if (q & 1u)
+			y = 1.0f + z * ((-0x1.6493260000000p-10f * z + 0x1.55406c0000000p-5f) * z + -0x1.ffffbe0000000p-2f);
+		else
+			y = y + (z * y) * ((-0x1.9918dc0000000p-13f * z + 0x1.1106840000000p-7f) * z + -0x1.5555420000000p-3f);
+	}
+	return q & 2u ? -y : y;
+}
+int gow_sin(Cpu *c)
+{
+	enum { S0 = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ };
+	float x = c->vfp.f[S0];
+	if (!(x > -2607.5f && x < 2607.5f) || x == 0.0f)
+		return 0;
+	c->vfp.f[S0] = gow_sin_quarter(x, c->r[0]);
+	return 1;
+}
+
 /* ---- the shadow builders' vertex transform loops, native (tools/recomp_hooks.py loop_hooks) ----
  * Each iteration: v = the 4 floats at r1; q = c0 * v.x, then q += c1 * v.y, c2 * v.z, c3 * v.w (NEON vmul / vmla:
  * each product rounded, then each sum; denormals flushed); q stored at the stack slot stk and copied to lr; r1 and lr

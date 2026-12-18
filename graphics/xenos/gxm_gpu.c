@@ -1470,7 +1470,9 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 	g_free[0].size = g_pool_bytes;
 	g_free_n = 1;
 	for (int c = 0; c < 2; ++c) {
-		XsdkSampler s = {.mag_filter = XSDK_FILTER_LINEAR, .min_filter = XSDK_FILTER_LINEAR,
+		/* anisotropic, 4 at most: floors and walls seen from the side stay sharp. The GPU has the time for it (the
+		 * console's logs never have the CPU waiting for it) */
+		XsdkSampler s = {.mag_filter = XSDK_FILTER_LINEAR, .min_filter = XSDK_FILTER_LINEAR, .max_anisotropy = 4u,
 			.mip_filter = XSDK_FILTER_LINEAR, .address_u = c ? XSDK_ADDRESS_CLAMP : XSDK_ADDRESS_WRAP,
 			.address_v = c ? XSDK_ADDRESS_CLAMP : XSDK_ADDRESS_WRAP};
 		xsdk_texture_sampler_state(&g_sampler[c], &s);

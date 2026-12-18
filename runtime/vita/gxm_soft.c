@@ -3019,26 +3019,33 @@ static bool replace_qte(GxmSoftState *s, uint32_t count, float lx, float ly, flo
 	 * right, an upgrade's while its button is held: 90 indices at most), which had a B drawn over them */
 	int button = qte_colour(ucol);
 	bool ring_shape = count >= 100u, tapped = button == 1 && count == 288u;
-	/* GoW II's key to press again and again (a gate, a power): the R1 key turns into the red circle in 96-index pieces,
-	 * grey to red, wide to round (69x28 to 47x47), around the key's place; they stayed under the B (the user: "the
-	 * button shows over the old buttons; leave just the B, pulsing as over the enemies") */
-	bool morph = count == 96u && ucol[3] > 0.3f && ucol[0] >= ucol[1] && fabsf(ucol[1] - ucol[2]) < 0.03f &&
-		((g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target && cx >= g_key_seen.x0 - 50.f &&
-			cx <= g_key_seen.x1 + 50.f && cy >= g_key_seen.y0 - 30.f && cy <= g_key_seen.y1 + 30.f) ||
-		 key_qte_at(s->target, lx - 40.f, ly - 20.f, hx + 40.f, hy + 20.f));
-	if (morph) {
-		if (g_qte.on && g_qte.frame == g_frame && g_qte.target == s->target)
-			return true; /* the B of this frame drawn: the pieces after it left out */
-		button = 1;
-		ring_shape = true;
-		bw = bh = 24.f; /* the size of the circle's own prompt there (42x24), on the key's middle: the B stays put */
-		if (g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target) {
-			cx = (g_key_seen.x0 + g_key_seen.x1) * 0.5f;
-			cy = (g_key_seen.y0 + g_key_seen.y1) * 0.5f;
-		}
-		lx = cx - 21.f; hx = cx + 21.f; ly = cy - 12.f; hy = cy + 12.f;
-		big = 42.f;
+	/* the analog stick to move (a gate, a door: after its key): a head of 96 indices and a stem of 57, grey to red as it
+	 * leans, with an arrow beside it or a gold one round it. On a key's place it was taken for the circle and became a
+	 * B (17 December, the user: "a door in Euryale's scenery still has a problem with the B"; the console's log has the
+	 * head going from 69x28 to 47x47, 33 pixels to the right over a stem that stays). The stick shows as the game draws
+	 * it, and a B held on that place ends */
+	static struct { float cx, cy; uint32_t frame, target; } stick;
+	if ((count == 96u || count == 57u) && ucol[3] > 0.3f && ucol[0] > 0.4f && ucol[0] < 0.66f && ucol[0] >= ucol[1] - 0.01f &&
+		fabsf(ucol[1] - ucol[2]) < 0.03f) {
+		static unsigned said;
+		if (said++ < 8u)
+			xsdk_log_write("vita: GXM: the analog stick's piece %.0fx%.0f at %.0f,%.0f (%u indices): left as drawn%s", bw, bh, lx,
+				ly, (unsigned)count, key_qte_at(s->target, lx, ly, hx, hy) ? ", the B on the key ends" : "");
+		if (key_qte_at(s->target, lx - 20.f, ly - 10.f, hx + 20.f, hy + 10.f))
+			g_key_qte.frame = 0;
+		if (g_qte.target == s->target && cx >= g_qte.x0 - 40.f && cx <= g_qte.x1 + 40.f && cy >= g_qte.y0 - 30.f &&
+			cy <= g_qte.y1 + 30.f)
+			g_qte.on = false;
+		stick.cx = cx;
+		stick.cy = cy;
+		stick.frame = g_frame;
+		stick.target = s->target;
+		return false;
 	}
+	/* (its arrow, pale green, and the gold ring of a stick to turn) */
+	if (stick.frame && g_frame - stick.frame <= 6u && stick.target == s->target && ucol[1] > 0.5f &&
+		fabsf(cx - stick.cx) < 70.f && fabsf(cy - stick.cy) < 45.f)
+		return false;
 	bool on_stone = g_stone.frame == g_frame && g_stone.target == s->target && cx > g_stone.x0 && cx < g_stone.x1 &&
 		cy > g_stone.y0 && cy < g_stone.y1 && bw < (g_stone.x1 - g_stone.x0) * 1.1f;
 	/* (17 December, the console: "the B shows over the old circle button with its old animations; leave just the B

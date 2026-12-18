@@ -12,6 +12,7 @@ The functions were found by the call chain from Bink's hot code up to the game's
 code (same instructions) at other addresses.
 usage: as a module (vfp_big_endian.py); or recomp_hooks.py <in.c> <out.c> for a test build
 """
+import hashlib
 import re
 import sys
 
@@ -62,12 +63,13 @@ HOOKS = {
     "gow1_810d7112": SKIN("gow1_810d7112", 4, "gow1_810d5f3c"),
     "gow2_8110a070": SKIN("gow2_8110a070", 5, "gow2_81107e8c"),
     "gow1_810b354e": STRIP2("gow1_810b354e", 1), "gow2_810e329c": STRIP2("gow2_810e329c", 2),
+    "fn_82025498": "if (gow_sin(c)) return;",  # (libc's sine and cosine, native: vita_runtime.c)
     "fn_820066cc": NULL_STR,  # (libc, both games)
     # the pad's output block (the DualShock's motors), which the Vita build fills and never sends: kept for the Xbox pad
     "gow1_81109230": "gow_pad_out(c->r[1], c->r[2]);",
     "gow2_8113b7a4": "gow_pad_out(c->r[1], c->r[2]);",
 }
-DECLS = "extern void gow_pad_out(uint32_t channel, uint32_t value);\nextern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\nextern int gow_strip_mode(void);\nextern void gow_strip_build(Cpu *c);\nextern void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c));\nvoid gow1_810b31ce(Cpu *c);\nvoid gow2_810e2eac(Cpu *c);\nextern int gow_bones_mode(void);\nextern void gow_bones(Cpu *c, int game, void (*constraint)(Cpu *c));\nextern void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow1_810d69ee(Cpu *c);\nvoid gow1_810d5f3c(Cpu *c);\nvoid gow2_8110897c(Cpu *c);\nvoid gow2_81107e8c(Cpu *c);\nextern int gow_skin_mode(int v);\nextern int gow_skin(Cpu *c, int v, void (*constraint)(Cpu *c));\nextern void gow_skin_verify(Cpu *c, int v, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow2_811095a8(Cpu *c);\nvoid gow1_810d761a(Cpu *c);\nvoid gow1_810d80e2(Cpu *c);\nvoid gow2_811090a0(Cpu *c);\nvoid gow1_810d7112(Cpu *c);\nvoid gow2_8110a070(Cpu *c);\nextern int gow_strip2_mode(void);\nextern int gow_strip2(Cpu *c, int game);\nextern void gow_strip2_verify(Cpu *c, int game, void (*orig)(Cpu *c));\nvoid gow1_810b354e(Cpu *c);\nvoid gow2_810e329c(Cpu *c);\n"
+DECLS = "extern int gow_sin(Cpu *c);\nextern void gow_pad_out(uint32_t channel, uint32_t value);\nextern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\nextern int gow_strip_mode(void);\nextern void gow_strip_build(Cpu *c);\nextern void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c));\nvoid gow1_810b31ce(Cpu *c);\nvoid gow2_810e2eac(Cpu *c);\nextern int gow_bones_mode(void);\nextern void gow_bones(Cpu *c, int game, void (*constraint)(Cpu *c));\nextern void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow1_810d69ee(Cpu *c);\nvoid gow1_810d5f3c(Cpu *c);\nvoid gow2_8110897c(Cpu *c);\nvoid gow2_81107e8c(Cpu *c);\nextern int gow_skin_mode(int v);\nextern int gow_skin(Cpu *c, int v, void (*constraint)(Cpu *c));\nextern void gow_skin_verify(Cpu *c, int v, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow2_811095a8(Cpu *c);\nvoid gow1_810d761a(Cpu *c);\nvoid gow1_810d80e2(Cpu *c);\nvoid gow2_811090a0(Cpu *c);\nvoid gow1_810d7112(Cpu *c);\nvoid gow2_8110a070(Cpu *c);\nextern int gow_strip2_mode(void);\nextern int gow_strip2(Cpu *c, int game);\nextern void gow_strip2_verify(Cpu *c, int game, void (*orig)(Cpu *c));\nvoid gow1_810b354e(Cpu *c);\nvoid gow2_810e329c(Cpu *c);\n"
 
 # ---- loops inside functions, native ----
 # The shadow volume builders (gow1_811b6ef4 / gow2_811e3a00 and gow1_811b7924 / gow2_811e4430, the same instructions in
@@ -118,6 +120,47 @@ def loop_hooks(text):
         text = text[:head] + XFORM_DECL + text[head:]
     return text, len(edits)
 
+
+# ---- one particle's making (gow1_81118b58 / gow2_8114ebb4, the same instructions), in part native ----
+# (runtime/vita/vita_runtime.c) At the head of its random values' two loops, gow_particle_random does both and the code
+# goes on after them; at the head of the loop over the values at the particle's age, gow_particle_eval does the slots
+# it knows and the loop goes on from there (with the next, or after the loop). Only for exactly these instructions.
+PARTICLE_OPS = "4db879219f00d3c25f911483f3b8f0bd0c8d2ac3"
+PART_DECL = ("extern int gow_particle_random(uint32_t regs, uint32_t params, uint32_t state, uint32_t desc);\n"
+             "extern uint32_t gow_particle_eval(uint32_t slots, uint32_t regs, uint32_t out, uint32_t i, float t0, "
+             "float t1, float t2, float t3);\n")
+
+
+def particle_hooks(text):
+    labels = list(LABEL.finditer(text))
+    for i, m in enumerate(labels):
+        if m.group(2) != "movs r0, #0x4b" or i < 4 or labels[i - 1].group(2) != "str.w r3, [sp, #0x444]":
+            continue
+        part = labels[i:i + 188]
+        ops = "|".join(re.sub(r"#0x8[0-9a-f]{7}", "", re.sub(r"(mov[wt] r0), #0x.*", r"\1", x.group(2))) for x in part)
+        if hashlib.sha1(ops.encode()).hexdigest() != PARTICLE_OPS:
+            continue
+        base = int(m.group(1), 16)
+        at = {int(x.group(1), 16) - base: k + i for k, x in enumerate(part)}
+        names = []
+        for off in (0x230, 0x24e, 0x23e, 0x252):  # s19, s22 (its half square), s21, s23 as last set before the loop
+            k = at[off]
+            got = re.match(r"\t(?:TR\(\w+\);\n\t)?(vf\d+|V\.f\[\d+\]) = ", text[labels[k].end():labels[k + 1].start()])
+            if not got:
+                return text, 0
+            names.append(got.group(1))
+        loop = labels[at[0x256]]
+        code = ("\t{ uint32_t pe = gow_particle_eval(gr7, gr9, gr1, gr8, %s); uint32_t pn = (pe & 255u) - gr8; gr7 += 2u * pn; "
+                "gr8 += pn; gr1 += 16u * (pe >> 8); if ((pe & 255u) == 8u) goto L_%08x; }\n" % (", ".join(names), base + 0x2a4))
+        text = text[:loop.end()] + code + text[loop.end():]
+        code = "\tif (gow_particle_random(gr9, gr11, gr2, gr3)) goto L_%08x;\n" % (base + 0x1f6)
+        text = text[:m.end()] + code + text[m.end():]
+        head = [h.start() for h in HEAD.finditer(text) if h.start() < m.start()][-1]
+        head = before_macros(text, head)
+        return text[:head] + PART_DECL + text[head:], 1
+    return text, 0
+
+
 HEAD = re.compile(r"^((?:__attribute__\(\(\w+\(\"\w+\"\)\)\) )?void (\w+)\(Cpu \*c\) \{\n)", re.M)
 
 
@@ -134,7 +177,7 @@ def apply(text):
     for m, code in reversed(hooked):
         at = before_macros(text, m.start())
         text = text[:at] + DECLS + text[at:m.end()] + "\t" + code + "\n" + text[m.end():]
-    return loop_hooks(text)[0]
+    return particle_hooks(loop_hooks(text)[0])[0]
 
 
 if __name__ == "__main__":
