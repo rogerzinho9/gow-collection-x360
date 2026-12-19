@@ -15,7 +15,7 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 | | Playable (estimate) | Status |
 |---|---|---|
 | **God of War** | **Playable to the end** | Collection menu, menus, cutscenes and gameplay work; played through on a real Xbox 360, from the ship through Athens, the Desert of Lost Souls, Pandora's Temple and Hades back to Athens and the end (16 December 2026); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates |
-| **God of War II** | **~70%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time, the Island of Lakhesis and the Barbarian King to the way back through the bog with the Golden Fleece (17 December 2026); Atlas, the Palace of the Fates and the ending haven't been reached yet |
+| **God of War II** | **~80%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time, the Island of Lakhesis, the Barbarian King, Perseus and Icarus to Atlas (19 December 2026); the Palace of the Fates and the ending haven't been reached yet |
 
 For God of War II, the percentage estimates how much of the game works end to end, not how much of the code is done:
 
@@ -25,13 +25,13 @@ For God of War II, the percentage estimates how much of the game works end to en
 | Game menus (title, pause, options, power-up) | ✅ | ✅ (less tested) |
 | Cutscenes (Bink videos) with correct colours | ✅ | ✅ |
 | Smooth cutscenes (videos converted to MPEG-1, `movies_x360/`) | ✅ | ✅ |
-| Gameplay | ✅ played from the ship to the end | ✅ tested from Rhodes to the Golden Fleece; the rest not reached yet |
+| Gameplay | ✅ played from the ship to the end | ✅ tested from Rhodes to Atlas; the rest not reached yet |
 | Audio (music, voices, effects) | ✅ | ✅ |
 | Language: English, Brazilian Portuguese or Spanish (the console's language) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
 | Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
 | Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery shows wrong textures; snow fixed, not yet checked on the console |
-| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, 30 to 60 fps: 49 fps at the median, 59 in light scenes, 41 in medium ones, 28 in the heaviest; 60 fps 39% of the time, under 28 fps 12% (16 December build, 48 minutes from Pandora's Temple to Hades) | ⚠️ ~30 fps in light and medium scenes, 60 fps only for brief moments; ~22 fps in heavy ones |
+| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, 30 to 60 fps: 49 fps at the median, 59 in light scenes, 41 in medium ones, 28 in the heaviest; 60 fps 39% of the time, under 28 fps 12% (16 December build, 48 minutes from Pandora's Temple to Hades) | ⚠️ 30 fps in light and medium scenes, 28 in heavy ones, down to 16 in the worst; under 27 fps 12% of the time (19 December build, 55 minutes from the bog to Atlas) |
 | Performance on a phone (X360 Mobile emulator) | ⚠️ ~22 fps in Pandora's Temple (20–26; 16 December), 17–20 fps fighting on the ship; held back by the phone's GPU | ⚠️ ~22 fps in light scenes (16–26; 16 December), 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
 | Whole game from start to finish | ✅ played through on a real Xbox 360 | ❌ not tested |
@@ -77,8 +77,25 @@ the same scenes, so small differences mean little, and the last build has few sa
 23 in II). The 13 December build still locked heavy scenes to 25 fps; later ones have no such lock. The
 heavy-scene work listed first below is newer than these figures and has not been measured on the console yet.
 
+**God of War II, the build of 19 December** (55 minutes on the console, from the bog to Atlas), beside the one before it
+(25 minutes, 18 December). The scenes differ between the two:
+
+| Scene | Median fps | Under 27 fps, before | Under 27 fps, now |
+|---|---|---|---|
+| Light (100–300 models) | 30.0 | 2% | 3% |
+| Medium (300–600) | 30.0 | 14% | 4% |
+| Heavy (600+) | 28.4 | 39% | 44% |
+| Whole session | 30.0 | 20% | 12% |
+
+The heavy scenes are still not steady: the worst ran at 16 fps, where drawing takes 45 ms a frame, up to 17 of them
+converting 40,000 to 50,000 effect vertices.
+
 ### Framerate changes
 
+- **Floats read and written in groups** (19 December, `tools/float_groups.py`): the games' memory is little-endian and
+  the Xenon's float registers can't swap bytes, so each float goes through memory once more and waits for it. The waits
+  are now shared by up to 8 floats. Measured on the console: 130 clocks to read and write a float by itself, 46 to 48 in
+  a group. In God of War II's medium scenes the logic thread went from about 24 to 19 ms a frame (different scenes).
 - **Heavy scenes, newest code (not yet measured on the console).** A draw copies only the shader parameters its program
   and its vertices' bones really use, and a fragment parameter block equal to a recent draw's is reused: 25–30% less
   time in that step on X360 Mobile, where the total fps did not change. Drawing now starts on its own thread, and
