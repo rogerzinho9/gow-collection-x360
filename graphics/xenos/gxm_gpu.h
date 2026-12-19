@@ -121,15 +121,18 @@ typedef struct {
 	uint32_t gpu, bytes;
 	uint32_t hash, checked, used;
 	uint32_t user; /* the caller's: an index buffer's largest index, a vertex buffer's vertex count */
-	uint32_t stable; /* checks in a row that found it unchanged */
-	uint32_t bones;  /* a vertex buffer's: the bones its vertices use (the highest index + 1) */
+	uint16_t stable; /* checks in a row that found it unchanged */
+	uint16_t bones;  /* a vertex buffer's: the bones its vertices use (the highest index + 1) */
 	uint32_t bone_at; /* the caller's: which attribute bones was read from, 0 not read */
 	float alpha_min; /* a vertex buffer's: its vertices' lowest colour alpha (1 without colours) */
 	uint32_t full;   /* the caller's: a hash of every word (checked now and then; 0 not yet taken) */
-	bool dynamic;    /* the caller's: seen rewritten by the game; kept when the buffer is made again on the same key */
-	bool live;
-	bool ring;       /* in the vertex ring (gxm_gpu_buffer_alloc_frame): good for the frame it was made in only */
-	bool idx16;      /* an index buffer's: 16-bit indices (else 32-bit) */
+	uint8_t fresh;   /* the caller's, a vertex buffer's: frames in a row that found it rewritten (native_draw) */
+	/* (bits: the whole in 64 bytes, two to a cache line; the table is searched twice a draw) */
+	bool midframe : 1; /* the caller's: seen rewritten between two draws of a frame; kept as dynamic is */
+	bool dynamic : 1;  /* the caller's: seen rewritten by the game; kept when the buffer is made again on the same key */
+	bool live : 1;
+	bool ring : 1;     /* in the vertex ring (gxm_gpu_buffer_alloc_frame): good for the frame it was made in only */
+	bool idx16 : 1;    /* an index buffer's: 16-bit indices (else 32-bit) */
 } GxmGpuBuf;
 /* presented frames so far (buffers are checked once a frame) */
 uint32_t gxm_gpu_frame(void);
@@ -221,6 +224,8 @@ bool gxm_soft_hd_present(void);
  * the like), keyed as the Android port's packs; its texels 0xAABBGGRR, w x h; false: none */
 bool gxm_soft_texture_pack(const uint32_t tex[4], const uint32_t **rgba, uint32_t *w, uint32_t *h);
 uint32_t gxm_soft_texture_hash(const uint32_t tex[4], uint32_t palette);
+/* an eighth of that sample (part 0 to 7); 0: not to be looked at in parts */
+uint32_t gxm_soft_texture_part(const uint32_t tex[4], uint32_t palette, uint32_t part);
 /* from gxm_soft.c: the Android port's HD texture for tex (hd_<game>.pack), DXT5 levels from the first at most cap a
  * side, w x h, levels; malloc'd (the caller frees it), NULL none. orig: tex decoded (0xAABBGGRR), for the alpha */
 uint8_t *gxm_soft_hd_texture(const uint32_t tex[4], uint32_t palette, const uint32_t *orig, uint32_t cap, uint32_t *w,

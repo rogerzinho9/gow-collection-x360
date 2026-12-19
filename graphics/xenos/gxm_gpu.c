@@ -243,6 +243,10 @@ typedef struct {
 	XsdkTexture tex;
 	uint32_t off, size;
 	uint32_t hash, checked, used;
+	/* a texture found unchanged 32 frames in a row is looked at an eighth a frame (gxm_soft_texture_part): each eighth's
+	 * hash, taken beside a whole look; parts: which are there; parts_of: the hash they belong to */
+	uint32_t part[8], parts_of;
+	uint8_t parts, calm;
 	uint32_t rewrites; /* times found changed: a texture rewritten often (a movie's, a render's) gets no mip levels */
 	bool live;
 } GpuTex;
@@ -265,6 +269,7 @@ static void tex_drop(GpuTex *t)
 
 enum { BUF_SETS = 1024, BUF_WAYS = 4 };
 static GxmGpuBuf g_buf[BUF_SETS][BUF_WAYS] __attribute__((aligned(128))); /* (two to a cache line) */
+_Static_assert(sizeof(void *) != 4u || sizeof(GxmGpuBuf) == 64u, "two buffers to a cache line");
 
 static void buf_drop(GxmGpuBuf *b)
 {
@@ -448,6 +453,34 @@ static uint32_t tex_hash_of(const uint32_t tex[4], uint32_t palette)
 	if (g_yuv_cr)
 		h ^= gxm_soft_texture_hash(g_yuv_cr, 0) * 31u ^ gxm_soft_texture_hash(g_yuv_cb, 0) * 7u;
 	return h;
+}
+
+/* whether a texture in use is as it was made; *hash: the whole sample's, when it was read */
+static bool texture_calm(GpuTex *t, const uint32_t tex[4], uint32_t palette, uint32_t *hash)
+{
+	const uint32_t p = g_frame & 7u, bit = 1u << p;
+	if (t->parts_of != t->hash) { /* made again since */
+		t->parts_of = t->hash;
+		t->parts = t->calm = 0;
+	}
+	const bool eighths = t->calm >= 32u && !g_yuv_cr;
+	uint32_t part = 0;
+	if (eighths) {
+		part = gxm_soft_texture_part(tex, palette, p);
+		if (part && (t->parts & bit) && t->part[p] == part)
+			return true;
+	}
+	*hash = tex_hash_of(tex, palette);
+	if (*hash != t->hash)
+		return false;
+	if (part && (t->parts & bit)) /* (the eighth changed and the whole didn't: written between the two looks) */
+		t->parts = t->calm = 0;
+	else if (part) {
+		t->part[p] = part;
+		t->parts |= (uint8_t)bit;
+	} else if (t->calm < 32u)
+		++t->calm;
+	return true;
 }
 
 /* the next texture_of's is a solid mesh's (GxmGpuNative.solid): its alpha, when hardly a texel of it is near transparent,
@@ -737,8 +770,7 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 		if (t->checked == g_frame)
 			return &t->tex;
 		t->checked = g_frame;
-		hash = tex_hash_of(tex, palette);
-		if (hash == t->hash)
+		if (texture_calm(t, tex, palette, &hash))
 			return &t->tex;
 		/* rewritten (still loading, or streamed): uploaded again into memory of its own, the old freed later */
 		rewrites = t->rewrites + 1u;
@@ -1078,8 +1110,12 @@ static struct {
 } g_set;
 
 static const XsdkShader *g_native_vs_set, *g_native_ps_set; /* the pair last set by a native draw (NULL: another) */
+/* what the viewport's constants were last set for (gxm_gpu_draw_native): not set again while they stand */
+static struct { const XsdkShader *vs; const Rt *rt; uint32_t seq; float vp[6]; } g_native_view;
+static uint32_t g_state_seq; /* state_reset's count */
 static void state_reset(void)
 {
+	++g_state_seq;
 	memset(&g_set, 0, sizeof g_set);
 	g_native_vs_set = g_native_ps_set = 0;
 }
@@ -2427,15 +2463,18 @@ uint32_t gxm_gpu_frame(void) { return g_frame; }
  * with a set's four slots taken in a frame, a new buffer pushed out one the frame still used (the draw's own index
  * buffer at times), and letters went missing */
 enum { BUF_SPAN = 4 };
-static GxmGpuBuf *buf_slot(const uint32_t key[4], int i)
+static inline uint32_t buf_set(const uint32_t key[4])
 {
-	uint32_t set = key_hash((const uint32_t[5]){key[0], key[1], key[2], key[3], 0x42554621u}) % BUF_SETS;
+	return key_hash((const uint32_t[5]){key[0], key[1], key[2], key[3], 0x42554621u}) % BUF_SETS;
+}
+static inline GxmGpuBuf *buf_slot(uint32_t set, int i)
+{
 	return &g_buf[(set + (uint32_t)(i / BUF_WAYS)) % BUF_SETS][i % BUF_WAYS];
 }
 
 static GxmGpuBuf *buffer_find_locked(const uint32_t key[4])
 {
-	uint32_t set = (uint32_t)(buf_slot(key, 0) - &g_buf[0][0]) / BUF_WAYS;
+	uint32_t set = buf_set(key);
 	for (uint32_t k = 0; k < BUF_SPAN; ++k) {
 		GxmGpuBuf *b = g_buf[(set + k) % BUF_SETS];
 		for (int w = 0; w < BUF_WAYS; ++w, ++b)
@@ -2483,9 +2522,10 @@ GxmGpuBuf *gxm_gpu_buffer_alloc_frame(const uint32_t key[4], uint32_t bytes, uin
 static GxmGpuBuf *buffer_alloc_locked(const uint32_t key[4], uint32_t bytes, uint32_t hash, bool frame)
 {
 	GxmGpuBuf *victim = 0, *same = 0;
+	const uint32_t set = buf_set(key); /* (once: it was worked out again for each of the 16 slots) */
 	for (int i = 0; i < BUF_WAYS * BUF_SPAN; ++i) {
-		GxmGpuBuf *b = buf_slot(key, i);
-		if (b->live && !memcmp(b->key, key, sizeof b->key)) {
+		GxmGpuBuf *b = buf_slot(set, i);
+		if (b->live && b->key[0] == key[0] && b->key[1] == key[1] && b->key[2] == key[2] && b->key[3] == key[3]) {
 			same = b;
 			break;
 		}
@@ -2497,15 +2537,15 @@ static GxmGpuBuf *buffer_alloc_locked(const uint32_t key[4], uint32_t bytes, uin
 			victim = b;
 		}
 	}
-	bool dynamic = same && same->dynamic;
+	bool dynamic = same && same->dynamic, midframe = same && same->midframe;
 	if (same)
 		victim = same;
 	if (!victim) {
 		/* all used this frame: a buffer of its own outside the table can't be had, so the oldest goes */
-		victim = buf_slot(key, 0);
+		victim = buf_slot(set, 0);
 		for (int i = 1; i < BUF_WAYS * BUF_SPAN; ++i)
-			if (buf_slot(key, i)->used < victim->used)
-				victim = buf_slot(key, i);
+			if (buf_slot(set, i)->used < victim->used)
+				victim = buf_slot(set, i);
 	}
 	buf_drop(victim);
 	uint32_t off = 0, rgpu = 0;
@@ -2532,6 +2572,8 @@ static GxmGpuBuf *buffer_alloc_locked(const uint32_t key[4], uint32_t bytes, uin
 	victim->full = 0;
 	victim->bones = victim->bone_at = 0;
 	victim->dynamic = dynamic;
+	victim->midframe = midframe;
+	victim->fresh = 0;
 	victim->live = true;
 	gxm_gpu_unlock();
 	return victim;
@@ -2667,6 +2709,8 @@ struct GxmGpuShader {
 	const uint32_t *container;
 	uint32_t container_bytes;
 	uint32_t nlit;
+	float *lit_run;    /* the same as floats, when their registers are one run from lit_first (NULL: native_literals' way) */
+	uint32_t lit_first;
 	const uint8_t *lit; /* {u32 register, 4 floats} each, in the blob (little-endian) */
 	int ureg, uregs, xreg;
 	int load_first, load_count; /* the uniform block as whole groups of 4 the GPU loads; load_count 0: set by the CPU */
@@ -2847,6 +2891,18 @@ static bool native_load(GxmGpuShader *s)
 				(unsigned long long)s->hash, (unsigned)XSDK_FLOAT_CONSTANTS);
 		return false;
 	}
+	/* nearly every shader's literals are one run of registers: made floats once, not at every change of shaders (a byte at
+	 * a time, each word through memory into a float register, ~700 times a frame in fights) */
+	s->lit_run = 0;
+	if (s->nlit && s->nlit <= 64u) {
+		s->lit_first = le32_at(s->lit);
+		bool run = true;
+		for (uint32_t i = 1; i < s->nlit && run; ++i)
+			run = le32_at(s->lit + 20u * i) == s->lit_first + i;
+		if (run && (s->lit_run = malloc(s->nlit * 16u)) != 0)
+			for (uint32_t i = 0; i < s->nlit * 4u; ++i)
+				s->lit_run[i] = lef_at(s->lit + 20u * (i / 4u) + 4u + 4u * (i % 4u));
+	}
 	if (s->stage == 1u && !NT_SUCCESS(xsdk_shader_load(&s->ps, s->container, s->container_bytes)))
 		return false;
 	/* the uniform block loaded by the GPU, in whole groups of 4 registers from a multiple of 4: only where none of the
@@ -2969,6 +3025,15 @@ static XsdkShader *native_vs_make(GxmGpuShader *s, const GxmGpuNative *n, uint32
 /* the shader's literal constants, a call for each run of consecutive registers (a call each cost a packet each) */
 static void native_literals(const GxmGpuShader *s, bool pixel)
 {
+	if (!s->nlit)
+		return;
+	if (s->lit_run) {
+		if (pixel)
+			xsdk_gpu_set_pixel_constants(s->lit_first, s->lit_run, s->nlit);
+		else
+			xsdk_gpu_set_vertex_constants(s->lit_first, s->lit_run, s->nlit);
+		return;
+	}
 	float run[64 * 4];
 	uint32_t first = 0, n = 0;
 	for (uint32_t i = 0; i <= s->nlit; ++i) {
@@ -3066,8 +3131,13 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 	const XsdkShader *ps = &((GxmGpuShader *)n->ps)->ps;
 	if (g_native_vs_set != vs || g_native_ps_set != ps) {
 		xsdk_gpu_set_shaders(vs, ps);
-		native_literals(n->vs, false);
-		native_literals(n->ps, true);
+		/* (a stage's constants stay while its shader does) */
+		if (g_native_vs_set != vs) {
+			native_literals(n->vs, false);
+			g_native_view.vs = 0;
+		}
+		if (g_native_ps_set != ps)
+			native_literals(n->ps, true);
 		g_native_vs_set = vs;
 		g_native_ps_set = ps;
 	}
@@ -3081,7 +3151,12 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 		++g_uniform_loads;
 	} else if (n->ps->ureg >= 0 && n->ps->uregs > 0 && n->fu)
 		xsdk_gpu_set_pixel_constants((uint32_t)n->ps->ureg, n->fu, (uint32_t)n->ps->uregs);
-	if (n->vs->xreg >= 0) {
+	if (n->vs->xreg >= 0 && (g_native_view.vs != vs || g_native_view.seq != g_state_seq || g_native_view.rt != g_cur ||
+			memcmp(g_native_view.vp, n->vp, sizeof g_native_view.vp))) {
+		g_native_view.vs = vs;
+		g_native_view.seq = g_state_seq;
+		g_native_view.rt = g_cur;
+		memcpy(g_native_view.vp, n->vp, sizeof g_native_view.vp);
 		/* the viewport to clip space for this target, as gxm_gpu_draw_mesh's */
 		float aw = (float)g_cur->aw, ah = (float)g_cur->ah, c[8];
 		c[0] = 2.f * n->vp[0] / aw;

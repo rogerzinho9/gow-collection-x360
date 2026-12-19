@@ -641,13 +641,43 @@ static uint32_t tex_hash(const uint32_t tex[4], uint32_t palette)
 	uint32_t n = tex_bytes(tex), a = tex[0], h = 2166136261u;
 	if (!a || !n || !gow_guest_range_valid(a, n))
 		return 0;
-	for (uint32_t off = 0; off + 4u <= n; off += 64u)
-		h = (h ^ RD32(a + off)) * 16777619u;
+	const uint32_t *w = (a & 3u) ? 0 : (const uint32_t *)gow_guest_host_ptr(a, n);
+	if (w) {
+		for (uint32_t i = 0, nw = n / 4u; i < nw; i += 16u) {
+			__builtin_prefetch(w + i + 256u);
+			h = (h ^ GOW_LE32(w[i])) * 16777619u;
+		}
+	} else
+		for (uint32_t off = 0; off + 4u <= n; off += 64u)
+			h = (h ^ RD32(a + off)) * 16777619u;
 	h = (h ^ RD32(a + n - 4u)) * 16777619u;
 	if (palette && gow_guest_range_valid(palette, 1024))
 		for (uint32_t off = 0; off < 1024u; off += 16u)
 			h = (h ^ RD32(palette + off)) * 16777619u;
 	return h;
+}
+
+/* one eighth of what tex_hash reads, spread over the whole texture (part 0 to 7: the words 64 x part bytes into every
+ * 512), and its last word and palette: a texture long found unchanged is looked at so, an eighth a frame (texture_of,
+ * gxm_gpu.c). Every texture in use was sampled whole every frame, a read in 64 bytes, nearly all of them waits for
+ * memory. 0: too small for it, or not readable */
+uint32_t gxm_soft_texture_part(const uint32_t tex[4], uint32_t palette, uint32_t part)
+{
+	uint32_t n = tex_bytes(tex), a = tex[0], h = 2166136261u + part;
+	if (!a || (a & 3u) || n < 8192u || !gow_guest_range_valid(a, n))
+		return 0;
+	const uint32_t *w = (const uint32_t *)gow_guest_host_ptr(a, n);
+	if (!w)
+		return 0;
+	for (uint32_t i = (part & 7u) * 16u, nw = n / 4u; i < nw; i += 128u) {
+		__builtin_prefetch(w + i + 1024u);
+		h = (h ^ w[i]) * 16777619u;
+	}
+	h = (h ^ RD32(a + n - 4u)) * 16777619u;
+	if (palette && gow_guest_range_valid(palette, 1024))
+		for (uint32_t off = 0; off < 1024u; off += 16u)
+			h = (h ^ RD32(palette + off)) * 16777619u;
+	return h ? h : 1u;
 }
 static uint64_t g_tex_clock;
 #ifdef GOW_GXM_TRACE
@@ -5583,25 +5613,50 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	struct NativeVtxArg vha = {sbase, sstride, nstreams, need};
 	uint32_t h = 0;
 	bool changed = false;
+	/* vertices found rewritten frame after frame (a cloth, a crowd skinned by the game) are converted without asking if
+	 * they changed, which read every word of them a time more: fresh counts those frames (0 to 3 asked as any other; 4 to
+	 * 9 not, the buffer's hash 0; 10 converted with its hash; 11 asked against it, and from 4 again if changed) */
+	const bool blind = vb && vb->dynamic && !vb->midframe && vb->fresh >= 4u && vb->fresh <= 9u;
+	const bool new_frame = !vb || vb->checked != frame;
 	if (!rebuild && buf_due(vb, frame)) {
-		h = native_vhash(&vha, vb->dynamic);
-		if (h == vb->hash && (vb->dynamic || !full_check_changed(vb, frame, native_vhash_all, &vha))) {
-			vb->checked = frame;
-			vb->stable++;
-		} else {
+		if (!new_frame && !vb->hash) {
+			/* (made this frame, without a hash) */
+		} else if (blind) {
 			rebuild = changed = true;
+		} else {
+			h = native_vhash(&vha, vb->dynamic);
+			if (h == vb->hash && (vb->dynamic || !full_check_changed(vb, frame, native_vhash_all, &vha))) {
+				vb->checked = frame;
+				vb->stable++;
+				if (new_frame)
+					vb->fresh = 0;
+			} else {
+				rebuild = changed = true;
+				if (!new_frame && vb->dynamic && !vb->midframe) {
+					/* rewritten between two draws of one frame: asked at every draw, always */
+					static unsigned said;
+					if (said++ < 8u)
+						xsdk_log_write("vita: GXM: vertices at %08X written between two draws of a frame: looked at every draw",
+							(unsigned)vkey[0]);
+					vb->midframe = true;
+				}
+			}
 		}
 	}
 	TEND(3);
 	if (rebuild) {
 		TSTART(4);
 		bool dyn = changed || (vb && vb->dynamic);
-		if (!h || dyn != (vb && vb->dynamic))
+		if (blind)
+			h = 0;
+		else if (!h || dyn != (vb && vb->dynamic))
 			h = native_vhash(&vha, dyn);
+		uint32_t fresh = !dyn || !vb ? 0u : !new_frame ? vb->fresh : vb->fresh >= 11u ? 4u : vb->fresh + 1u;
 		vb = gxm_gpu_buffer_alloc(vkey, out_stride * need, h);
 		if (!vb)
 			NATIVE_FAIL(7);
 		vb->dynamic = dyn;
+		vb->fresh = (uint8_t)fresh;
 		volatile uint32_t *o = vb->data;
 		uint8_t tmp[128];
 		if (direct) {
@@ -5960,15 +6015,10 @@ static void native_soft_edge(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t prim
 }
 #endif
 
-/* what the paths that work the vertices out themselves read of a draw: the alpha test's reference, the matrix (m; false
- * none) and the constant colour. A model drawn by the game's own shaders needs none of it: its uniforms go to the GPU */
-static bool emulated_setup(DrawCtx *d, float m[16], float ucol[4])
+/* the alpha test of a draw, the PS2's or its fragment program's own */
+static void alpha_setup(DrawCtx *d)
 {
 	GxmSoftState *s = d->s;
-	bool have = false;
-	ucol[0] = ucol[1] = ucol[2] = ucol[3] = 1.f;
-	if (d->vp.bones >= 0)
-		memset(d->bonef, 0, sizeof d->bonef);
 	d->atest = 0;
 	d->alpha_ref = d->fp.alpha_test >= 0 && s->fragment_uniforms
 		? f32_of(RD32(s->fragment_uniforms + (uint32_t)d->fp.alpha_test * 4u)) : 0.f;
@@ -5981,10 +6031,10 @@ static bool emulated_setup(DrawCtx *d, float m[16], float ucol[4])
 			v[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d->vp.alpha_test + (uint32_t)k) * 4u));
 		static float seen[16][4];
 		static int nseen;
-		bool known = false;
-		for (int i = 0; i < nseen; ++i)
-			known |= !memcmp(seen[i], v, sizeof v);
-		if (!known && nseen < 16) {
+		bool known = nseen >= 16;
+		for (int i = 0; i < nseen && !known; ++i)
+			known = !memcmp(seen[i], v, sizeof v);
+		if (!known) {
 			memcpy(seen[nseen++], v, sizeof v);
 			xsdk_log_write("vita: GXM: gps_alphatest %.4f %.4f %.4f %.4f (vertex program %08X, blend %08X, depth write %d)",
 				v[0], v[1], v[2], v[3], (unsigned)RD32(s->vertex_program), (unsigned)d->blend_info, s->depth_write);
@@ -6005,6 +6055,18 @@ static bool emulated_setup(DrawCtx *d, float m[16], float ucol[4])
 			d->alpha_ref = func == 5 ? ref - 1.f / 512.f : ref;
 		}
 	}
+}
+
+/* what the paths that work the vertices out themselves read of a draw: the alpha test's reference, the matrix (m; false
+ * none) and the constant colour. A model drawn by the game's own shaders needs none of it: its uniforms go to the GPU */
+static bool emulated_setup(DrawCtx *d, float m[16], float ucol[4])
+{
+	GxmSoftState *s = d->s;
+	bool have = false;
+	ucol[0] = ucol[1] = ucol[2] = ucol[3] = 1.f;
+	if (d->vp.bones >= 0)
+		memset(d->bonef, 0, sizeof d->bonef);
+	alpha_setup(d);
 	if (d->vp.matrix >= 0 && s->vertex_uniforms) {
 		for (int k = 0; k < 16; ++k)
 			m[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d->vp.matrix + (uint32_t)k) * 4u));
@@ -6022,6 +6084,17 @@ static bool emulated_setup(DrawCtx *d, float m[16], float ucol[4])
 	if (d->fp.frag_alpha >= 0 && s->fragment_uniforms)
 		ucol[3] *= f32_of(RD32(s->fragment_uniforms + (uint32_t)d->fp.frag_alpha * 4u));
 	return have;
+}
+
+/* every bone matrix the emulated paths know (16) */
+__attribute__((unused)) static void bones_setup(DrawCtx *d)
+{
+	if (d->vp.bones < 0 || !d->s->vertex_uniforms)
+		return;
+	uint32_t B = d->s->vertex_uniforms + (uint32_t)d->vp.bones * 4u;
+	for (int b = 0; b < 16; ++b)
+		for (int k = 0; k < 16; ++k)
+			d->bonef[b][k] = f32_of(RD32(B + (uint32_t)(b * 16 + k) * 4u));
 }
 
 static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count)
@@ -6210,6 +6283,17 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	/* a model of any size but a prompt's (replace_button_icon): nothing here looks at its vertices, and the game's own
 	 * shaders draw it (else it's set up below, before the other paths) */
 	bool later = GPU_ON() && d.vp.model && count > 288u && !gxm_gpu_debug && !g_debug_value;
+	/* nor is a smaller one that can't be a prompt (the counts replace_floating_circle takes, and what replace_button_icon
+	 * looks at: a model without bone numbers): its matrix, colour and 16 bone matrices (256 floats) were read for nothing,
+	 * at each of the many small pieces of a fight's enemies. Its alpha test is still told (native_draw's solid meshes) */
+	const bool small = GPU_ON() && d.vp.model && count <= 288u && !gxm_gpu_debug && !g_debug_value && count != 144u &&
+		count != 276u && count != 279u && !(d.vp.skinned && d.vp.bone_idx_reg < 0);
+	const int alpha_test = d.fp.alpha_test; /* (as the program has it: alpha_setup sets it) */
+	(void)alpha_test;
+	if (small) {
+		later = true;
+		alpha_setup(&d);
+	}
 	float m[16], ucol[4] = {1, 1, 1, 1};
 	const float *mp = later ? 0 : emulated_setup(&d, m, ucol) ? m : 0;
 	bool u32 = index_type == 0x01000000u;
@@ -6234,7 +6318,7 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 		g_vgen = 1;
 	}
 	/* on the GPU, a large draw reads only the bones its vertices use (gpu_mesh); the CPU's paths read them all */
-	if (d.vp.bones >= 0 && s->vertex_uniforms && (!GPU_ON() || count <= 96u || count == 288u || count == 204u ||
+	if (d.vp.bones >= 0 && s->vertex_uniforms && !small && (!GPU_ON() || count <= 96u || count == 288u || count == 204u ||
 		count == 207u || count == 228u || count == 144u || count == 276u || count == 279u)) { /* (the circle's layers: replace_qte, replace_floating_circle) */
 		uint32_t B = s->vertex_uniforms + (uint32_t)d.vp.bones * 4u;
 		for (int b = 0; b < 16; ++b)
@@ -6343,7 +6427,10 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 			g_t_ns[6] += (tns() - t_0) * TIMED_EVERY;
 		gpu_debug_update();
 		if (later && (gxm_gpu_debug || g_debug_value)) {
+			d.fp.alpha_test = alpha_test;
 			mp = emulated_setup(&d, m, ucol) ? m : 0;
+			if (small)
+				bones_setup(&d);
 			later = false;
 		}
 		if (g_debug_value == 0xFFFFFFFFu) {
@@ -6479,8 +6566,12 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 			TEND(0);
 			return;
 		}
-		if (later)
+		if (later) {
+			d.fp.alpha_test = alpha_test;
 			mp = emulated_setup(&d, m, ucol) ? m : 0;
+			if (small)
+				bones_setup(&d);
+		}
 		bool on_gpu = !(gxm_gpu_debug & 2u) && !small2d && gpu_mesh(&d, vp, primitive, index_type, indices, count, mp, ucol);
 		if (!on_gpu && d.vp.model && !small2d) {
 			static unsigned said;
