@@ -302,6 +302,7 @@ God Of War Collection/
   antialias.txt    (optional, empty) anti-aliasing in God of War II too (off there by default)
   antialias4.txt   (optional, empty) 4 samples a pixel instead of 2 (uses most of eDRAM; untested on the console)
   movies_x360/     the converted cutscenes (tools/convert_movies.sh): without it, videos play through Bink and stutter
+  movies_x360_720p/  the same at 1280x720 (tools/movies_720p.sh), optional: played instead when there
   draw_thread.txt  (optional) fixes where drawing runs instead of letting the game choose: "0" on the Render thread,
                    "1", "3" or "5" on a thread of its own on that hardware thread
   old_cores.txt    (optional, empty) threads on the cores as before, to compare performance
@@ -413,6 +414,11 @@ tools/convert_movies.sh host_test/menu gow_recomp/img gow_decrypted movies_x360 
 
 The two games are in separate XEXs because the console gives a title 480 MB: one XEX with both had 80 MB of code, and
 memory ran out with what the games reserve at start-up.
+
+For 1280x720 cutscenes, run `tools/movies_720p.sh movies_x360 movies_x360_720p` and put `movies_x360_720p/` beside
+`movies_x360/` (keep both: the sound and timing still come from the game's own files, and a console that can't keep up goes
+back to the 720x480 ones by itself). They are enlarged from the game's 720x480 videos, so they get cleaner rather than more
+detailed. New, not yet confirmed on a real console.
 
 ## Layout
 

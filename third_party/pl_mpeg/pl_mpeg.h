@@ -1720,6 +1720,12 @@ int plm_buffer_next_start_code(plm_buffer_t *self) {
 
 	while (plm_buffer_has(self, (5 << 3))) {
 		size_t byte_index = (self->bit_index) >> 3;
+		// God of War Collection: over bytes no start code can begin at, three
+		// at a time, without asking for each whether the buffer has it
+		while (byte_index + 8 <= self->length && self->bytes[byte_index + 2] > 1) {
+			byte_index += 3;
+		}
+		self->bit_index = byte_index << 3;
 		if (
 			self->bytes[byte_index] == 0x00 &&
 			self->bytes[byte_index + 1] == 0x00 &&
@@ -2836,7 +2842,9 @@ double plm_video_get_time(plm_video_t *self) {
 }
 
 void plm_video_set_time(plm_video_t *self, double time) {
-	self->frames_decoded = self->framerate * time;
+	// God of War Collection: to the nearest; cut short, frames after a seek were
+	// counted one too low
+	self->frames_decoded = (int)(self->framerate * time + 0.5);
 	self->time = time;
 }
 
@@ -3088,6 +3096,14 @@ void plm_video_decode_picture(plm_video_t *self) {
 		self->start_code == PLM_START_EXTENSION || 
 		self->start_code == PLM_START_USER_DATA
 	);
+
+	// God of War Collection: I and P pictures may go to a faster decoder
+	// (runtime/vita/mpeg_fast.h), which moves the buffer past their slices
+	#ifdef PLM_DECODE_SLICES
+	if (self->picture_type != PLM_VIDEO_PICTURE_TYPE_B) {
+		PLM_DECODE_SLICES(self);
+	}
+	#endif
 
 	// Decode all slices
 	while (PLM_START_IS_SLICE(self->start_code)) {

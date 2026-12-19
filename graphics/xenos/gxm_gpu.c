@@ -114,7 +114,8 @@ static volatile uint32_t *ring_alloc(uint32_t bytes, uint32_t *gpu_address)
 }
 
 /* ---- the shaders and fixed states ---- */
-static XsdkShader g_vs, g_ps, g_vs_mesh, g_ps_yuv, g_ps_fog, g_ps_present;
+static XsdkShader g_vs, g_ps, g_vs_mesh, g_ps_yuv, g_ps_fog, g_ps_present, g_ps_yuvp;
+static bool g_have_yuvp;
 static bool g_have_present;
 static XsdkRasterState g_raster[3]; /* cull none, clockwise, counter-clockwise (on screen) */
 static XsdkSamplerState g_sampler[3]; /* wrap, clamp; point and clamped (the depth) */
@@ -981,10 +982,63 @@ static const XsdkTexture *movie_texture(const uint32_t *argb, uint32_t id, uint3
 	return t;
 }
 
+/* a 1280x720 movie's frames (movie.c): its threads write each straight into the texture of a slot, its three planes in
+ * one 8-bit texture (shaders/gxm_yuvp.frag). Made when one opens; let go once it's closed and no longer shown */
+extern int gow_movie_hd(void);
+extern int gow_movie_hd_slot(uint32_t *id);
+enum { MOVIE_SLOTS = 5 };
+static struct {
+	pthread_mutex_t m;
+	XsdkTexture tex[MOVIE_SLOTS];
+	bool made[MOVIE_SLOTS];
+	uint32_t id;
+	uint32_t frame; /* the last picture (g_frame) with one drawn, and whether there was one */
+	bool drawn;
+} g_mvh = {.m = PTHREAD_MUTEX_INITIALIZER};
+static uint32_t g_frame;
+
+volatile uint8_t *gxm_gpu_movie_plane(int k, uint32_t *pitch)
+{
+	volatile uint8_t *p = 0;
+	pthread_mutex_lock(&g_mvh.m);
+	if (g_ready && g_have_yuvp && !g_mvh.made[k] && NT_SUCCESS(xsdk_texture_create(&g_mvh.tex[k], XSDK_FORMAT_R8, 1280, 1080, 1, false)))
+		g_mvh.made[k] = true;
+	if (g_mvh.made[k]) {
+		p = (volatile uint8_t *)g_mvh.tex[k].texels;
+		*pitch = g_mvh.tex[k].pitch;
+	}
+	pthread_mutex_unlock(&g_mvh.m);
+	return p;
+}
+
+/* each picture shown: a movie closed a while ago lets its textures go (7 MB) */
+static void movie_let_go(void)
+{
+	static uint32_t since;
+	if (gow_movie_hd() || (g_mvh.drawn && g_frame - g_mvh.frame < 30u)) {
+		since = 0;
+		return;
+	}
+	if (++since != 30u)
+		return;
+	pthread_mutex_lock(&g_mvh.m);
+	if (!gow_movie_hd() && g_mvh.made[0]) {
+		gpu_wait_timed(xsdk_gpu_fence(), 1000);
+		for (int k = 0; k < MOVIE_SLOTS; ++k)
+			if (g_mvh.made[k]) {
+				xsdk_texture_free(&g_mvh.tex[k]);
+				g_mvh.made[k] = false;
+			}
+	}
+	pthread_mutex_unlock(&g_mvh.m);
+}
+
 /* ---- render targets: a GXM colour surface each, in eDRAM while drawn, resolved into a texture ---- */
 enum { MAX_RTS = 16 };
 typedef struct {
 	uint32_t addr, w, h, aw, ah;
+	uint32_t pw, ph; /* the texture's size, which aw x ah of the game's pixels cover: the same, but for the target of a
+	                  * 1280x720 movie, as large as the display */
 	XsdkTexture tex;
 	bool made, content;
 	uint32_t color_tile, depth_tile;
@@ -1063,7 +1117,7 @@ static uint32_t msaa_samples(void)
 static void set_target(Rt *rt)
 {
 	uint32_t samples = rt->samples ? rt->samples : 1u;
-	uint32_t tiles = xsdk_gpu_target_sample_tiles(rt->aw, rt->ah, samples), ct = rt->color_tile, dt = rt->depth_tile;
+	uint32_t tiles = xsdk_gpu_target_sample_tiles(rt->pw, rt->ph, samples), ct = rt->color_tile, dt = rt->depth_tile;
 	if (ct + tiles > XSDK_EDRAM_TILES || dt + tiles > XSDK_EDRAM_TILES) {
 		/* never by the allocation below: memory written over (ring_alloc once did), and xsdk's assertion would end the
 		 * game */
@@ -1079,7 +1133,7 @@ static void set_target(Rt *rt)
 		if (dt + tiles > XSDK_EDRAM_TILES)
 			dt = XSDK_EDRAM_TILES - tiles;
 	}
-	xsdk_gpu_set_target_samples_at(rt->aw, rt->ah, samples, ct, dt);
+	xsdk_gpu_set_target_samples_at(rt->pw, rt->ph, samples, ct, dt);
 	state_reset();
 }
 
@@ -1241,6 +1295,10 @@ static void set_scissor(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 		x0 = y0 = 0;
 		x1 = y1 = 1;
 	}
+	if (g_cur->pw != g_cur->aw || g_cur->ph != g_cur->ah) {
+		x0 = x0 * g_cur->pw / g_cur->aw, x1 = (x1 * g_cur->pw + g_cur->aw - 1u) / g_cur->aw;
+		y0 = y0 * g_cur->ph / g_cur->ah, y1 = (y1 * g_cur->ph + g_cur->ah - 1u) / g_cur->ah;
+	}
 	uint32_t s[4] = {x0, y0, x1, y1};
 	if (g_set.valid && !memcmp(g_set.scissor, s, sizeof s))
 		return;
@@ -1341,11 +1399,13 @@ static bool put_triangles(const GxmGpuVertex *v, uint32_t nv, const uint32_t *id
 	if (!ip)
 		return false;
 	const float sx = 2.f / (float)g_cur->aw, sy = 2.f / (float)g_cur->ah;
+	/* half a pixel of the texture, in the game's */
+	const float hx = 0.5f * (float)g_cur->aw / (float)g_cur->pw, hy = 0.5f * (float)g_cur->ah / (float)g_cur->ph;
 	for (uint32_t i = 0; i < nv; ++i) {
 		const GxmGpuVertex *s = &v[i];
 		float w = s->w;
-		vp[0] = bits_of((s->x - 0.5f * w) * sx - w);
-		vp[1] = bits_of(w - (s->y - 0.5f * w) * sy);
+		vp[0] = bits_of((s->x - hx * w) * sx - w);
+		vp[1] = bits_of(w - (s->y - hy * w) * sy);
 		vp[2] = bits_of(0.5f * (s->z + w)); /* window depth -1..1 to Xenos's 0..1 (see gxm_gpu_draw_mesh) */
 		vp[3] = bits_of(w);
 		vp[4] = s->rgba;
@@ -1427,6 +1487,8 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 	if (NT_SUCCESS(st))
 		g_have_present = NT_SUCCESS(xsdk_shader_load(&g_ps_present, gxm_present_frag.container,
 			gxm_present_frag.container_bytes));
+	if (NT_SUCCESS(st))
+		g_have_yuvp = NT_SUCCESS(xsdk_shader_load(&g_ps_yuvp, gxm_yuvp_frag.container, gxm_yuvp_frag.container_bytes));
 	if (NT_SUCCESS(st))
 		st = xsdk_shader_load(&g_vs_mesh, gxm_mesh_vert.container, gxm_mesh_vert.container_bytes);
 	if (NT_SUCCESS(st))
@@ -1543,11 +1605,35 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 	gxm_gpu_lock();
 	__atomic_store_n(&g_active, true, __ATOMIC_RELEASE);
 	Rt *rt = rt_of(target);
-	uint32_t aw = (width + 31u) & ~31u, ah = (height + 31u) & ~31u;
-	if (rt && (rt->w != width || rt->h != height)) {
+	uint32_t aw = (width + 31u) & ~31u, ah = (height + 31u) & ~31u, pw = aw, ph = ah;
+	static bool no_large; /* there was no memory for one */
+	if (width == 720u && height == 408u && !no_large && g_mvh.drawn && g_frame - g_mvh.frame <= 2u) {
+		/* a 1280x720 movie is playing: the picture as large as itself (and the subtitles drawn over it) */
+		aw = width, ah = height;
+		pw = 1280u, ph = 720u;
+	}
+	static XsdkTexture old; /* the surface's texture at its size before, until its contents are drawn in the new one */
+	static bool have_old;
+	static uint32_t old_frame;
+	float old_u = 1.f, old_v = 1.f;
+	if (have_old && g_frame - old_frame > 3u) {
+		gpu_wait_timed(xsdk_gpu_fence(), 1000);
+		xsdk_texture_free(&old);
+		have_old = false;
+	}
+	bool carry = false;
+	if (rt && (rt->w != width || rt->h != height || rt->pw != pw || rt->ph != ph)) {
 		/* the surface was made again at another size: its texture too (the GPU may still read the old one) */
 		gpu_wait_timed(xsdk_gpu_fence(), 1000);
-		xsdk_texture_free(&rt->tex);
+		if (rt->w == width && rt->h == height && rt->content) {
+			if (have_old)
+				xsdk_texture_free(&old);
+			old = rt->tex;
+			old_frame = g_frame;
+			old_u = (float)width / (float)rt->aw, old_v = (float)height / (float)rt->ah;
+			have_old = carry = true;
+		} else
+			xsdk_texture_free(&rt->tex);
 		rt->made = false;
 		rt = 0;
 	}
@@ -1566,8 +1652,15 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 			slot->made = false;
 		}
 		memset(slot, 0, sizeof *slot);
-		if (!NT_SUCCESS(xsdk_texture_create(&slot->tex, XSDK_FORMAT_A8R8G8B8, aw, ah, 1, true))) {
-			xsdk_log_write("gow: GPU: no memory for a %ux%u render target", (unsigned)width, (unsigned)height);
+		bool made = NT_SUCCESS(xsdk_texture_create(&slot->tex, XSDK_FORMAT_A8R8G8B8, pw, ph, 1, true));
+		if (!made && pw != aw) {
+			no_large = true;
+			xsdk_log_write("gow: GPU: no memory for a 1280x720 target: the movies at 720x408");
+			aw = pw = (width + 31u) & ~31u, ah = ph = (height + 31u) & ~31u;
+			made = NT_SUCCESS(xsdk_texture_create(&slot->tex, XSDK_FORMAT_A8R8G8B8, pw, ph, 1, true));
+		}
+		if (!made) {
+			xsdk_log_write("gow: GPU: no memory for a %ux%u render target", (unsigned)pw, (unsigned)ph);
 			g_cur = 0;
 			gxm_gpu_unlock();
 			return;
@@ -1577,24 +1670,27 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 		slot->h = height;
 		slot->aw = aw;
 		slot->ah = ah;
+		slot->pw = pw;
+		slot->ph = ph;
 		slot->made = true;
 		rt = slot;
-		xsdk_log_write("gow: GPU: render target %08X, %ux%u", (unsigned)target, (unsigned)width, (unsigned)height);
+		xsdk_log_write("gow: GPU: render target %08X, %ux%u%s", (unsigned)target, (unsigned)width, (unsigned)height,
+			pw == aw ? "" : ", at 1280x720 for a movie");
 	}
 	rt->used = g_frame;
 	g_cur = rt;
 	++g_nscenes;
 	++g_scene_id;
-	uint32_t samples = depth_key && aw >= 320u && ah >= 192u ? msaa_samples() : 1u;
+	uint32_t samples = depth_key && aw >= 320u && ah >= 192u && pw == aw ? msaa_samples() : 1u;
 	if (rt->samples != samples)
 		rt->samples = samples; /* (its colour block at the other count isn't matched: a new one, drawn back from the texture) */
-	uint32_t tiles = xsdk_gpu_target_sample_tiles(aw, ah, samples), ctile = 0, dtile = 0;
+	uint32_t tiles = xsdk_gpu_target_sample_tiles(pw, ph, samples), ctile = 0, dtile = 0;
 	bool cfresh = true, dfresh = true;
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		/* no depth surface: a scratch depth block (depth is off for such scenes) */
 		/* depth first: making room for it lets colour go, the block just taken with it */
-		if (edram_block(1, depth_key ? depth_key : 0xFFFFFFFFu, aw, ah, samples, tiles, &dtile, &dfresh) &&
-			edram_block(0, target, aw, ah, samples, tiles, &ctile, &cfresh))
+		if (edram_block(1, depth_key ? depth_key : 0xFFFFFFFFu, pw, ph, samples, tiles, &dtile, &dfresh) &&
+			edram_block(0, target, pw, ph, samples, tiles, &ctile, &cfresh))
 			break;
 		edram_forget_all();
 	}
@@ -1605,7 +1701,7 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 			"next %u low %u", (unsigned)g_frame, (unsigned)target, (unsigned)width, (unsigned)height, (unsigned)depth_key,
 			load, background, (unsigned)ctile, cfresh ? " fresh" : "", (unsigned)dtile, dfresh ? " fresh" : "",
 			(unsigned)g_edram_next, (unsigned)g_depth_low);
-	bool restore = cfresh && rt->content; /* what the surface held, drawn back into eDRAM */
+	bool restore = carry || (cfresh && rt->content); /* what the surface held, drawn back into eDRAM */
 	{
 		extern unsigned gxm_gpu_debug;
 		if ((gxm_gpu_debug & 0x1000u) && (load || cfresh) && g_frame % 150u < 24u)
@@ -1623,8 +1719,8 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 		set_blend(false, 0, XSDK_WRITE_ALL);
 		set_depth(false, 0, false);
 		extern unsigned gxm_gpu_debug; /* diagnostics: 0x200 magenta in place of what the surface held */
-		set_program((gxm_gpu_debug & 0x200u) ? &g_white : &rt->tex, 1, -1.f);
-		quad(0, 0, (float)aw, (float)ah, 0.f, 0.f, 1.f, 1.f, 0.f, (gxm_gpu_debug & 0x200u) ? 0xFFFF00FFu : 0xFFFFFFFFu);
+		set_program((gxm_gpu_debug & 0x200u) ? &g_white : carry ? &old : &rt->tex, 1, -1.f);
+		quad(0, 0, carry ? (float)width : (float)aw, carry ? (float)height : (float)ah, 0.f, 0.f, old_u, old_v, 0.f, (gxm_gpu_debug & 0x200u) ? 0xFFFF00FFu : 0xFFFFFFFFu);
 	}
 	if (depth && !load) {
 		/* the depth clear: a screen of the background depth, written always, no colour */
@@ -1819,7 +1915,7 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 	}
 	*us = *vs = 1.f;
 	const XsdkTexture *t = &g_white;
-	if (d->textured) {
+	if (d->textured && !d->yuv) { /* (a movie's planes: below) */
 		Rt *rt = rt_of(d->tex[0]);
 		uint32_t tw = d->tex[2] & 0xFFFFu, th = d->tex[2] >> 16;
 		if (rt && rt->content) {
@@ -1853,11 +1949,22 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 	*tex = t;
 	if (d->yuv) {
 		/* Bink: its own pixel shader; the three planes packed into one texture */
-		uint32_t mid = 0, mw = 0, mh = 0;
-		const uint32_t *argb = gow_movie_packed(&mid, &mw, &mh);
+		uint32_t mid = 0, mw = 0, mh = 0, hd_id = 0;
+		int hd = gow_movie_hd_slot(&hd_id);
 		t = 0;
-		if (argb && mw == (d->tex[2] & 0xFFFFu) && mh == d->tex[2] >> 16)
-			t = movie_texture(argb, mid, mw, mh);
+		if (hd >= 0 && g_mvh.made[hd]) {
+			t = &g_mvh.tex[hd];
+			if (!g_mvh.drawn || g_mvh.id != hd_id)
+				xsdk_gpu_invalidate(t->address, t->size_bytes); /* (written by movie.c's threads) */
+			g_mvh.id = hd_id;
+			g_mvh.frame = g_frame;
+			g_mvh.drawn = true;
+		} else {
+			hd = -1;
+			const uint32_t *argb = gow_movie_packed(&mid, &mw, &mh);
+			if (argb && mw == (d->tex[2] & 0xFFFFu) && mh == d->tex[2] >> 16)
+				t = movie_texture(argb, mid, mw, mh);
+		}
 		if (!t) {
 			g_yuv_cr = d->yuv_tex[0];
 			g_yuv_cb = d->yuv_tex[1];
@@ -1869,11 +1976,12 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 		set_blend(d->blend, d->blend_info, d->blend ? xmask(d->blend_info & 0xFu) : XSDK_WRITE_ALL);
 		set_depth(d->depth_test, d->depth_func, d->depth_write);
 		set_scissor(d->clip_x0, d->clip_y0, d->clip_x1, d->clip_y1);
-		if (!g_set.valid || g_set.prog != prog || !g_set.yuv) {
-			xsdk_gpu_set_shaders(prog == 2 ? &g_vs_mesh : &g_vs, &g_ps_yuv);
+		{
+			/* (set each time: the 1280x720 movies' has another, and the fog's counts as one too) */
+			xsdk_gpu_set_shaders(prog == 2 ? &g_vs_mesh : &g_vs, hd >= 0 ? &g_ps_yuvp : &g_ps_yuv);
 			g_native_vs_set = g_native_ps_set = 0;
 			xsdk_built_shader_set_literals(prog == 2 ? &gxm_mesh_vert : &gxm_draw_vert);
-			xsdk_built_shader_set_literals(&gxm_yuv_frag);
+			xsdk_built_shader_set_literals(hd >= 0 ? &gxm_yuvp_frag : &gxm_yuv_frag);
 			g_set.prog = prog;
 			g_set.yuv = true;
 		}
@@ -2056,7 +2164,7 @@ bool gxm_gpu_language_screen(int sel)
 	edram_forget_all();
 	xsdk_gpu_set_target(g_display_w, g_display_h);
 	state_reset();
-	Rt display = {.aw = g_display_w, .ah = g_display_h};
+	Rt display = {.aw = g_display_w, .ah = g_display_h, .pw = g_display_w, .ph = g_display_h};
 	g_cur = &display;
 	set_blend(false, 0, XSDK_WRITE_ALL);
 	set_depth(false, 0, false);
@@ -2218,7 +2326,7 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 		edram_forget_all();
 	xsdk_gpu_set_target_at(g_display_w, g_display_h, 0, XSDK_EDRAM_TILES - dtiles);
 	state_reset();
-	Rt display = {.aw = g_display_w, .ah = g_display_h};
+	Rt display = {.aw = g_display_w, .ah = g_display_h, .pw = g_display_w, .ph = g_display_h};
 	g_cur = &display;
 	set_blend(false, 0, XSDK_WRITE_ALL);
 	set_depth(false, 0, false);
@@ -2226,7 +2334,7 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 	uint32_t w = width && width <= rt->w ? width : rt->w, h = height && height <= rt->h ? height : rt->h;
 	/* a movie playing: enlarged bicubic and sharpened (shaders/gxm_present.frag); the game itself as it was */
 	extern unsigned gxm_gpu_debug; /* diagnostics: 0x40000000 movies enlarged as the game is */
-	if (g_have_present && gow_movie_skip_decode() && !(gxm_gpu_debug & 0x40000000u) && g_display_w > w) {
+	if (g_have_present && gow_movie_skip_decode() && !(gxm_gpu_debug & 0x40000000u) && g_display_w > w && rt->pw == rt->aw) {
 		xsdk_gpu_set_shaders(&g_vs, &g_ps_present);
 		xsdk_built_shader_set_literals(&gxm_draw_vert);
 		xsdk_built_shader_set_literals(&gxm_present_frag);
@@ -2248,6 +2356,7 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 	state_reset();
 	pool_trim_step();
 	++g_frame;
+	movie_let_go();
 	{
 		static uint64_t last;
 		uint64_t now = now_ns();
@@ -2470,9 +2579,9 @@ void gxm_gpu_draw_mesh(const GxmGpuMesh *m)
 	/* the viewport to clip space for this target, half a pixel up and left (Xenos's pixel centres are D3D9's) */
 	float aw = (float)g_cur->aw, ah = (float)g_cur->ah;
 	c[24] = 2.f * m->vp[0] / aw;
-	c[25] = 2.f * (m->vp[1] - 0.5f) / aw - 1.f;
+	c[25] = (2.f * m->vp[1] - aw / (float)g_cur->pw) / aw - 1.f;
 	c[26] = -2.f * m->vp[2] / ah;
-	c[27] = 1.f - 2.f * (m->vp[3] - 0.5f) / ah;
+	c[27] = 1.f - (2.f * m->vp[3] - ah / (float)g_cur->ph) / ah;
 	float fz = m->vp[4] + m->vp[5];
 	/* GXM's window depth may run from -1 (GoW's viewport is GL's): Xenos clips below 0, which cut away the nearer
 	 * half of Kratos. Every depth goes through z' = (z + 1) / 2, which keeps their order and equalities. */
@@ -2976,9 +3085,9 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 		/* the viewport to clip space for this target, as gxm_gpu_draw_mesh's */
 		float aw = (float)g_cur->aw, ah = (float)g_cur->ah, c[8];
 		c[0] = 2.f * n->vp[0] / aw;
-		c[1] = 2.f * (n->vp[1] - 0.5f) / aw - 1.f;
+		c[1] = (2.f * n->vp[1] - aw / (float)g_cur->pw) / aw - 1.f;
 		c[2] = -2.f * n->vp[2] / ah;
-		c[3] = 1.f - 2.f * (n->vp[3] - 0.5f) / ah;
+		c[3] = 1.f - (2.f * n->vp[3] - ah / (float)g_cur->ph) / ah;
 		c[4] = 0.5f * n->vp[4];
 		c[5] = 0.5f * (n->vp[5] + 1.f);
 		c[6] = c[7] = 0.f;

@@ -14,6 +14,11 @@
  * ran at 18 fps on the console) and packs each for the GPU as well (gow_movie_packed: luma, Cr and Cb in one texel,
  * the chroma interpolated between its samples rather than repeated in 2x2 blocks).
  *
+ * Beside the 720x480 conversions there may be 1280x720 ones (movies_x360_720p, tools/movies_720p.sh): played instead,
+ * just what the screen shows, decoded by mpeg_fast.h on three hardware threads straight into GPU textures (luma above,
+ * the two chroma planes below), and drawn over the whole of a target made the display's size while they play
+ * (gxm_gpu.c). One the console can't keep up with goes back to the 720x480 conversion, and so do those after it.
+ *
  * The x86 test build makes the conversions: with GOW_MOVIE_DUMP set, each frame Bink decoded is written there as raw
  * YUV 4:2:0 (ffmpeg's yuv420p) and the program ends with the movie. */
 #include "vita_runtime.h"
@@ -26,9 +31,25 @@
 #include "xsdk/log.h"
 #include "xsdk/thread.h"
 #include <time.h>
+#ifdef GOW_GPU
+#include "../../graphics/xenos/gxm_gpu.h" /* gow_clock_ns */
+#endif
 
+#include <malloc.h>
+/* (whole vectors: the frames 128-byte aligned; some bytes to spare past the ends, for reads of whole words) */
+#define PLM_MALLOC(sz) memalign(128, (sz) + 32u)
+#define PLM_REALLOC(p, sz) realloc(p, (sz) + 32u)
+#define PLM_FREE(p) free(p)
+#ifdef GOW_GPU
+struct plm_video_t;
+static void decode_slices(struct plm_video_t *v);
+#define PLM_DECODE_SLICES(v) decode_slices(v)
+#endif
 #define PL_MPEG_IMPLEMENTATION
 #include "../../third_party/pl_mpeg/pl_mpeg.h"
+#ifdef GOW_GPU
+#include "mpeg_fast.h"
+#endif
 
 static pthread_mutex_t g_mv = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER; /* the decoder: work to do, or done with the decoder */
@@ -43,7 +64,7 @@ static bool g_closing;        /* the movie is being stopped: the decoding thread
 static uint32_t g_serial;     /* movies opened: with a frame's number, its identity for the GPU's texture */
 
 /* decoded frames, a few ahead of the game's */
-enum { SLOTS = 4 };
+enum { SLOTS = 5 };
 typedef struct {
 	int index; /* -1 empty, -2 being written by the decoding thread */
 	uint32_t w, h, serial;
@@ -53,12 +74,125 @@ typedef struct {
 static Slot g_slot[SLOTS];
 static int g_shown = -1; /* the slot last given to the game: never rewritten while shown */
 
+/* ---- the 1280x720 conversions ---- */
+static volatile int g_hd;     /* the movie playing is one */
+#ifdef GOW_GPU
+enum { HD_W = 1280, HD_H = 720, HD_LATE_MAX = 45 };
+extern volatile uint8_t *gxm_gpu_movie_plane(int slot, uint32_t *pitch); /* gxm_gpu.c: the slot's texture, or 0 */
+static bool g_hd_off;         /* the console fell behind one: the 720x480 ones from then on */
+static char g_sd_path[300];   /* the same movie's 720x480 conversion */
+static volatile uint8_t *g_hd_at[SLOTS];
+static uint32_t g_hd_pitch;
+static struct { uint32_t frames, late; uint64_t ns, max_ns; } g_hd_stat;
+static uint32_t g_black[6];
+
+/* work shared by the thread that has it and two helpers: fn(0) to fn(n - 1), in any order */
+static struct {
+	pthread_mutex_t m;
+	pthread_cond_t go, done;
+	void (*fn)(int);
+	int n, next, inside;
+	bool open, started;
+	uint32_t turn;
+} g_par = {.m = PTHREAD_MUTEX_INITIALIZER, .go = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER};
+
+static void *helper_main(void *arg)
+{
+	/* 1: the main thread's core, which waits while a movie plays; 3: the files', under them */
+	xsdk_thread_move(arg ? 3u : 1u);
+	xsdk_thread_set_priority(XSDK_CURRENT_THREAD, -2, 0);
+	uint32_t turn = 0;
+	pthread_mutex_lock(&g_par.m);
+	for (;;) {
+		while (!g_par.open || g_par.turn == turn)
+			pthread_cond_wait(&g_par.go, &g_par.m);
+		turn = g_par.turn;
+		g_par.inside++;
+		pthread_mutex_unlock(&g_par.m);
+		for (int k; (k = __atomic_fetch_add(&g_par.next, 1, __ATOMIC_ACQ_REL)) < g_par.n;)
+			g_par.fn(k);
+		__sync_synchronize(); /* (what it wrote to the GPU's memory too) */
+		pthread_mutex_lock(&g_par.m);
+		if (!--g_par.inside)
+			pthread_cond_signal(&g_par.done);
+	}
+	return 0;
+}
+
+static void share(void (*fn)(int), int n)
+{
+	pthread_mutex_lock(&g_par.m);
+	if (!g_par.started) {
+		g_par.started = true;
+		for (uintptr_t k = 0; k < 2u; ++k) {
+			pthread_t t;
+			pthread_attr_t attr;
+			pthread_attr_init(&attr);
+			pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+			pthread_create(&t, &attr, helper_main, (void *)k); /* (without them the caller does it all) */
+			pthread_attr_destroy(&attr);
+		}
+	}
+	g_par.fn = fn;
+	g_par.n = n;
+	__atomic_store_n(&g_par.next, 0, __ATOMIC_RELEASE);
+	g_par.turn++;
+	g_par.open = true;
+	pthread_cond_broadcast(&g_par.go);
+	pthread_mutex_unlock(&g_par.m);
+	for (int k; (k = __atomic_fetch_add(&g_par.next, 1, __ATOMIC_ACQ_REL)) < n;)
+		fn(k);
+	__sync_synchronize();
+	pthread_mutex_lock(&g_par.m);
+	g_par.open = false;
+	while (g_par.inside)
+		pthread_cond_wait(&g_par.done, &g_par.m);
+	pthread_mutex_unlock(&g_par.m);
+}
+
+static MfPiece g_piece[256];
+static const plm_video_t *g_piece_of;
+static void slice_work(int k) { mf_slice(g_piece_of, g_piece[k].number, g_piece[k].p, g_piece[k].end); }
+static void decode_slices(plm_video_t *v)
+{
+	if (!g_hd)
+		return; /* a 720x480 one: pl_mpeg's own way, as ever */
+	int n = mf_pieces(v, g_piece, 256);
+	g_piece_of = v;
+	share(slice_work, n);
+}
+
+/* a decoded frame into its slot's texture: 16 rows of luma and 8 of each chroma a piece */
+static const plm_frame_t *g_put_frame;
+static volatile uint8_t *g_put_to;
+static void put_rows(volatile uint8_t *to, const uint8_t *from, uint32_t step, uint32_t bytes, uint32_t rows)
+{
+	for (; rows; --rows, to += g_hd_pitch, from += step) {
+		volatile uint64_t *o = (volatile uint64_t *)(uintptr_t)to;
+		const uint64_t *q = (const uint64_t *)(const void *)from;
+		for (uint32_t i = 0; i < bytes / 8u; i += 4u) {
+			__builtin_prefetch(q + i + 64);
+			uint64_t a = q[i], b = q[i + 1u], c = q[i + 2u], e = q[i + 3u];
+			o[i] = a, o[i + 1u] = b, o[i + 2u] = c, o[i + 3u] = e;
+		}
+	}
+}
+static void put_work(int k)
+{
+	const plm_frame_t *f = g_put_frame;
+	uint32_t r = (uint32_t)k * 16u, c = r / 2u, below = (HD_H + c) * g_hd_pitch;
+	put_rows(g_put_to + r * g_hd_pitch, f->y.data + r * f->y.width, f->y.width, HD_W, 16u);
+	put_rows(g_put_to + below, f->cr.data + c * f->cr.width, f->cr.width, HD_W / 2u, 8u);
+	put_rows(g_put_to + below + HD_W / 2u, f->cb.data + c * f->cb.width, f->cb.width, HD_W / 2u, 8u);
+}
+#endif
+
 /* HBINK (the Bink SDK's structure): Width, Height, Frames, FrameNum, ... */
 #define HBINK_FRAMES 8u
 #define HBINK_FRAMENUM 12u
 
 /* ".../exec/_movies/PSP2/gow1/SCEA/Semo01.bk2" -> ".../movies_x360/gow1/SCEA/Semo01.mpg" */
-static bool conversion_path(const char *bk2, char *out, size_t size)
+static bool conversion_path(const char *bk2, const char *folder, char *out, size_t size)
 {
 	const char *m = strstr(bk2, "_movies");
 	const char *e = m ? strstr(bk2, "exec") : 0;
@@ -67,7 +201,7 @@ static bool conversion_path(const char *bk2, char *out, size_t size)
 		return false;
 	rest += 5; /* "PSP2" and its separator */
 	size_t root = (size_t)(e - bk2);
-	size_t n = (size_t)snprintf(out, size, "%.*smovies_x360%c%s", (int)root, bk2, bk2[root + 4], rest);
+	size_t n = (size_t)snprintf(out, size, "%.*s%s%c%s", (int)root, bk2, folder, bk2[root + 4], rest);
 	if (n >= size || n < 4)
 		return false;
 	char *dot = strrchr(out, '.');
@@ -86,6 +220,13 @@ static void stop_locked(void)
 		pthread_cond_wait(&g_cv, &g_mv);
 	g_closing = false;
 	g_eof = false;
+#ifdef GOW_GPU
+	if (g_hd && g_hd_stat.frames)
+		xsdk_log_write("vita: movie: 1280x720: %u frames decoded, %.1f ms each (the longest %.1f), %u shown late",
+			(unsigned)g_hd_stat.frames, (double)g_hd_stat.ns / 1e6 / g_hd_stat.frames, (double)g_hd_stat.max_ns / 1e6,
+			(unsigned)g_hd_stat.late);
+#endif
+	g_hd = 0;
 	if (g_plm)
 		plm_destroy(g_plm);
 	g_plm = 0;
@@ -101,6 +242,16 @@ static void stop_locked(void)
 /* the frame's planes into a slot, and packed for the GPU */
 static bool slot_fill(Slot *s, const plm_frame_t *f, int index, uint32_t serial)
 {
+#ifdef GOW_GPU
+	if (g_hd) {
+		g_put_frame = f;
+		g_put_to = g_hd_at[s - g_slot];
+		share(put_work, HD_H / 16);
+		s->serial = serial;
+		s->index = index;
+		return true;
+	}
+#endif
 	uint32_t w = f->y.width, h = f->y.height, cw = f->cr.width, ch = f->cr.height;
 	if (!w || !h || cw * 2u < w || ch * 2u < h || w > 2048u)
 		return false;
@@ -188,7 +339,8 @@ static void *decoder_main(void *arg)
 	for (;;) {
 		int cur = (int)g_want - 1;
 		Slot *s = 0;
-		if (g_plm && g_active && !g_eof && !g_closing && g_index >= 0 && g_index < cur + 2 && g_index + 1 >= cur)
+		if (g_plm && g_active && !g_eof && !g_closing && g_index >= 0 && g_index < cur + 2 &&
+			(g_index + 1 >= cur || (g_hd && g_index + 15 >= cur)))
 			s = free_slot_locked(cur);
 		if (!s) {
 			struct timespec ts;
@@ -206,9 +358,23 @@ static void *decoder_main(void *arg)
 		int index = g_index + 1;
 		uint32_t serial = g_serial;
 		pthread_mutex_unlock(&g_mv);
+#ifdef GOW_GPU
+		uint64_t t0 = gow_clock_ns();
+#endif
 		plm_frame_t *f = plm_decode_video(g_plm);
-		bool ok = f && slot_fill(s, f, index, serial);
+		/* (behind the game, a 1280x720 one's frames are decoded and not shown until it's there again) */
+		bool ok = f && (!g_hd || index + 1 >= (int)g_want - 1) && slot_fill(s, f, index, serial);
+#ifdef GOW_GPU
+		uint64_t dt = gow_clock_ns() - t0;
+#endif
 		pthread_mutex_lock(&g_mv);
+#ifdef GOW_GPU
+		if (g_hd && f) {
+			g_hd_stat.frames++;
+			g_hd_stat.ns += dt;
+			g_hd_stat.max_ns = dt > g_hd_stat.max_ns ? dt : g_hd_stat.max_ns;
+		}
+#endif
 		g_busy = false;
 		if (f)
 			g_index = index;
@@ -254,8 +420,38 @@ void gow_movie_open(const char *host_path)
 	}
 #endif
 	char path[300];
-	if (conversion_path(host_path, path, sizeof path)) {
-		g_plm = plm_create_with_filename(path);
+	if (conversion_path(host_path, "movies_x360", path, sizeof path)) {
+#ifdef GOW_GPU
+		char hd[300];
+		if (!g_hd_off && conversion_path(host_path, "movies_x360_720p", hd, sizeof hd)) {
+			int differ = mf_init();
+			static bool said;
+			if (!said)
+				xsdk_log_write("vita: movie: 1280x720 decoder: %s", mf_vmx ? "VMX" : differ ? "scalar (the VMX kernels "
+					"differ here)" : "scalar");
+			said = true;
+			g_plm = plm_create_with_filename(hd);
+			if (g_plm && (plm_get_width(g_plm) != HD_W || plm_get_height(g_plm) != HD_H)) {
+				plm_destroy(g_plm);
+				g_plm = 0;
+			}
+			g_hd = g_plm != 0; /* (before its textures: gxm_gpu.c lets go of those of no movie) */
+			for (int k = 0; k < SLOTS && g_plm; ++k)
+				if (!(g_hd_at[k] = gxm_gpu_movie_plane(k, &g_hd_pitch))) {
+					plm_destroy(g_plm); /* no memory for its frames */
+					g_plm = 0;
+				}
+			g_hd = g_plm != 0;
+			if (g_plm) {
+				memset(&g_hd_stat, 0, sizeof g_hd_stat);
+				memset(g_black, 0, sizeof g_black);
+				strcpy(g_sd_path, path);
+				strcpy(path, hd);
+			}
+		}
+#endif
+		if (!g_plm)
+			g_plm = plm_create_with_filename(path);
 		if (g_plm) {
 			plm_set_audio_enabled(g_plm, 0);
 			plm_set_loop(g_plm, 0);
@@ -305,6 +501,50 @@ static Slot *frame_locked(int n)
 	Slot *s = slot_of_locked(n);
 	if (s)
 		return s;
+#ifdef GOW_GPU
+	if (g_hd && g_index >= 0 && n >= g_index && n <= g_index + 15) {
+		/* the decoding thread is at it, or about to be: a few ms for it, then the frame before stays */
+		struct timespec ts;
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_nsec += 12000000L;
+		if (ts.tv_nsec >= 1000000000L) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000L;
+		}
+		pthread_cond_broadcast(&g_cv);
+		while (!(s = slot_of_locked(n)) && !g_eof && !pthread_cond_timedwait(&g_cv, &g_mv, &ts))
+			;
+		if (s)
+			return s;
+		if (!g_eof && ++g_hd_stat.late > HD_LATE_MAX) {
+			/* the console can't: this movie's 720x480 conversion from here on, and the next movies' */
+			while (g_busy)
+				pthread_cond_wait(&g_cv, &g_mv);
+			plm_t *sd = plm_create_with_filename(g_sd_path);
+			if (sd) {
+				uint32_t hbink = g_hbink, want = g_want;
+				stop_locked();
+				g_hd_off = true;
+				plm_set_audio_enabled(sd, 0);
+				plm_set_loop(sd, 0);
+				g_plm = sd;
+				g_fps = plm_get_framerate(sd);
+				g_hbink = hbink;
+				g_want = want;
+				++g_serial;
+				g_active = 1;
+				xsdk_log_write("vita: movie: 1280x720 is too much here: %s from frame %d on", g_sd_path, n);
+			}
+		}
+		if (g_hd) {
+			Slot *best = g_shown >= 0 ? &g_slot[g_shown] : 0;
+			for (int k = 0; k < SLOTS; ++k)
+				if (g_slot[k].index >= 0 && g_slot[k].index <= n && (!best || g_slot[k].index > best->index))
+					best = &g_slot[k];
+			return best;
+		}
+	}
+#endif
 	while (g_busy)
 		pthread_cond_wait(&g_cv, &g_mv);
 	if ((s = slot_of_locked(n)))
@@ -342,6 +582,24 @@ static Slot *frame_locked(int n)
 			last = &g_slot[k];
 	return last;
 }
+
+#ifdef GOW_GPU
+/* a 1280x720 movie leaves the game's own planes alone: black, once, for a draw of them after its end */
+static void plane_black(const uint32_t t[4], int value)
+{
+	uint32_t h = t[2] >> 16, st = (t[3] & 0xFFFFu) ? (t[3] & 0xFFFFu) : ((t[2] & 0xFFFFu) + 7u) & ~7u;
+	for (int k = 0; k < 6; ++k) {
+		if (g_black[k] == t[0])
+			return;
+		if (!g_black[k]) {
+			g_black[k] = t[0];
+			if (st && h && gow_guest_range_valid(t[0], st * h))
+				memset(G(t[0]), value, st * h);
+			return;
+		}
+	}
+}
+#endif
 
 static void put_plane(const uint32_t t[4], const uint8_t *data, uint32_t pw, uint32_t ph)
 {
@@ -432,18 +690,41 @@ void gow_movie_fill(const uint32_t *y, const uint32_t *cr, const uint32_t *cb)
 		Slot *f = frame_locked((int)g_want - 1);
 		if (f) {
 			g_shown = (int)(f - g_slot);
-			put_plane(y, f->y, f->w, f->h);
-			put_plane(cr, f->cr, f->w / 2u, f->h / 2u);
-			put_plane(cb, f->cb, f->w / 2u, f->h / 2u);
+			if (!g_hd) {
+				put_plane(y, f->y, f->w, f->h);
+				put_plane(cr, f->cr, f->w / 2u, f->h / 2u);
+				put_plane(cb, f->cb, f->w / 2u, f->h / 2u);
+			}
+#ifdef GOW_GPU
+			else {
+				plane_black(y, 0);
+				plane_black(cr, 128);
+				plane_black(cb, 128);
+			}
+#endif
 		}
 		pthread_cond_broadcast(&g_cv); /* the decoder: the game moved on */
 	}
 	pthread_mutex_unlock(&g_mv);
 }
 
+/* the slot of the 1280x720 frame shown (gxm_gpu_movie_plane's), and the frame's identity; -1 without one */
+int gow_movie_hd_slot(uint32_t *id)
+{
+	if (!g_hd)
+		return -1;
+	pthread_mutex_lock(&g_mv);
+	int k = g_hd && g_shown >= 0 && g_slot[g_shown].index >= 0 ? g_shown : -1;
+	if (k >= 0)
+		*id = g_slot[k].serial * 0x9E3779B1u ^ (uint32_t)g_slot[k].index;
+	pthread_mutex_unlock(&g_mv);
+	return k;
+}
+int gow_movie_hd(void) { return g_hd; }
+
 const uint32_t *gow_movie_packed(uint32_t *id, uint32_t *w, uint32_t *h)
 {
-	if (!g_active)
+	if (!g_active || g_hd)
 		return 0;
 	pthread_mutex_lock(&g_mv);
 	const uint32_t *p = 0;
