@@ -317,6 +317,10 @@ GOW_HOT float FZF(float x) {   /* and NaNs become the default NaN (NEON's DN) */
 }
 GOW_HOT float B2F(uint32_t b) { float x; memcpy(&x, &b, 4); return x; }
 GOW_HOT uint32_t F2B(float x) { uint32_t b; memcpy(&b, &x, 4); return b; }
+/* several floats between guest memory and float registers at once (tools/float_groups.py): GOW_FG keeps every store into
+ * the stack's slots before every load from them, so the wait for a store to land is paid once and not once a float */
+typedef union { uint32_t w[8]; float f[8]; } gow_fg_t;
+#define GOW_FG(g) __asm__("" : "+m"(g))
 /* FZF for a value already in a float register (a result, a float local): the same flush and default NaN by a float
  * compare, where FZF's bit test sent the value through memory and back (a load-hit-store stall each way on Xenon).
  * Equal to FZF for all 2^32 inputs; FZF stays for values made from bits (VF_OF), whose test is in integers already.

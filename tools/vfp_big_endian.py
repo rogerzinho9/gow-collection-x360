@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import call_protocol  # noqa: E402
 import call_registers  # noqa: E402
 import flags  # noqa: E402
+import float_groups  # noqa: E402
 import neon_locals  # noqa: E402
 import recomp_hooks  # noqa: E402
 import vfp_scalar  # noqa: E402
@@ -182,7 +183,9 @@ def module(src, names, host, check):
     for name in names:
         with open(os.path.join(src, name), encoding="utf-8") as f:
             texts[name] = convert(f.read(), host, memory)
-    return call_registers.transform(texts, program.startswith("lib"), NAMED, check, None, memory, not host)[0]
+    texts = call_registers.transform(texts, program.startswith("lib"), NAMED, check, None, memory, not host)[0]
+    # (float loads and stores in groups: tools/float_groups.py)
+    return {name: float_groups.transform(text) if name.endswith(".c") else text for name, text in texts.items()}
 
 
 def main(argv):

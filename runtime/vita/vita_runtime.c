@@ -2249,8 +2249,57 @@ float gow_sin_quarter(float x, uint32_t q)
 	}
 	return q & 2u ? -y : y;
 }
+#if defined(__PPC__) || defined(__powerpc__)
+/* how much the float groups (tools/float_groups.py) save on this machine: eight floats read and written back, each by
+ * itself and as two groups, in clocks a float (logged once; under 0.1 ms) */
+static void float_group_times(void)
+{
+	static uint32_t data[8] __attribute__((aligned(128)));
+	typedef union { uint32_t w[8]; float f[8]; } Group;
+	uint64_t best[2] = {~0ull, ~0ull};
+	for (unsigned round = 0; round < 10u; ++round) {
+		const unsigned grouped = round & 1u;
+		uint64_t t = __builtin_ppc_get_timebase();
+		for (unsigned n = 0; n < 50u; ++n) {
+			Group g;
+			if (grouped) {
+				float f[8];
+				for (unsigned i = 0; i < 8u; ++i)
+					g.w[i] = __builtin_bswap32(((volatile uint32_t *)data)[i]);
+				__asm__("" : "+m"(g));
+				for (unsigned i = 0; i < 8u; ++i)
+					f[i] = g.f[i] + 1.0f;
+				for (unsigned i = 0; i < 8u; ++i)
+					g.f[i] = f[i];
+				__asm__("" : "+m"(g));
+				for (unsigned i = 0; i < 8u; ++i)
+					((volatile uint32_t *)data)[i] = __builtin_bswap32(g.w[i]);
+			} else {
+				for (unsigned i = 0; i < 8u; ++i) {
+					g.w[0] = __builtin_bswap32(((volatile uint32_t *)data)[i]);
+					__asm__("" : "+m"(g));
+					g.f[0] = g.f[0] + 1.0f;
+					__asm__("" : "+m"(g));
+					((volatile uint32_t *)data)[i] = __builtin_bswap32(g.w[0]);
+				}
+			}
+		}
+		t = __builtin_ppc_get_timebase() - t;
+		if (t < best[grouped])
+			best[grouped] = t;
+	}
+	/* (3.2 GHz over the timebase's 49.875 MHz; 400 floats a round) */
+	xsdk_log_write("gow: float groups: a float read and written takes %.1f clocks by itself, %.1f in a group of 8",
+		(double)best[0] * 64.16 / 400.0, (double)best[1] * 64.16 / 400.0);
+}
+#endif
 int gow_sin(Cpu *c)
 {
+#if defined(__PPC__) || defined(__powerpc__)
+	static uint32_t timed;
+	if (__builtin_expect(!timed, 0) && !__atomic_exchange_n(&timed, 1u, __ATOMIC_RELAXED))
+		float_group_times();
+#endif
 	enum { S0 = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ };
 	float x = c->vfp.f[S0];
 	if (!(x > -2607.5f && x < 2607.5f) || x == 0.0f)
