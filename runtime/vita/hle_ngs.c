@@ -500,9 +500,13 @@ static void h_voice_state(Cpu *c)
 	} else if (v && ((at9_params(v, &m) && m == A1) || (player_params(v, &m) && m == A1)) && A3 >= 24u) {
 		WR32(A2, v->byte_pos);
 		WR32(A2 + 4, (uint32_t)v->cur_buf);
-		WR32(A2 + 8, (uint32_t)v->since_key_samples);
+		/* the samples of every channel: SCREAM halves the count of a stereo voice (gow2 0x8116bd5e). Counted once, its
+		 * music ran at half its speed for the game: the list of what plays next filled up ("SndStreamBufferLocationTracker
+		 * full!") and the end of a piece, which starts the next one, came late or never */
+		uint32_t ch = (uint32_t)(at9_params(v, 0) ? v->at9_channels : v->pl_channels) == 2u ? 2u : 1u;
+		WR32(A2 + 8, (uint32_t)v->since_key_samples * ch);
 		WR32(A2 + 12, (uint32_t)v->since_key_bytes);
-		WR32(A2 + 16, (uint32_t)v->total_samples);
+		WR32(A2 + 16, (uint32_t)v->total_samples * ch);
 		WR32(A2 + 20, (uint32_t)v->total_bytes);
 	}
 	pthread_mutex_unlock(&g_lock);

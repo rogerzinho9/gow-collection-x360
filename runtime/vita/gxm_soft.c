@@ -4433,6 +4433,40 @@ static const uint16_t *colour_table(uint32_t format, bool ps2, bool alpha)
 	return tab[k];
 }
 
+/* vertices made sixteen at a time in cached memory, then copied to the GPU's write-combined memory two words a store
+ * (word stores reach ~500 MB/s there, 64-bit ones ~880). Put together one vertex at a time on the stack and read back at
+ * once, each waited for its own stores to land: some 1000 clocks a vertex in GoW II's fight with Perseus, 10 to 17 ms a
+ * frame */
+enum { VBLOCK = 16 };
+static inline void vblock_out(volatile uint32_t *o, const uint32_t *b, uint32_t words)
+{
+	uint32_t w = 0;
+	if (!((uintptr_t)o & 7u)) {
+		typedef uint64_t __attribute__((may_alias)) pair;
+		volatile pair *o8 = (volatile pair *)(uintptr_t)o;
+		const pair *b8 = (const pair *)b;
+		for (; w + 8u <= words; w += 8u) {
+			uint64_t a0 = b8[w / 2u], a1 = b8[w / 2u + 1u], a2 = b8[w / 2u + 2u], a3 = b8[w / 2u + 3u];
+			o8[w / 2u] = a0, o8[w / 2u + 1u] = a1, o8[w / 2u + 2u] = a2, o8[w / 2u + 3u] = a3;
+		}
+	}
+	for (; w < words; ++w)
+		o[w] = b[w];
+}
+/* a little-endian word / half at any address (one load on the Xenon) */
+typedef struct { uint32_t v; } __attribute__((packed, may_alias)) vb_u32;
+typedef struct { uint16_t v; } __attribute__((packed, may_alias)) vb_u16;
+static inline uint32_t vb_rd32(const uint8_t *p) { return GOW_LE32(((const vb_u32 *)p)->v); }
+static inline uint32_t vb_rd16(const uint8_t *p) { return GOW_LE16(((const vb_u16 *)p)->v); }
+/* f16_of's float, as its bits, without a float register */
+static inline uint32_t f16_bits(uint32_t h)
+{
+	uint32_t sign = (h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 0x3FFu;
+	if (__builtin_expect(e - 1u < 30u, 1))
+		return sign | (e + 112u) << 23 | m << 13;
+	return fbits(f16_of((uint16_t)h));
+}
+
 /* the vertices of the formats GoW's models and effects use (f32 positions, u8 / u8n colours, f32 / f16 uv, u8 bones,
  * s8n normals), straight from host memory into the GPU's 40-byte vertices: the same values as gpu_mesh's general loop
  * (read_attr), without going through floats for the colours, bones and normals. That loop cost the console about a
@@ -4460,61 +4494,67 @@ static bool convert_fast(volatile uint32_t *o, uint32_t n, const Attr *pos, cons
 		half_one = half_of(ps2 ? 1.f / 255.f : 1.f);
 	uint32_t amin_b = 255u, top = 0;
 	bool any_alpha = false;
-	for (uint32_t v = 0; v < n; ++v, o += GXM_MESH_VERTEX_BYTES / 4u) {
+	enum { VW = GXM_MESH_VERTEX_BYTES / 4 };
+	uint32_t block[VBLOCK * VW] __attribute__((aligned(16)));
+	volatile uint32_t *out = o;
+	uint32_t *b = block;
+	for (uint32_t v = 0; v < n; ++v, b += VW) {
+		if (b == block + VBLOCK * VW) {
+			vblock_out(out, block, VBLOCK * VW);
+			out += VBLOCK * VW;
+			b = block;
+		}
 		const uint8_t *pp = pos->host + (size_t)v * pos->stride;
-		uint32_t w[4];
-		memcpy(w, pp, pos->comps >= 4u ? 16u : 12u);
-		w[0] = GOW_LE32(w[0]), w[1] = GOW_LE32(w[1]), w[2] = GOW_LE32(w[2]);
-		w[3] = pos->comps >= 4u ? GOW_LE32(w[3]) : 0x3F800000u;
-		for (int k = 0; k < 4; ++k)
-			if (((w[k] >> 23) & 0xFFu) >= 0xBCu)
-				w[k] = 0u; /* |x| >= 2^61, infinite or NaN: a vertex not yet written must not reach the GPU as NaN */
-		o[0] = w[0], o[1] = w[1], o[2] = w[2], o[3] = w[3];
+		__builtin_prefetch(pp + 512);
+		uint32_t w0 = vb_rd32(pp), w1 = vb_rd32(pp + 4), w2 = vb_rd32(pp + 8), w3 = pos->comps >= 4u ? vb_rd32(pp + 12) : 0x3F800000u;
+		/* |x| >= 2^61, infinite or NaN: a vertex not yet written must not reach the GPU as NaN */
+#define VB_SANE(x) (((x) & 0x7F800000u) >= 0x5E000000u ? 0u : (x))
+		b[0] = VB_SANE(w0), b[1] = VB_SANE(w1), b[2] = VB_SANE(w2), b[3] = VB_SANE(w3);
+#undef VB_SANE
 		if (col->ok) {
 			const uint8_t *cp = col->host + (size_t)v * col->stride;
-			o[4] = trgb[cp[0]] | (uint32_t)trgb[cp[1]] << 16;
+			b[4] = trgb[cp[0]] | (uint32_t)trgb[cp[1]] << 16;
 			if (col->comps >= 4u) {
-				o[5] = trgb[cp[2]] | (uint32_t)ta[cp[3]] << 16;
+				b[5] = trgb[cp[2]] | (uint32_t)ta[cp[3]] << 16;
 				amin_b = cp[3] < amin_b ? cp[3] : amin_b;
 				any_alpha = true;
 			} else {
-				o[5] = trgb[cp[2]] | half_one << 16;
+				b[5] = trgb[cp[2]] | half_one << 16;
 			}
 		} else {
-			o[4] = o[5] = 0x3C003C00u;
+			b[4] = b[5] = 0x3C003C00u;
 		}
 		if (uv->ok) {
 			const uint8_t *up = uv->host + (size_t)v * uv->stride;
 			if (uv->format == 9u) {
-				uint32_t t2[2];
-				memcpy(t2, up, 8);
-				o[6] = GOW_LE32(t2[0]), o[7] = GOW_LE32(t2[1]);
+				b[6] = vb_rd32(up), b[7] = vb_rd32(up + 4);
 			} else {
-				o[6] = fbits(f16_of((uint16_t)(up[0] | up[1] << 8)));
-				o[7] = fbits(f16_of((uint16_t)(up[2] | up[3] << 8)));
+				b[6] = f16_bits(vb_rd16(up));
+				b[7] = f16_bits(vb_rd16(up + 2));
 			}
 		} else {
-			o[6] = o[7] = 0u;
+			b[6] = b[7] = 0u;
 		}
 		if (bone->ok) {
 			const uint8_t *bp = bone->host + (size_t)v * bone->stride;
 			uint32_t b0 = bp[0] & 15u, b1 = bp[1] & 15u;
-			o[8] = b0 | b1 << 8;
+			b[8] = b0 | b1 << 8;
 			top = b0 > top ? b0 : top;
 			top = b1 > top ? b1 : top;
 		} else {
-			o[8] = 0u;
+			b[8] = 0u;
 		}
 		if (nrm->ok) {
 			/* s8n as it is (snorm8_of of its float is the same byte, -128 aside) */
 			const uint8_t *np = nrm->host + (size_t)v * nrm->stride;
 			uint32_t x = np[0] == 0x80u ? 0x81u : np[0], y = np[1] == 0x80u ? 0x81u : np[1];
 			uint32_t z = np[2] == 0x80u ? 0x81u : np[2];
-			o[9] = x | y << 8 | z << 16;
+			b[9] = x | y << 8 | z << 16;
 		} else {
-			o[9] = 0x7Fu << 16; /* (0, 0, 1) */
+			b[9] = 0x7Fu << 16; /* (0, 0, 1) */
 		}
 	}
+	vblock_out(out, block, (uint32_t)(b - block));
 	float amin = 1.f;
 	if (any_alpha) {
 		float a = col->format == 4u ? (float)amin_b * (1.f / 255.f) : (float)amin_b;
@@ -5324,6 +5364,64 @@ static float native_alpha_min(const NativeAttr *a, const uint32_t *sbase, const 
 	return lo >= 0x3BC0u ? 1.f : 0.f; /* (0.97: only solid or not is asked) */
 }
 
+/* the vertices of a native draw a column (a word of the vertex) at a time, sixteen vertices a block (vblock_out): each
+ * word is one byte-reversed load from the game's stream, or a half and the constant beside it. row0: the constants, as
+ * bytes of the vertex. false: an attribute that doesn't fall on words so (the loops below then) */
+static bool native_columns(volatile uint32_t *o, uint32_t n, uint32_t ow, const uint32_t *row0, const NativeAttr *at, uint32_t na,
+	const uint8_t *const *hp, const uint32_t *nbs, const uint32_t *sstride)
+{
+	struct { const uint8_t *q; uint32_t step, fixed; int kind; } col[32]; /* kind 0 constant, 1 word, 2 half */
+	if (ow > 32u)
+		return false;
+	for (uint32_t w = 0; w < ow; ++w) {
+		uint32_t x;
+		memcpy(&x, row0 + w, 4);
+		col[w].q = 0, col[w].step = 0, col[w].fixed = GOW_LE32(x), col[w].kind = 0;
+	}
+	for (uint32_t i = 0; i < na; ++i) {
+		if ((at[i].slot & 3u) || (nbs[i] & 1u) || (at[i].slot + nbs[i] + 3u) / 4u > ow)
+			return false;
+		for (uint32_t k = 0; k < nbs[i]; k += 4u) {
+			uint32_t w = (at[i].slot + k) / 4u;
+			if (col[w].kind)
+				return false;
+			col[w].q = hp[i] + k;
+			col[w].step = sstride[at[i].stream];
+			col[w].kind = nbs[i] - k >= 4u ? 1 : 2;
+			col[w].fixed &= 0xFFFF0000u;
+		}
+	}
+	uint32_t block[VBLOCK * 32] __attribute__((aligned(16)));
+	for (uint32_t v = 0; v < n; v += VBLOCK, o += VBLOCK * ow) {
+		const uint32_t m = n - v < VBLOCK ? n - v : VBLOCK;
+		for (uint32_t i = 0; i < na; ++i) {
+			/* the block after next */
+			const uint32_t step = sstride[at[i].stream];
+			const uint8_t *q = hp[i] + (size_t)(v + 2u * VBLOCK) * step;
+			if (i && at[i].stream == at[i - 1u].stream)
+				continue;
+			for (uint32_t k = 0; k < VBLOCK * step; k += 128u)
+				__builtin_prefetch(q + k);
+		}
+		for (uint32_t w = 0; w < ow; ++w) {
+			uint32_t *b = block + w;
+			const uint32_t step = col[w].step, fixed = col[w].fixed;
+			const uint8_t *q = col[w].q + (size_t)v * step;
+			if (col[w].kind == 1)
+				for (uint32_t k = 0; k < m; ++k, b += ow, q += step)
+					*b = vb_rd32(q);
+			else if (col[w].kind == 2)
+				for (uint32_t k = 0; k < m; ++k, b += ow, q += step)
+					*b = vb_rd16(q) | fixed;
+			else
+				for (uint32_t k = 0; k < m; ++k, b += ow)
+					*b = fixed;
+		}
+		vblock_out(o, block, m * ow);
+	}
+	return true;
+}
+
 /* soft edges (native_soft_edge) kept until the scene's solid meshes are drawn: they write no depth, so what came after
  * them covered them */
 static struct SoftEdge { GxmGpuNative n; uint32_t frame, target, ikey[3], vkey[3]; } g_soft_edges[32];
@@ -5552,7 +5650,7 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 		}
 		/* the row every vertex starts from: zeros, and the components GXM fills, as it fills them (the last one 1:
 		 * u8n/s8n/u16n/s16n at their 1.0, f16 1.0, the plain integers 1) */
-		uint8_t row0[128];
+		uint8_t row0[128] __attribute__((aligned(8)));
 		memset(row0, 0, out_stride);
 		for (uint32_t i = 0; i < na && !direct; ++i) {
 			uint32_t es = at[i].format == 9u ? 4u : at[i].format == 8u || (at[i].format >= 2u && at[i].format <= 3u) ||
@@ -5584,8 +5682,8 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 		/* the common case on its own: every attribute straight from host memory and a whole number of 8-byte pairs a
 		 * vertex, the row put together in words and stored two words at a time (the general loop below, a memcpy of a
 		 * size known only at run time per attribute and a 4-byte store per word, took ~8 ms a frame in GoW II's fights) */
-		bool fast_done = false;
-		if (!direct && host_ok && !(ow & 1u) && ow <= 32u && !((uintptr_t)o & 7u)) {
+		bool fast_done = !direct && host_ok && native_columns(o, need, ow, (const uint32_t *)row0, at, na, hp, nbs, sstride);
+		if (!fast_done && !direct && host_ok && !(ow & 1u) && ow <= 32u && !((uintptr_t)o & 7u)) {
 			uint32_t row0w[32], roww[32], strd[16];
 			memcpy(row0w, row0, out_stride);
 			for (uint32_t i = 0; i < na; ++i)
