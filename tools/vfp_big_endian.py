@@ -174,6 +174,25 @@ def convert(text, host=False, memory=None):
 NAMED = re.findall(r"void (gow\d_[0-9a-f]+)\(Cpu \*c\);", recomp_hooks.DECLS)
 
 
+# NEON's flush of each operand and each result, left to the FPU itself (FZN in rt.h: nothing on the console, whose guest
+# threads run with the FPSCR's NI bit, as the Vita's run with FZ): a vmul.f32 of a q register made sixteen float compares,
+# each with a branch that waits for it, the most of the work in the games' vector math. The functions the runtime checks
+# its native versions against (tools/recomp_hooks.py) keep the exact test.
+FUNC_HEAD = re.compile(r"^(?:static )?(?:uint64_t|void|uint32_t) (\w+?)(?:_q)?\(Cpu \*c[^;\n]*\{", re.M)
+DSB = re.compile(r"(/\* dsb sy \*/\n)\t__atomic_thread_fence\(__ATOMIC_SEQ_CST\);")
+
+
+def light_floats(text, game):
+    heads = list(FUNC_HEAD.finditer(text))
+    out = [text[:heads[0].start()]] if heads else [text]
+    for i, m in enumerate(heads):
+        body = text[m.start():heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+        out.append(body if m.group(1) in recomp_hooks.HOOKS else body.replace("FZR(", "FZN("))
+    text = "".join(out)
+    # the games' dsb (both games' render command list: one before each command is linked in, and the reader's): GOW_DSB
+    return DSB.sub(r"\1\tGOW_DSB();", text) if game else text
+
+
 def module(src, names, host, check):
     """a module's files, converted, its calls last of all and as a whole (tools/call_registers.py)"""
     program = os.path.basename(os.path.dirname(names[0])).replace("_linked", "")
@@ -185,7 +204,9 @@ def module(src, names, host, check):
             texts[name] = convert(f.read(), host, memory)
     texts = call_registers.transform(texts, program.startswith("lib"), NAMED, check, None, memory, not host)[0]
     # (float loads and stores in groups: tools/float_groups.py)
-    return {name: float_groups.transform(text) if name.endswith(".c") else text for name, text in texts.items()}
+    game = not program.startswith("lib") and program != "eboot"
+    return {name: light_floats(float_groups.transform(text), game) if name.endswith(".c") else text
+            for name, text in texts.items()}
 
 
 def main(argv):

@@ -63,6 +63,7 @@ void gow_vita_tls_free(uint32_t block);
 #include <setjmp.h>
 /* The current host thread's unwind target for gow_vita_stop (0: none), and the last stop's reason. */
 jmp_buf **gow_vita_unwind_slot(void);
+void gow_fp_mode(void); /* the calling thread's FPU as the Vita runs a game's thread (denormals flushed) */
 const char *gow_vita_stop_reason(void);
 
 /* HLE registry: every hle_*.c contributes a table, searched by name. */

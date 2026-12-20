@@ -911,31 +911,43 @@ static uint32_t step_vblanks(uint32_t n)
 		 * by a few percent, smoothly), back to 30 after a second under 31.7 ms; 60 after two seconds under 15 ms,
 		 * down from it after 4 frames over (as before), and each time 60 lasts under 10 s the next try waits twice
 		 * as long (2 s up to 32 s; 30 s at 60 resets it) */
-		static uint32_t up_wait = 120u, at_sixty, flips;
+		/* (19 December) GoW II's fights stayed at 20 with 30 to 35 ms of work a frame (half of the slow windows of the
+		 * console's log): back to 30 asked for 60 frames in a row under 31.7 ms, and one over, every few frames in a
+		 * fight, started the count again. Now 20 only over 40 ms, back under 35, and a frame over takes back four of
+		 * the count instead of all; a return to 30 that lasts under 10 s doubles the next wait (1 up to 8 s), so the
+		 * cadence doesn't go back and forth around an edge */
+		static uint32_t up_wait = 120u, at_sixty, at_thirty = 600u, back_wait = 60u, flips;
 		wema += (work - wema) * 0.2f;
 		float need = wema / 16.667f; /* vblanks of work a frame */
 		if (hold)
 			--hold;
 		if (cadence == 1.f && ++at_sixty == 1800u)
 			up_wait = 120u;
+		if (cadence == 2.f)
+			++at_thirty;
 		float was_cadence = cadence;
-		if (cadence < 3.f && need > (cadence == 1.f ? 1.05f : 2.25f)) {
+		if (cadence < 3.f && need > (cadence == 1.f ? 1.05f : 2.4f)) {
 			calm = 0;
 			if (++over >= (cadence == 1.f ? 4u : 60u)) {
 				if (cadence == 1.f && at_sixty < 600u)
 					up_wait = up_wait * 2u > 1920u ? 1920u : up_wait * 2u;
+				if (cadence == 2.f) {
+					back_wait = at_thirty < 300u ? (back_wait * 2u > 160u ? 160u : back_wait * 2u) : 60u;
+					at_thirty = 0;
+				}
 				cadence += 1.f;
 				over = 0;
-				hold = cadence == 2.f ? up_wait : 60u;
+				hold = cadence == 2.f ? up_wait : 20u;
 			}
-		} else if (cadence > 1.f && !hold && need <= (cadence == 3.f ? 1.9f : 0.9f)) {
+		} else if (cadence > 1.f && !hold && need <= (cadence == 3.f ? 2.1f : 0.9f)) {
 			over = 0;
-			if (++calm >= (cadence == 3.f ? 60u : 120u)) {
+			if (++calm >= (cadence == 3.f ? back_wait : 120u)) {
 				cadence -= 1.f;
 				calm = 0;
 			}
 		} else {
-			calm = over = 0;
+			over = 0;
+			calm = cadence == 3.f && calm > 4u ? calm - 4u : 0u;
 		}
 		if (cadence != was_cadence) {
 			at_sixty = 0;

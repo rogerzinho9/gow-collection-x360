@@ -1811,6 +1811,25 @@ bool gow_vita_runtime_init(void)
 
 static Cpu g_main;
 
+/* The Vita runs its threads with FPSCR.FZ: denormals are 0. The Xenon's FPU does it with the FPSCR's NI bit, kept for
+ * each thread: called at the start of every thread that runs the game's code, whose vector math (rt.h's FZN) no longer
+ * tests each value for it. Said once in the log, with what the FPU did with a denormal result: if it keeps them, they
+ * only go on as the tiny numbers they are (comparisons and reciprocal estimates still flush theirs). */
+void gow_fp_mode(void)
+{
+#if defined(__PPC__) || defined(__powerpc__)
+	__asm__ volatile("mtfsb1 29" ::: "memory");
+#elif defined(GOW_HW_FLUSH) && defined(__SSE2__)
+	if (!getenv("GOW_KEEP_DENORMALS")) /* (the PC's test of both cases) */
+		__builtin_ia32_ldmxcsr(__builtin_ia32_stmxcsr() | 0x8040u);
+#endif
+	static uint32_t said;
+	if (__atomic_exchange_n(&said, 1u, __ATOMIC_RELAXED) == 0u) {
+		volatile float a = 1e-30f, b = 1e-10f, r = a * b;
+		xsdk_log_write("gow: FPU: denormal results %s", r == 0.f ? "flushed to 0 (as on the Vita)" : "kept");
+	}
+}
+
 static uint32_t run_entry(const char *what, uint32_t entry, uint32_t stack_bytes)
 {
 	GuestFnQ f = recomp_lookup(entry & ~1u);
@@ -1824,6 +1843,7 @@ static uint32_t run_entry(const char *what, uint32_t entry, uint32_t stack_bytes
 	c.r[13] = stack + stack_bytes - 16u;
 	c.r[14] = 0xfffffffeu;
 	c.fpscr = 0x03000000u; /* RunFast, as the Vita runs user code */
+	gow_fp_mode();
 	xsdk_log_write("vita: %s 0x%08X starts", what, (unsigned)entry);
 	gow_vita_status_set("Running %s 0x%08X", what, (unsigned)entry);
 	/* On the Vita each module_start runs on a thread of its own, which may end with sceKernelExitThread: that

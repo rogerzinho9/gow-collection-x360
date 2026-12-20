@@ -201,20 +201,23 @@ static void mx_init(Obj *o, uint32_t count)
 
 /* diagnostics: each thread's last lock operations (op, work area, the import call they were at), dumped with the
  * mutexes held when the game stops drawing */
-static struct {
-	char op;
-	uint32_t work;
-	uint64_t k;
-} g_lockhist[32][24];
-static uint32_t g_lockhist_n[32];
+static struct LockHist {
+	struct {
+		char op;
+		uint32_t work;
+		uint64_t k;
+	} e[24];
+	uint32_t n;
+} __attribute__((aligned(128))) g_lockhist[32]; /* (a thread's own cache lines: the counts side by side in one line went
+                                                 * between the cores at every lock) */
 static void lock_note_of(uint32_t me, char op, uint32_t work)
 {
 	if (me >= 32u)
 		return;
-	uint32_t i = g_lockhist_n[me]++ % 24u;
-	g_lockhist[me][i].op = op;
-	g_lockhist[me][i].work = work;
-	g_lockhist[me][i].k = gow_vita_import_calls();
+	uint32_t i = g_lockhist[me].n++ % 24u;
+	g_lockhist[me].e[i].op = op;
+	g_lockhist[me].e[i].work = work;
+	g_lockhist[me].e[i].k = gow_vita_import_calls();
 }
 static void lock_note(char op, uint32_t work) { lock_note_of(mutex_self(), op, work); }
 static void gow_hle_block_begin_from(uint32_t prefer, void *from);
@@ -433,14 +436,14 @@ void gow_hle_dump_mutexes(void)
 	/* each thread's last lock operations: L locked, w waits for it, T tried and took, t tried and failed, U unlocked,
 	 * C let go to wait on a condition, - turn given (to the thread after it), + turn taken */
 	for (uint32_t id = 1; id < 32u; ++id) {
-		uint32_t n = g_lockhist_n[id];
+		uint32_t n = g_lockhist[id].n;
 		if (!n)
 			continue;
 		char line[600];
 		size_t o = (size_t)snprintf(line, sizeof line, "vita:   locks of thread id %u:", (unsigned)id);
 		for (uint32_t j = n > 24u ? n - 24u : 0u; j < n && o < sizeof line - 24u; ++j)
-			o += (size_t)snprintf(line + o, sizeof line - o, " %c%X@%u", g_lockhist[id][j % 24u].op,
-				(unsigned)(g_lockhist[id][j % 24u].work & 0xFFFFu), (unsigned)(g_lockhist[id][j % 24u].k % 100000u));
+			o += (size_t)snprintf(line + o, sizeof line - o, " %c%X@%u", g_lockhist[id].e[j % 24u].op,
+				(unsigned)(g_lockhist[id].e[j % 24u].work & 0xFFFFu), (unsigned)(g_lockhist[id].e[j % 24u].k % 100000u));
 		xsdk_log_write("%s", line);
 	}
 }
@@ -1094,6 +1097,7 @@ static void *thread_main(void *arg)
 	c.r[13] = o->base ? (o->base & ~7u) : (o->stack + o->stack_size - 16u);
 	c.r[14] = 0xfffffffeu;
 	c.fpscr = 0x03000000u;
+	gow_fp_mode();
 	jmp_buf unwind;
 	*gow_vita_unwind_slot() = &unwind;
 	int how = setjmp(unwind);

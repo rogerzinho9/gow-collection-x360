@@ -264,11 +264,12 @@ GOW_HOT uint32_t F2U(double x) { if (x != x || x <= 0) return 0; if (x >= 429496
 /* exclusive access (ldrex/strex): a per-thread monitor holding the address and the value the
  * load saw; the store is a compare-and-swap against that value (fails if another thread changed it
  * meanwhile, as the hardware monitor would; an ABA change in between goes unnoticed, which the
- * lock-free code compilers emit for atomics tolerates) */
+ * lock-free code compilers emit for atomics tolerates). The ARM's exclusives order nothing by themselves (the code has
+ * its dmb beside them, a full fence here): acquire and release, without an hwsync of their own at each */
 extern __thread uint32_t recomp_excl_addr, recomp_excl_val;
 extern __thread int recomp_excl_valid;
 static inline uint32_t LDREX(uint32_t a) {
-	uint32_t v = GOW_LE32(__atomic_load_n((uint32_t *)G(a), __ATOMIC_SEQ_CST));
+	uint32_t v = GOW_LE32(__atomic_load_n((uint32_t *)G(a), __ATOMIC_ACQUIRE));
 	recomp_excl_addr = a; recomp_excl_val = v; recomp_excl_valid = 1;
 	return v;
 }
@@ -276,13 +277,13 @@ static inline uint32_t STREX(uint32_t a, uint32_t v) {
 	if (!recomp_excl_valid || recomp_excl_addr != a) return 1;
 	recomp_excl_valid = 0;
 	uint32_t expect = GOW_LE32(recomp_excl_val);
-	return __atomic_compare_exchange_n((uint32_t *)G(a), &expect, GOW_LE32(v), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+	return __atomic_compare_exchange_n((uint32_t *)G(a), &expect, GOW_LE32(v), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : 1;
 }
 static inline void CLREX(void) { recomp_excl_valid = 0; }
 /* 64-bit exclusive pair (ldrexd/strexd): the same monitor over a doubleword */
 extern __thread uint64_t recomp_excl_val64;
 static inline uint64_t LDREXD(uint32_t a) {
-	uint64_t v = GOW_LE64(__atomic_load_n((uint64_t *)G(a), __ATOMIC_SEQ_CST));
+	uint64_t v = GOW_LE64(__atomic_load_n((uint64_t *)G(a), __ATOMIC_ACQUIRE));
 	recomp_excl_addr = a; recomp_excl_val64 = v; recomp_excl_valid = 2;
 	return v;
 }
@@ -290,12 +291,12 @@ static inline uint32_t STREXD(uint32_t a, uint64_t v) {
 	if (recomp_excl_valid != 2 || recomp_excl_addr != a) return 1;
 	recomp_excl_valid = 0;
 	uint64_t expect = GOW_LE64(recomp_excl_val64);
-	return __atomic_compare_exchange_n((uint64_t *)G(a), &expect, GOW_LE64(v), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+	return __atomic_compare_exchange_n((uint64_t *)G(a), &expect, GOW_LE64(v), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : 1;
 }
 /* byte and halfword exclusives (ldrexb/strexb, ldrexh/strexh): the same monitor over 1 or 2 bytes */
 #define RECOMP_EXCL_NARROW(N, T, K, SWAP) \
 static inline uint32_t LDREX##N(uint32_t a) { \
-	T v = (T)SWAP(__atomic_load_n((T *)G(a), __ATOMIC_SEQ_CST)); \
+	T v = (T)SWAP(__atomic_load_n((T *)G(a), __ATOMIC_ACQUIRE)); \
 	recomp_excl_addr = a; recomp_excl_val = v; recomp_excl_valid = K; \
 	return v; \
 } \
@@ -303,7 +304,7 @@ static inline uint32_t STREX##N(uint32_t a, uint32_t v) { \
 	if (recomp_excl_valid != K || recomp_excl_addr != a) return 1; \
 	recomp_excl_valid = 0; \
 	T expect = (T)SWAP((T)recomp_excl_val); \
-	return __atomic_compare_exchange_n((T *)G(a), &expect, (T)SWAP((T)v), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1; \
+	return __atomic_compare_exchange_n((T *)G(a), &expect, (T)SWAP((T)v), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : 1; \
 }
 #define GOW_LE8(x) ((uint8_t)(x))
 RECOMP_EXCL_NARROW(B, uint8_t, 3, GOW_LE8)
@@ -331,6 +332,22 @@ GOW_HOT float FZR(float x) {
 		return x != x ? B2F(0x7fc00000u) : x * 0.0f;
 	return x;
 }
+/* FZR where the FPU flushes by itself (tools/vfp_big_endian.py light_floats): the console's guest threads run with the
+ * FPSCR's NI bit (gow_fp_mode, vita_runtime.c) as the Vita's run with FZ and DN. NaNs go through with their payload, as
+ * with DNS. The tests by bits (comparisons, the reciprocal estimates) stay as they are and flush their operands. */
+#if defined(__powerpc__) || defined(__PPC__) || defined(GOW_HW_FLUSH)
+#define FZN(x) (x)
+#else
+#define FZN(x) FZR(x)
+#endif
+/* the games' dsb sy: around the links of the list of commands one thread writes and another reads. What it orders there
+ * is stores after stores and loads after loads, lwsync's part; the full hwsync waits for every store to land, and came
+ * before each command of each mesh on the main thread. */
+#if defined(__powerpc__) || defined(__PPC__)
+#define GOW_DSB() __atomic_thread_fence(__ATOMIC_ACQ_REL)
+#else
+#define GOW_DSB() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 /* a d register kept as its two singles in float locals (tools/vfp_scalar.py): hi and lo are its upper and lower halves */
 #define VGETD(hi, lo) (((uint64_t)F2B(hi) << 32) | (uint64_t)F2B(lo))
 #define VSETD(hi, lo, x) do { uint64_t vsd_t = (x); hi = B2F((uint32_t)(vsd_t >> 32)); lo = B2F((uint32_t)vsd_t); } while (0)
