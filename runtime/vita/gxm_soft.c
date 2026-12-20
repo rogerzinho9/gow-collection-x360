@@ -2275,12 +2275,48 @@ void gxm_soft_button_image(int button, uint32_t *rgba, int size)
 		}
 }
 
+#ifdef UI_XBOX
+/* the title screens' way back to the collection (hle_sys.c gow_hle_return_offered): "X = Collection Menu" to the right
+ * of "A = Select", drawn with that A, while in the frame before it was the only button (the difficulty and the saves
+ * have a Y too, the options no A) */
+static void title_return(GxmSoftState *s, float x0, float y0, float x1, float y1, int button, float alpha,
+	const GxmGpuDraw *st)
+{
+	static uint32_t frame;
+	static bool a, other, alone;
+	const float w = (float)s->target_width, h = (float)s->target_height, cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+	if (frame != g_frame) {
+		alone = a && !other && g_frame - frame <= 2u;
+		a = other = false;
+		frame = g_frame;
+	}
+	if (button != 0 || cx > w * 0.12f || cy < h * 0.84f) {
+		other = true;
+		return;
+	}
+	if (a || w < 600.f || !gow_hle_title_screen())
+		return;
+	a = true;
+	if (!alone || other)
+		return;
+	const float x = cx + w * 0.29f, lh = h * 0.088f; /* the label's letters as high as the game's */
+	gxm_gpu_button(x - (x1 - x0) * 0.5f, y0, x + (x1 - x0) * 0.5f, y1, 2, alpha, st);
+	gxm_gpu_return_label(x + w * 0.02f, cy - lh * 0.55f, x + w * 0.42f, cy + lh * 0.45f, gow_lang(), alpha, st);
+	gow_hle_return_offered();
+	static bool said;
+	if (!said)
+		xsdk_log_write("vita: GXM: the title screen: X = the collection's menu offered, beside the A at %.0f,%.0f", cx, cy);
+	said = true;
+}
+#endif
+
 static void draw_xbox_button(GxmSoftState *s, float x0, float y0, float x1, float y1, int button, float alpha)
 {
 #ifdef UI_XBOX
 	if (UI_ON()) {
 		GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
 		gxm_gpu_button(x0, y0, x1, y1, button, alpha, &st);
+		title_return(s, x0, y0, x1, y1, button, alpha, &st);
 		return;
 	}
 #endif
@@ -3109,6 +3145,36 @@ static struct { /* the stone disc drawn last */
 } g_stone;
 
 /* a layer's colour: 0 A (blue), 1 B (red), 2 X (pink), 3 Y (green); 4 dark (a shadow layer); -1 other */
+static int qte_colour(const float c[4]);
+/* (20 December, the console's photos: the prompt to press the circle again and again still had its disc behind the B
+ * and a red smear on both sides) true for a plate (64x64) or a quarter of the glow (128x128) of GoW II's prompt whose
+ * button shows: the glow's four quarters meet at the prompt's middle and grow outwards, so their own middles leave its
+ * place, and the title-safe area moved the lower right one away (g_safe_dx: taken back here). A prompt's plates come
+ * before its button: in the first two frames they are left out, as nothing tells yet which button follows */
+static bool qte_plate(GxmSoftState *s, uint32_t count, uint32_t tw, uint32_t th, float lx, float ly, float hx, float hy)
+{
+	static struct { uint32_t frame, first, target; } plate;
+	static int gow2 = -1;
+	if (gow2 < 0)
+		gow2 = !strcmp(gow_vita_program(), "gow2");
+	const bool disc = tw == 64u && th == 64u, glow = tw == 128u && th == 128u;
+	if (!gow2 || count != 6u || !(disc || glow) || hx - lx < 24.f || hx - lx > 170.f || hy - ly < 12.f || hy - ly > 90.f)
+		return false;
+	lx -= g_safe_dx; hx -= g_safe_dx;
+	ly -= g_safe_dy; hy -= g_safe_dy;
+	const float cx = (g_qte.x0 + g_qte.x1) * 0.5f, cy = (g_qte.y0 + g_qte.y1) * 0.5f;
+	if (g_qte.on && g_qte.target == s->target && g_frame - g_qte.frame <= 45u && cx > lx - 14.f && cx < hx + 14.f &&
+		cy > ly - 14.f && cy < hy + 14.f)
+		return true;
+	if (!disc)
+		return false;
+	if (plate.target != s->target || g_frame - plate.frame > 3u)
+		plate.first = g_frame;
+	plate.target = s->target;
+	plate.frame = g_frame;
+	return g_frame - plate.first < 2u;
+}
+
 static int qte_colour(const float c[4])
 {
 	float r = c[0], g = c[1], b = c[2], hi = fmaxf(r, fmaxf(g, b)), lo = fminf(r, fminf(g, b));
@@ -3438,8 +3504,10 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 		g_stone.gow2 = true;
 		if (key_qte_at(s->target, lx, ly, hx, hy))
 			return true; /* (under the B on a key's place: the B alone) */
-		return false;
+		return UI_ON() && qte_plate(s, count, d->tw, d->th, lx, ly, hx, hy);
 	}
+	if (UI_ON() && !flat && !d->vp.model && qte_plate(s, count, d->tw, d->th, lx, ly, hx, hy))
+		return true;
 #endif
 	if (hx - lx < 160.f && hy - ly < 160.f && hx - lx > 4.f)
 		symbol_seen(d, count, lx, ly, hx, hy, ucol, flat, g_icon.held && g_icon.target == s->target);
@@ -4612,8 +4680,31 @@ static inline int32_t float_order(uint32_t u)
  * microsecond a vertex, and the effects (the blades' fire, ~15000 vertices) are made again every frame. false: a format
  * it doesn't take (the general loop then).
  * Colours of four floats: the sprites that show the screen through them (GoW II's fights, up to 14000 vertices a frame
- * made anew) went to the general loop, 0.88 microseconds a vertex on the console where the others take 0.08. Not in the
- * PS2's scale: *over tells that a colour was over 1.5, which makes the program one of those */
+ * made anew) went to the general loop, 0.88 microseconds a vertex on the console where the others take 0.08. *over tells
+ * that a colour was over 1.5, which makes the program one in the PS2's scale: to be called again with ps2 (those sprites
+ * are: first refused here, they stayed at 8.6 ms a draw) */
+
+/* a float's bits times 1/128 and times 1/255.f, as the FPU rounds them, without a float register; what's too small for a
+ * half comes out 0 */
+static inline uint32_t bits_128th(uint32_t u)
+{
+	uint32_t m = u & 0x7FFFFFFFu;
+	return m >= 0x7F800000u ? u : m < 0x05000000u ? u & 0x80000000u : u - 0x03800000u;
+}
+static inline uint32_t bits_255th(uint32_t u)
+{
+	uint32_t m = u & 0x7FFFFFFFu;
+	if (m >= 0x7F800000u)
+		return u;
+	if (m < 0x05000000u)
+		return u & 0x80000000u;
+	uint64_t p = (uint64_t)((m & 0x7FFFFFu) | 0x800000u) * 0x808081u; /* 1/255.f: 0x3B808081 */
+	uint32_t up = (uint32_t)(p >> 47), sh = 23u + up, e = (m >> 23) - 8u + up, q = (uint32_t)(p >> sh);
+	uint32_t rest = (uint32_t)(p & (((uint64_t)1 << sh) - 1u)), mid = 1u << (sh - 1u);
+	q += rest > mid || (rest == mid && (q & 1u));
+	return (u & 0x80000000u) | ((e << 23) + (q - 0x800000u)); /* (a carry goes into the exponent) */
+}
+
 static bool convert_fast(volatile uint32_t *o, uint32_t n, const Attr *pos, const Attr *col, const Attr *uv,
 	const Attr *bone, const Attr *nrm, bool ps2, float *amin_out, uint32_t *top_out, bool *over)
 {
@@ -4621,7 +4712,7 @@ static bool convert_fast(volatile uint32_t *o, uint32_t n, const Attr *pos, cons
 	if (!pos->ok || !pos->host || pos->format != 9u || pos->comps < 3u)
 		return false;
 	const bool colf = col->ok && col->format == 9u;
-	if (colf && (!col->host || ps2 || col->comps != 4u))
+	if (colf && (!col->host || col->comps != 4u))
 		return false;
 	if (col->ok && !colf && (!col->host || (col->format != 0u && col->format != 4u) || col->comps < 3u))
 		return false;
@@ -4661,10 +4752,12 @@ static bool convert_fast(volatile uint32_t *o, uint32_t n, const Attr *pos, cons
 		if (colf) {
 			const uint8_t *cp = col->host + (size_t)v * col->stride;
 			uint32_t c0 = vb_rd32(cp), c1 = vb_rd32(cp + 4), c2 = vb_rd32(cp + 8), c3 = vb_rd32(cp + 12);
+			if (ps2)
+				c0 = bits_128th(c0), c1 = bits_128th(c1), c2 = bits_128th(c2), c3 = bits_255th(c3);
 			b[4] = half_bits(c0) | half_bits(c1) << 16;
 			b[5] = half_bits(c2) | half_bits(c3) << 16;
 #define VB_OVER(x) ((x) - 0x3FC00001u <= 0x7F800000u - 0x3FC00001u) /* over 1.5, not a NaN */
-			if (__builtin_expect(VB_OVER(c0) | VB_OVER(c1) | VB_OVER(c2) | VB_OVER(c3), 0)) {
+			if (!ps2 && __builtin_expect(VB_OVER(c0) | VB_OVER(c1) | VB_OVER(c2) | VB_OVER(c3), 0)) {
 				*over = true;
 				return false;
 			}
@@ -4929,7 +5022,7 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 				ps2 = true;
 			}
 		}
-		if (!one_pass)
+		if (!one_pass || (ps2 && !fast))
 			fast = convert_fast(o, n, &pos, &col, &uv, &bone, &nrm, ps2, &amin, &top_bone, &over);
 		for (uint32_t v = 0; v < n && !fast; ++v, o += GXM_MESH_VERTEX_BYTES / 4u) {
 			float p[4] = {0, 0, 0, 1}, c[4] = {1, 1, 1, 1}, t[4] = {0, 0, 0, 0}, bi[4] = {0, 0, 0, 0};
@@ -5662,6 +5755,10 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	const GxmGpuShader *vs = L->vs, *ps = native_pixel(fp);
 	if (!ps)
 		NATIVE_FAIL(3);
+	/* (20 December, the console's log) the sprites that show the screen through them (BlurParticle: the fights' heat and
+	 * blows) were refused only when drawn, their ~9000 vertices converted for nothing, then again by gpu_mesh */
+	if (gxm_gpu_reads_target(ps, s->textures))
+		NATIVE_FAIL(98);
 	GxmGpuNative n;
 	memset(&n, 0, sizeof n);
 	n.vs = vs;

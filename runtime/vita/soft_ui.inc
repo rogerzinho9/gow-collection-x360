@@ -82,6 +82,15 @@ static void gxm_gpu_name(float x0, float y0, float x1, float y1, int which, floa
 		y0, x1, y1, alpha);
 }
 
+static void gxm_gpu_return_label(float x0, float y0, float x1, float y1, int language, float alpha, const GxmGpuDraw *st)
+{
+	extern const unsigned gow_xbox_return_w, gow_xbox_return_h;
+	extern const uint32_t gow_xbox_returns[];
+	(void)st;
+	ui_image(gow_xbox_returns + (size_t)language * gow_xbox_return_w * gow_xbox_return_h, gow_xbox_return_w,
+		gow_xbox_return_h, x0, y0, x1, y1, alpha);
+}
+
 static void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *st)
 {
 	(void)x0; (void)y0; (void)x1; (void)y1; (void)st;

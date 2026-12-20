@@ -102,6 +102,11 @@ void gow_hle_touch_set(bool front, bool rear);
 bool gow_hle_pstv(void);
 /* the games' language (hle_sys.c): 0 English, 1 Brazilian Portuguese, 2 Spanish */
 int gow_lang(void);
+/* The way back to the collection's menu from a game's title screen (hle_sys.c): whether the title screen shows, and
+ * that its "X = Collection Menu" was drawn (gxm_soft.c): X then starts the collection. */
+bool gow_hle_title_screen(void);
+void gow_hle_return_offered(void);
+bool gow_hle_saving(void); /* a save is being written (hle_io.c) */
 const char *gow_lang_code(void);
 void gow_lang_set(int lang);
 void gow_lang_choose(const char *launch_data);

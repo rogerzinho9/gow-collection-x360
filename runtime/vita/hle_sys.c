@@ -318,13 +318,44 @@ static uint32_t g_buttons; /* set by the platform layer (Xbox pad) */
 
 static uint32_t g_buttons_latched; /* pressed since the game last read the pad */
 
+uint64_t gow_hle_now_us(void);
+
+/* ---- back to the collection's menu ----
+ * The user: "make an option in the menu to go back to the collection's game selection". Both games' title screens
+ * (where the pause menu's "Quit" leads) say "A = Select" bottom left; gxm_soft.c adds "X = Collection Menu" beside it
+ * while only that stands there, and X, which does nothing on that screen, then starts the collection as the Vita's
+ * menu started the game (sceAppMgrLoadExec's hook, with no game named). Nothing unsaved is lost there. */
+static uint64_t g_return_offered_us;
+void gow_hle_return_offered(void) { __atomic_store_n(&g_return_offered_us, gow_hle_now_us(), __ATOMIC_RELAXED); }
+
+/* the front end's state: 4 the title (and its options) in GoW II, 3 in GoW I (11 in play, 12 paused) */
+bool gow_hle_title_screen(void)
+{
+	static int game = -1;
+	if (game < 0)
+		game = !strcmp(gow_vita_program(), "gow1") ? 1 : !strcmp(gow_vita_program(), "gow2") ? 2 : 0;
+	return game == 1 ? RD32(0x812C2E04u) == 3u : game == 2 && RD32(0x812EC498u) == 4u;
+}
+
+static bool return_pressed(uint32_t pressed)
+{
+	uint64_t at = __atomic_load_n(&g_return_offered_us, __ATOMIC_RELAXED);
+	if (!(pressed & 0x8000u) || !at || gow_hle_now_us() - at > 500000u || !gow_hle_title_screen() || gow_hle_saving())
+		return false;
+	xsdk_log_write("vita: back to the collection's menu (X on the title screen)");
+	if (gow_vita_load_exec_hook)
+		gow_vita_load_exec_hook(""); /* doesn't return when it can */
+	return true;
+}
+
 void gow_hle_ctrl_set_buttons(uint32_t buttons)
 {
+	if (return_pressed(buttons & ~__atomic_load_n(&g_buttons, __ATOMIC_RELAXED)))
+		buttons &= ~0x8000u;
 	uint32_t old = __atomic_exchange_n(&g_buttons, buttons, __ATOMIC_RELAXED);
 	__atomic_or_fetch(&g_buttons_latched, buttons & ~old, __ATOMIC_RELAXED);
 }
 
-uint64_t gow_hle_now_us(void);
 static uint64_t now_us(void) { return gow_hle_now_us(); }
 
 static uint32_t g_sticks = 0x80808080u; /* lx | ly << 8 | rx << 16 | ry << 24 */

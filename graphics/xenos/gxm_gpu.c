@@ -132,6 +132,8 @@ static XsdkTexture g_triggers[2]; /* LT, RT */
 static bool g_have_triggers;
 static XsdkTexture g_names[2]; /* the names LT, RT */
 static bool g_have_names;
+static XsdkTexture g_returns[3]; /* "= Collection Menu" in the three languages */
+static bool g_have_returns;
 static bool g_have_buttons;
 
 static const XsdkVertexElement g_layout[] = {
@@ -1616,6 +1618,12 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 		extern const uint32_t gow_xbox_names[];
 		g_have_names = make_texture(&g_names[0], gow_xbox_name_w, gow_xbox_name_h, gow_xbox_names) &&
 			make_texture(&g_names[1], gow_xbox_name_w, gow_xbox_name_h, gow_xbox_names + gow_xbox_name_w * gow_xbox_name_h);
+		extern const unsigned gow_xbox_return_w, gow_xbox_return_h;
+		extern const uint32_t gow_xbox_returns[];
+		g_have_returns = true;
+		for (unsigned l = 0; l < 3u; ++l)
+			g_have_returns = g_have_returns && make_texture(&g_returns[l], gow_xbox_return_w, gow_xbox_return_h,
+				gow_xbox_returns + (size_t)l * gow_xbox_return_w * gow_xbox_return_h);
 		extern const unsigned gow_xbox_controls_w, gow_xbox_controls_h;
 		extern const uint32_t gow_xbox_controls[];
 		g_have_controls = make_texture(&g_controls_tex, gow_xbox_controls_w, gow_xbox_controls_h, gow_xbox_controls);
@@ -2165,6 +2173,23 @@ void gxm_gpu_name(float x0, float y0, float x1, float y1, int which, float alpha
 		set_depth(false, 0, false);
 		set_scissor(state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1);
 		set_program(&g_names[which & 1], 1, -1.f);
+		uint32_t a = (uint32_t)((alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha) * 255.f + 0.5f);
+		quad(x0, y0, x1, y1, 0.f, 0.f, 1.f, 1.f, 0.f, a << 24 | 0xFFFFFFu);
+	}
+	gxm_gpu_unlock();
+}
+
+/* "= Collection Menu" (the games' title screens) */
+void gxm_gpu_return_label(float x0, float y0, float x1, float y1, int language, float alpha, const GxmGpuDraw *state)
+{
+	if (!g_ready || !g_have_returns)
+		return;
+	gxm_gpu_lock();
+	if (g_cur) {
+		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE);
+		set_depth(false, 0, false);
+		set_scissor(state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1);
+		set_program(&g_returns[language < 0 || language > 2 ? 0 : language], 1, -1.f);
 		uint32_t a = (uint32_t)((alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha) * 255.f + 0.5f);
 		quad(x0, y0, x1, y1, 0.f, 0.f, 1.f, 1.f, 0.f, a << 24 | 0xFFFFFFu);
 	}
@@ -3083,6 +3108,20 @@ static void native_refused(const char *why, const GxmGpuNative *n)
 	++nseen;
 	xsdk_log_write("gow: GPU: a model draw left to the emulated path: %s (shader %08X, %u indices)", why, (unsigned)vs,
 		(unsigned)n->index_count);
+}
+
+bool gxm_gpu_reads_target(const GxmGpuShader *ps, uint32_t textures[][4])
+{
+	bool found = false;
+	for (unsigned u = 0; u < 4u && !found; ++u) {
+		/* (no surface is under 128 pixels wide or high: the lock and the search spared for the models' small textures) */
+		if (ps->sreg[u] < 0 || !textures[u][0] || (textures[u][2] & 0xFFFFu) < 128u || textures[u][2] >> 16 < 128u)
+			continue;
+		gxm_gpu_lock();
+		found = rt_of(textures[u][0]) != 0;
+		gxm_gpu_unlock();
+	}
+	return found;
 }
 
 bool gxm_gpu_draw_native(const GxmGpuNative *n)

@@ -8,6 +8,7 @@ the low byte, as runtime/vita/gxm_soft.c's images are), straight alpha:
   gow_xbox_triggers[2][TRIGGER * TRIGGER]  LT, RT (in place of the Vita's rear / front touch prompts)
   gow_xbox_names[2][NAME_W * NAME_H]    the names LT, RT on a dark key (chests, doors, altars: drawn here)
   gow_xbox_controls[CONTROLS_W * CONTROLS_H]  the controls screen (the Xbox controller with the game's actions)
+  gow_xbox_returns[3][RETURN_W * RETURN_H]  "= Collection Menu" in the three languages (the games' title screens)
   gow_xbox_language[LANG_W * LANG_H]    the language screen shown before the game (the flags of the US, Brazil
                                         and Spain, drawn here), with gow_xbox_language_boxes: each flag's box (x0 y0 x1 y1) in it
 
@@ -25,6 +26,8 @@ TRIGGER = 64
 NAME_W, NAME_H = 128, 64
 CONTROLS_W, CONTROLS_H = 1024, 576
 LANG_W, LANG_H = 960, 540
+RETURN_W, RETURN_H = 512, 64
+RETURNS = ("Collection Menu", "Menu da Coletânea", "Menú de la Colección")  # hle_sys.c's order: en, pt-BR, es
 
 
 def sprites(assets):
@@ -318,6 +321,28 @@ def name_key(text):
     return img.resize((NAME_W, NAME_H), Image.LANCZOS)
 
 
+def return_label(text):
+    """"= text" in white small capitals over a dark edge, from the left: the games' footers' look"""
+    k = 4
+    img = Image.new("RGBA", (RETURN_W * k, RETURN_H * k), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    big, small = font(27 * k), font(21 * k)
+    x, base = 6 * k, 44 * k
+    for ch in "= " + text:
+        f = small if ch.islower() else big
+        d.text((x, base), ch.upper(), font=f, fill=(255, 255, 255, 255), anchor="ls", stroke_width=2 * k,
+               stroke_fill=(0, 0, 0, 255))
+        x += d.textlength(ch.upper(), font=f) + k
+    assert x < RETURN_W * k, text
+    # the letters again over their neighbours' edges
+    x = 6 * k
+    for ch in "= " + text:
+        f = small if ch.islower() else big
+        d.text((x, base), ch.upper(), font=f, fill=(255, 255, 255, 255), anchor="ls")
+        x += d.textlength(ch.upper(), font=f) + k
+    return img.resize((RETURN_W, RETURN_H), Image.LANCZOS)
+
+
 def rgba_words(img):
     out = []
     for r, g, b, a in img.getdata():
@@ -360,6 +385,11 @@ def main():
         f.write("const unsigned gow_xbox_name_w = %d, gow_xbox_name_h = %d;\n" % (NAME_W, NAME_H))
         emit(f, "gow_xbox_names", rgba_words(name_key("LT")) + rgba_words(name_key("RT")))
         emit(f, "gow_xbox_controls", rgba_words(ctl))
+        f.write("const unsigned gow_xbox_return_w = %d, gow_xbox_return_h = %d;\n" % (RETURN_W, RETURN_H))
+        words = []
+        for t in RETURNS:
+            words += rgba_words(return_label(t))
+        emit(f, "gow_xbox_returns", words)
         lang, boxes, a_box = language()
         if len(sys.argv) > 4:
             lang.save(sys.argv[4])

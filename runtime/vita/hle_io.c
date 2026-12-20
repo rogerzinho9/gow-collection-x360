@@ -580,6 +580,9 @@ static bool save_path(uint32_t guest, char *out, size_t size, char *shown, size_
 	return host_path_of(q, out, size);
 }
 
+static bool g_saving;
+bool gow_hle_saving(void) { return __atomic_load_n(&g_saving, __ATOMIC_SEQ_CST); }
+
 /* sceAppUtilSaveDataDataSave(SceAppUtilSaveDataFileSlot *, SceAppUtilSaveDataFile *, count, mount point *, required
  * KB *): each file {path, buffer, size, (pad), s64 offset, mode, progress delta, reserved[32]} (64 bytes); mode 2 a
  * folder, else the bytes written at the offset (bit 0: the file cut to them first) */
@@ -588,6 +591,7 @@ static void h_savedata_save(Cpu *c)
 	uint32_t files = A1, n = A2, need = SARG(0);
 	mkdir(g_save, 0777);
 	int err = 0;
+	__atomic_store_n(&g_saving, true, __ATOMIC_SEQ_CST);
 	for (uint32_t i = 0; files && i < n && i < 64u; ++i) {
 		uint32_t f = files + 64u * i, buf = RD32(f + 4), size = RD32(f + 8), mode = RD32(f + 24);
 		uint64_t off = RD64(f + 16);
@@ -623,6 +627,7 @@ static void h_savedata_save(Cpu *c)
 				ok ? "written" : "FAILED");
 		err += !ok;
 	}
+	__atomic_store_n(&g_saving, false, __ATOMIC_SEQ_CST);
 	if (need)
 		WR32(need, 0);
 	RET(err ? 0x80100800u /* SCE_APPUTIL_ERROR_PARAMETER: a general failure */ : 0u);

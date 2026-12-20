@@ -107,6 +107,8 @@ void gxm_gpu_icon(float cx, float cy, float rx, float ry, int kind, int which, f
 	const GxmGpuDraw *state);
 /* the name LT (0) or RT (1) on a dark key, twice as wide as high, over the box given */
 void gxm_gpu_name(float x0, float y0, float x1, float y1, int which, float alpha, const GxmGpuDraw *state);
+/* "= Collection Menu" in a language (hle_sys.c's order), eight times as wide as high, over the box given */
+void gxm_gpu_return_label(float x0, float y0, float x1, float y1, int language, float alpha, const GxmGpuDraw *state);
 /* the controls screen's image (tools/make_xbox_ui.py) over the rectangle, in target pixels */
 void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *state);
 /* sceDisplaySetFrameBuf: shows the surface at base (false: no scene drew it, nothing shown) */
@@ -215,6 +217,9 @@ typedef struct {
 /* false: not drawn (a texture is a render target's, or the vertex shader didn't take the layout): the caller draws it
  * its own way */
 bool gxm_gpu_draw_native(const GxmGpuNative *n);
+/* whether the pixel shader reads a surface the game draws into (gxm_gpu_draw_native leaves those draws to the emulated
+ * path): asked before the vertices are made for it */
+bool gxm_gpu_reads_target(const GxmGpuShader *ps, uint32_t textures[][4]);
 
 /* from gxm_soft.c: a texture decoded to 0xAABBGGRR (red low), w x h; and the hash that tells it changed */
 bool gxm_soft_decode_texture(const uint32_t tex[4], uint32_t palette, uint32_t *rgba);
