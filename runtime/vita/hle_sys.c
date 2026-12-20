@@ -26,9 +26,11 @@
 #define SCE_KERNEL_ERROR_EVF_COND 0x8002802Eu
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_changed = PTHREAD_COND_INITIALIZER; /* any semaphore or event flag changed */
-
-/* ---- semaphores and event flags: one table, one lock, one condition (simple and correct; rarely hot) ---- */
+/* ---- semaphores and event flags: one table, one lock, a condition for each ----
+ * (20 December) One condition for all of them woke every thread waiting for any semaphore or flag at each signal (the
+ * sound's, the files', the particles' ...): each woke, found nothing for it and slept again, a system call and a
+ * thread switch on the game's cores each time, several times a frame (the main thread's "Render Done" alone, twice).
+ * Now a signal wakes only the threads waiting for that one. */
 typedef struct {
 	bool used, is_flag;
 	uint32_t uid;
@@ -40,6 +42,9 @@ typedef struct {
 
 #define MAX_SYNCS 256
 static Sync g_syncs[MAX_SYNCS];
+static pthread_cond_t g_sync_cond[MAX_SYNCS] = {[0 ... MAX_SYNCS - 1] = PTHREAD_COND_INITIALIZER}; /* (not in Sync:
+	sync_new clears that) */
+static void sync_changed(const Sync *s) { pthread_cond_broadcast(&g_sync_cond[s - g_syncs]); }
 static uint32_t g_next_uid = 0x40020001u;
 
 static void guest_name(uint32_t address, char *out, size_t size)
@@ -141,17 +146,18 @@ static Sync *sync_get(uint32_t uid, bool is_flag)
 	return 0;
 }
 
-static bool wait_until(struct timespec *deadline)
+static bool wait_until(const Sync *s, struct timespec *deadline)
 {
+	pthread_cond_t *changed = &g_sync_cond[s - g_syncs];
 	/* the FIOS turn given back while g_lock is still held (letting g_lock go first lost the signals that came in between:
 	 * on the console, the game stopped waiting for a semaphore already posted); taken again only once g_lock is let
 	 * go, never while holding it. The caller checks its condition again after. */
 	gow_hle_block_begin();
 	bool ok = true;
 	if (!deadline)
-		pthread_cond_wait(&g_changed, &g_lock);
+		pthread_cond_wait(changed, &g_lock);
 	else
-		ok = pthread_cond_timedwait(&g_changed, &g_lock, deadline) == 0;
+		ok = pthread_cond_timedwait(changed, &g_lock, deadline) == 0;
 	pthread_mutex_unlock(&g_lock);
 	gow_hle_block_end();
 	pthread_mutex_lock(&g_lock);
@@ -195,7 +201,7 @@ static void h_wait_sema(Cpu *c)
 	uint32_t r = 0;
 	uint64_t since = s && s->count < need && on_main() ? gow_hle_now_us() : 0;
 	while (s && s->count < need) {
-		if (!wait_until(dl)) {
+		if (!wait_until(s, dl)) {
 			r = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
 			break;
 		}
@@ -220,7 +226,7 @@ static void h_signal_sema(Cpu *c)
 		s->count += (int32_t)A1;
 		if (s->max > 0 && s->count > s->max)
 			s->count = s->max;
-		pthread_cond_broadcast(&g_changed);
+		sync_changed(s);
 	}
 	pthread_mutex_unlock(&g_lock);
 	RET(s ? 0 : SCE_KERNEL_ERROR_UNKNOWN_UID);
@@ -230,9 +236,10 @@ static void h_delete_sync(Cpu *c)
 {
 	pthread_mutex_lock(&g_lock);
 	for (int i = 0; i < MAX_SYNCS; ++i)
-		if (g_syncs[i].used && g_syncs[i].uid == A0)
+		if (g_syncs[i].used && g_syncs[i].uid == A0) {
 			g_syncs[i].used = false;
-	pthread_cond_broadcast(&g_changed);
+			sync_changed(&g_syncs[i]); /* (its waiters find it gone) */
+		}
 	pthread_mutex_unlock(&g_lock);
 	RET(0);
 }
@@ -255,7 +262,7 @@ static void h_set_evf(Cpu *c)
 	if (s) {
 		set_by(s);
 		s->bits |= A1;
-		pthread_cond_broadcast(&g_changed);
+		sync_changed(s);
 	}
 	pthread_mutex_unlock(&g_lock);
 	RET(s ? 0 : SCE_KERNEL_ERROR_UNKNOWN_UID);
@@ -291,7 +298,7 @@ static void h_wait_evf(Cpu *c)
 			break;
 		if (!since && on_main())
 			since = gow_hle_now_us();
-		if (!wait_until(dl)) {
+		if (!wait_until(s, dl)) {
 			r = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
 			break;
 		}

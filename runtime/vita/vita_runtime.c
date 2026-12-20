@@ -55,6 +55,7 @@ void recomp_register_module(const char *name, GuestFnQ (*lookup)(uint32_t), cons
 
 /* The programs (the menu and the games) all live at 0x81000000; only the selected one answers. */
 static const char *g_program = "eboot";
+static bool g_program_chosen; /* gow_vita_select_program done: recomp_lookup keeps what it finds from then on */
 const char *gow_vita_program(void) { return g_program; }
 
 static bool is_program(const char *name)
@@ -72,6 +73,7 @@ bool gow_vita_select_program(const char *name)
 	for (int i = 0; i < g_module_count; ++i)
 		if (!strcmp(g_modules[i].name, name)) {
 			g_program = g_modules[i].name;
+			__atomic_store_n(&g_program_chosen, true, __ATOMIC_RELEASE);
 			xsdk_log_write("vita: program %s selected", name);
 			return true;
 		}
@@ -80,42 +82,86 @@ bool gow_vita_select_program(const char *name)
 }
 
 /* rt.h's lookups, across every linked module (each table holds only its own addresses) */
-/* the functions found, by address: the games call through pointers all the time, and each call walked the modules
- * (a name compared for each). An entry is written once and never changed, so a reader sees all of it or none */
-typedef struct { uint32_t address; GuestFnQ f; const char *program; } Found;
-enum { FOUND_SLOTS = 8192 };
-static const Found *g_found[FOUND_SLOTS];
-static __attribute__((noinline)) GuestFnQ find_function(uint32_t address, const Found **slot, bool taken)
+static GuestFnQ find_in_modules(uint32_t address)
 {
 	for (int i = 0; i < g_module_count; ++i) {
 		if (!module_active(i))
 			continue;
 		GuestFnQ f = g_modules[i].lookup(address);
-		if (f) {
-			if (!taken) { /* (a slot taken by another address stays its: nothing is freed under a reader) */
-				Found *n = malloc(sizeof *n);
-				if (n) {
-					*n = (Found){address, f, g_program};
-					const Found *none = 0;
-					if (!__atomic_compare_exchange_n(slot, &none, n, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-						free(n);
-				}
-			}
+		if (f)
 			return f;
-		}
 	}
 	return 0;
 }
 
-/* (relaxed: what is read next is read through the pointer, which every processor keeps in order; an acquire load cost
- * an isync, the Xenon's pipeline emptied, at each call through a pointer) */
+/* the functions found, by address: the games call through pointers all the time, and each call walked the modules
+ * (a name compared for each). The program is chosen before the game's first call and never changes (another one is
+ * another XEX start), so only what is found once it is chosen is kept. Two places for each address (the second one
+ * when the first is another's); an entry is written once and never changed. */
+/* (20 December) On the console an entry is the address and the function in one 64-bit word, read in one load: it was a
+ * pointer to a block of its own (the address, the function, the program), two loads one after the other, the second
+ * from wherever malloc had put the block */
+enum { FOUND_SLOTS = 16384 };
+#if (defined(__powerpc__) || defined(__PPC__)) && !defined(__powerpc64__)
+typedef uint64_t Found; /* address << 32 | the function; 0 free */
+static Found g_found[FOUND_SLOTS] __attribute__((aligned(128)));
+static inline bool found_hit(Found e, uint32_t address, GuestFnQ *f)
+{
+	if ((uint32_t)(e >> 32) != address || !(uint32_t)e)
+		return false;
+	*f = (GuestFnQ)(uintptr_t)(uint32_t)e;
+	return true;
+}
+static inline void found_keep(Found *slot, uint32_t address, GuestFnQ f)
+{
+	Found none = 0;
+	__atomic_compare_exchange_n(slot, &none, (uint64_t)address << 32 | (uint32_t)(uintptr_t)f, false, __ATOMIC_RELAXED,
+		__ATOMIC_RELAXED);
+}
+static inline Found found_load(const Found *slot) { return __atomic_load_n(slot, __ATOMIC_RELAXED); }
+#else
+typedef struct { uint32_t address; GuestFnQ f; } FoundEntry;
+typedef const FoundEntry *Found;
+static Found g_found[FOUND_SLOTS];
+static inline bool found_hit(Found e, uint32_t address, GuestFnQ *f)
+{
+	if (!e || e->address != address)
+		return false;
+	*f = e->f;
+	return true;
+}
+static inline void found_keep(Found *slot, uint32_t address, GuestFnQ f)
+{
+	FoundEntry *n = malloc(sizeof *n);
+	if (!n)
+		return;
+	*n = (FoundEntry){address, f};
+	Found none = 0;
+	if (!__atomic_compare_exchange_n(slot, &none, n, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+		free(n); /* (a slot taken by another address stays its: nothing is freed under a reader) */
+}
+static inline Found found_load(const Found *slot) { return __atomic_load_n(slot, __ATOMIC_ACQUIRE); }
+#endif
+
+static __attribute__((noinline)) GuestFnQ find_function(uint32_t address, Found *slot)
+{
+	GuestFnQ f = find_in_modules(address);
+	if (f && __atomic_load_n(&g_program_chosen, __ATOMIC_ACQUIRE)) {
+		Found *other = &g_found[(slot - g_found + 1) & (FOUND_SLOTS - 1u)];
+		found_keep(found_load(slot) ? other : slot, address, f);
+	}
+	return f;
+}
+
 GuestFnQ recomp_lookup(uint32_t address)
 {
-	const Found **slot = &g_found[(address >> 1) & (FOUND_SLOTS - 1u)];
-	const Found *hit = __atomic_load_n(slot, __ATOMIC_RELAXED);
-	if (__builtin_expect(hit && hit->address == address && hit->program == g_program, 1))
-		return hit->f;
-	return find_function(address, slot, hit != 0);
+	Found *slot = &g_found[(address >> 1) & (FOUND_SLOTS - 1u)];
+	GuestFnQ f;
+	if (__builtin_expect(found_hit(found_load(slot), address, &f), 1))
+		return f;
+	if (found_hit(found_load(&g_found[((address >> 1) + 1u) & (FOUND_SLOTS - 1u)]), address, &f))
+		return f;
+	return find_function(address, slot);
 }
 
 uint64_t gow_call_pointer(Cpu *c, uint32_t t, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint32_t sp)

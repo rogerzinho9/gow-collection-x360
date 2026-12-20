@@ -361,6 +361,88 @@ static void call_out(Cpu *c, uint32_t t, uint32_t r0, uint32_t r1, uint32_t r2, 
 	memcpy(c->r, kept, sizeof kept);
 }
 
+/* ---- God of War's emitter 4, the flat ring (gow1_811183ea), native ----
+ * ctx (+0 the count, +8 where the triangles go), view (the camera's matrix, rows at +0, +0x10, +0x20, +0x30, and the view's
+ * bounds at +0x44 to +0x64), params (+0x20 and +0x24 the turn's cosine and sine, +0x28 its sides n), own (the particle:
+ * +0 and +0x10 the centre's and the rim's colour and picture, +0x20 its place, +0x2c its size). The place in the camera's
+ * space (each row by its coordinate, added in the NEON's order); left out when wholly outside the view (gow1_8111a158);
+ * else the rim's 2n points, from (-size, 0) turned n times and the same n mirrored, and 2n triangles of 84 bytes (the
+ * centre and two neighbours on the rim, 28 bytes a corner) counted as 6n corners. Products rounded before each sum, as the VFP's vmla, vnmls.
+ * False: left to the original (a size the original's stack would not hold, memory not whole) */
+static inline float fat(uint32_t a)
+{
+	const uint32_t b = RD32(a);
+	float f;
+	memcpy(&f, &b, 4);
+	return f;
+}
+static inline void fput(uint32_t a, float f)
+{
+	uint32_t b;
+	memcpy(&b, &f, 4);
+	WR32(a, b);
+}
+static bool ngon(uint32_t ctx, uint32_t view, uint32_t params, uint32_t own)
+{
+	if (!whole(ctx, 12u) || !whole(view, 0x68u) || !whole(params, 0x2cu) || !whole(own, 0x30u))
+		return false;
+	const int32_t n = (int32_t)RD32(params + 0x28u);
+	if (n < 1 || n > 10) /* (the original's 0x168 bytes of stack hold 20 rim points) */
+		return false;
+	const float px = fat(own + 0x20u), py = fat(own + 0x24u), pz = fat(own + 0x28u);
+	float cx = fat(view + 0x30u), cy = fat(view + 0x34u), cz = fat(view + 0x38u);
+	cx = cx + fat(view + 0x00u) * px; cy = cy + fat(view + 0x04u) * px; cz = cz + fat(view + 0x08u) * px;
+	cx = cx + fat(view + 0x10u) * py; cy = cy + fat(view + 0x14u) * py; cz = cz + fat(view + 0x18u) * py;
+	cx = cx + fat(view + 0x20u) * pz; cy = cy + fat(view + 0x24u) * pz; cz = cz + fat(view + 0x28u) * pz;
+	const float size = fat(own + 0x2cu), scale = fat(0x812b7748u), rad = size * scale;
+	/* outside the view (each test as the original's: a NaN tests false and stays in) */
+	if (cz - rad >= fat(view + 0x60u) || cz + rad <= fat(view + 0x64u))
+		return true;
+	{
+		const float a = cz * fat(view + 0x58u), w = cx * fat(view + 0x50u);
+		if (a <= w - rad || a <= -w - rad)
+			return true;
+		const float b = cz * fat(view + 0x48u), h = cy * fat(view + 0x44u);
+		if (b <= h - rad || b <= -h - rad)
+			return true;
+	}
+	const uint32_t buf = RD32(ctx + 8u), tris = 2u * (uint32_t)n;
+	if (!whole(buf, 84u * tris))
+		return false;
+	float ring[20][2];
+	const float cs = fat(params + 0x20u), sn = fat(params + 0x24u);
+	float x = -(size * scale), y = 0.f;
+	for (int32_t i = 0; i < n; ++i) {
+		ring[i][0] = x + cx;
+		ring[i][1] = y + cy;
+		ring[n + i][0] = cx - x;
+		ring[n + i][1] = cy - y;
+		const float x2 = cs * x - sn * y, y2 = cs * y + sn * x;
+		x = x2;
+		y = y2;
+	}
+	WR32(ctx + 8u, buf + 84u * tris);
+	uint32_t centre[4], rim[4];
+	for (int k = 0; k < 4; ++k) {
+		centre[k] = RD32(own + 4u * (uint32_t)k);
+		rim[k] = RD32(own + 0x10u + 4u * (uint32_t)k);
+	}
+	for (uint32_t k = 0; k < tris; ++k) {
+		const uint32_t t = buf + 84u * k, a = k, b = k + 1u < tris ? k + 1u : 0u;
+		fput(t, cx); fput(t + 4u, cy); fput(t + 8u, cz);
+		for (int j = 0; j < 4; ++j)
+			WR32(t + 12u + 4u * (uint32_t)j, centre[j]);
+		fput(t + 28u, ring[a][0]); fput(t + 32u, ring[a][1]); fput(t + 36u, cz);
+		for (int j = 0; j < 4; ++j)
+			WR32(t + 40u + 4u * (uint32_t)j, rim[j]);
+		fput(t + 56u, ring[b][0]); fput(t + 60u, ring[b][1]); fput(t + 64u, cz);
+		for (int j = 0; j < 4; ++j)
+			WR32(t + 68u + 4u * (uint32_t)j, rim[j]);
+	}
+	WR32(ctx, RD32(ctx) + 3u * tris); /* (the corners) */
+	return true;
+}
+
 /* 0: left to the original, nothing written; 1: done, a turned square or nothing to draw; 2: done, another shape */
 static inline int particle(Cpu *c, uint32_t pictures, uint32_t quad_function)
 {
@@ -505,7 +587,7 @@ static inline int particle(Cpu *c, uint32_t pictures, uint32_t quad_function)
 		st(own + 16u * p->own[i], out[i]);
 	for (; i < p->only_w; ++i)
 		st_w(own + 16u * p->own[i], out[i]);
-	if (sprite)
+	if (sprite && !(quad_function == 0x81117d78u && (sprite & ~1u) == 0x811183eau && ngon(ctx, view, regs + params, own)))
 		call_out(c, sprite, ctx, view, regs + params, own, frame);
 	return 2;
 }
