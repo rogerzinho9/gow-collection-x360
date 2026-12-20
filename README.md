@@ -14,10 +14,10 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 
 | | Playable (estimate) | Status |
 |---|---|---|
-| **God of War** | **Playable to the end** | Collection menu, menus, cutscenes and gameplay work; played through on a real Xbox 360, from the ship through Athens, the Desert of Lost Souls, Pandora's Temple and Hades back to Athens and the end (16 December 2026); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates |
-| **God of War II** | **~80%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time, the Island of Lakhesis, the Barbarian King, Perseus and Icarus to Atlas (19 December 2026); the Palace of the Fates and the ending haven't been reached yet |
+| **God of War** | **100% of the story** (polish left) | Collection menu, menus, cutscenes and gameplay work; played through on a real Xbox 360, from the ship through Athens, the Desert of Lost Souls, Pandora's Temple and Hades back to Athens and the end (16 December 2026); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates. Left to do: steady heavy fights and the graphics in [known issues](#known-issues). The 19 December builds (music, 720p cutscenes, lighter fights) haven't been measured in its gameplay yet |
+| **God of War II** | **~80%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time, the Island of Lakhesis, the Barbarian King, Perseus and Icarus to Atlas (19 December 2026); a second 77-minute session went on from Atlas the same day; the Palace of the Fates and the ending haven't been reached yet |
 
-For God of War II, the percentage estimates how much of the game works end to end, not how much of the code is done:
+God of War's percentage is the story played through on the console; God of War II's estimates how much of the game works end to end, not how much of the code is done:
 
 | Part | GoW | GoW II |
 |---|---|---|
@@ -25,13 +25,14 @@ For God of War II, the percentage estimates how much of the game works end to en
 | Game menus (title, pause, options, power-up) | ✅ | ✅ (less tested) |
 | Cutscenes (Bink videos) with correct colours | ✅ | ✅ |
 | Smooth cutscenes (videos converted to MPEG-1, `movies_x360/`) | ✅ | ✅ |
+| 1280x720 cutscenes (optional, `movies_x360_720p/`) | ✅ not yet checked on the console | ✅ four played on the console, 0.7% of the frames late |
 | Gameplay | ✅ played from the ship to the end | ✅ tested from Rhodes to Atlas; the rest not reached yet |
 | Audio (music, voices, effects) | ✅ | ✅ |
 | Language: English, Brazilian Portuguese or Spanish (the console's language) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
 | Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
 | Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery shows wrong textures; snow fixed, not yet checked on the console |
-| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, 30 to 60 fps: 49 fps at the median, 59 in light scenes, 41 in medium ones, 28 in the heaviest; 60 fps 39% of the time, under 28 fps 12% (16 December build, 48 minutes from Pandora's Temple to Hades) | ⚠️ 30 fps in light and medium scenes, 28 in heavy ones, down to 16 in the worst; under 27 fps 12% of the time (19 December build, 55 minutes from the bog to Atlas) |
+| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, 30 to 60 fps: 49 fps at the median, 59 in light scenes, 41 in medium ones, 28 in the heaviest; 60 fps 39% of the time, under 28 fps 12% (16 December build, 48 minutes from Pandora's Temple to Hades) | ⚠️ 30 fps in light and medium scenes, 28 in heavy ones, down to 16 in the worst; under 27 fps 6% of the time (second 19 December build, 77 minutes from Atlas on) |
 | Performance on a phone (X360 Mobile emulator) | ⚠️ ~22 fps in Pandora's Temple (20–26; 16 December), 17–20 fps fighting on the ship; held back by the phone's GPU | ⚠️ ~22 fps in light scenes (16–26; 16 December), 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
 | Whole game from start to finish | ✅ played through on a real Xbox 360 | ❌ not tested |
@@ -90,8 +91,29 @@ heavy-scene work listed first below is newer than these figures and has not been
 The heavy scenes are still not steady: the worst ran at 16 fps, where drawing takes 45 ms a frame, up to 17 of them
 converting 40,000 to 50,000 effect vertices.
 
+**The second build of 19 December** (77 minutes, from Atlas on), with less work a draw. Other scenes again, and only 18
+samples of heavy ones:
+
+| Scene | Median fps | Under 27 fps |
+|---|---|---|
+| Light (100–300 models) | 30.0 | 2% |
+| Medium (300–600) | 30.0 | 19% |
+| Heavy (600+) | 26.8 | 50% |
+| Whole session | 30.0 | 6% |
+
+In scenes of the same size, submitting the models fell from 4.2 to 2.5 ms a frame and looking for changed vertices from
+2.0 to 1.4. The slow moments left are fights with effect sprites (see the vertex conversion below) and scenes where the
+game's logic (30–43 ms) and particles (up to 27 ms) take the time.
+
 ### Framerate changes
 
+- **Effect sprites' vertices on the fast path (newest, not yet measured on the console).** The sprites that show the
+  screen through them keep their colours as four floats, which the fast vertex conversion didn't take: 0.88 microseconds
+  a vertex on the console against 0.08 for the others, some 12 of the 20 ms a frame that the conversion took in the
+  worst fights. They now go through it, and so do models whose vertices carry a lone byte (a bone number) or three.
+- **Less work a draw in crowded fights** (19 December): textures that don't change are checked an eighth at a time, small
+  models skip the emulated path's setup, shader literals are set only when the shader changes, and vertices rewritten
+  every frame are read once instead of twice.
 - **Floats read and written in groups** (19 December, `tools/float_groups.py`): the games' memory is little-endian and
   the Xenon's float registers can't swap bytes, so each float goes through memory once more and waits for it. The waits
   are now shared by up to 8 floats. Measured on the console: 130 clocks to read and write a float by itself, 46 to 48 in
@@ -166,6 +188,13 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 
 ### Recently fixed
 
+- **"L1 + R1" as LB + RB (God of War II):** the prompt to press both (Atlas) kept the PlayStation's keys, with an "LT"
+  flashing over the L1. It now shows the Xbox buttons, moving with the key presses. Checked on the PC test build; not
+  yet on the console. The font's space was also being read as an "L", which may have been the RT seen over subtitles.
+- **Missing music (both games):** the music's position was counted wrongly for stereo streams, and the sound library ran
+  out of room to follow it. The error is gone from the console's log of God of War II (1,058 lines before, none now).
+- **1280x720 cutscenes:** optional conversions (`tools/movies_720p.sh`), decoded on three hardware threads and drawn at
+  the display's size.
 - **Vibration (both games):** the Vita has no motors, but the games still work out the DualShock's vibration (hits,
   levers, the Rage...) and write it to a pad block nothing sends. The port now gives those values to the Xbox
   controller's motors (the large one to the left motor, the small one to the right). `no_vibration.txt` beside the XEX
@@ -271,7 +300,6 @@ default for now (the console froze loading a save in the first build with it); `
   30 fps needs 33 ms. With drawing on its own thread, the limit becomes the game's logic (main thread): 30–42 ms, more
   in God of War II.
 - Some models, the sky or the floor flicker for a frame on X360 Mobile; this has only been seen there.
-- `SndStreamBufferLocationTracker full` messages in the audio log.
 - **Save dates** come from the Xbox's clock. If the console's clock is wrong (without a battery it goes back to 2005),
   saves get the wrong date: set the time in the system settings.
 - In GoW II in Portuguese, "Espartano" on the difficulty screen touches the "(Normal)" beside it when selected (the menu

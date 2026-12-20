@@ -4566,17 +4566,38 @@ static inline uint32_t f16_bits(uint32_t h)
 	return fbits(f16_of((uint16_t)h));
 }
 
-/* the vertices of the formats GoW's models and effects use (f32 positions, u8 / u8n colours, f32 / f16 uv, u8 bones,
+/* half_of of a float's bits, without a float register */
+static inline uint32_t half_bits(uint32_t u)
+{
+	uint32_t sign = (u >> 16) & 0x8000u, m = u & 0x7FFFFFFFu;
+	if (__builtin_expect(m - 0x38800000u < 0x0F000000u, 1)) /* 2^-14 to 2^16: round to nearest, a half up */
+		return (sign | (m - 0x38000000u) >> 13) + ((m >> 12) & 1u);
+	return m < 0x38800000u ? sign : m > 0x7F800000u ? 0u : sign | 0x7BFFu;
+}
+/* a float's bits as an int in the floats' order */
+static inline int32_t float_order(uint32_t u)
+{
+	return u & 0x80000000u ? -(int32_t)(u & 0x7FFFFFFFu) : (int32_t)u;
+}
+
+/* the vertices of the formats GoW's models and effects use (f32 positions, u8 / u8n / f32 colours, f32 / f16 uv, u8 bones,
  * s8n normals), straight from host memory into the GPU's 40-byte vertices: the same values as gpu_mesh's general loop
  * (read_attr), without going through floats for the colours, bones and normals. That loop cost the console about a
  * microsecond a vertex, and the effects (the blades' fire, ~15000 vertices) are made again every frame. false: a format
- * it doesn't take (the general loop then) */
+ * it doesn't take (the general loop then).
+ * Colours of four floats: the sprites that show the screen through them (GoW II's fights, up to 14000 vertices a frame
+ * made anew) went to the general loop, 0.88 microseconds a vertex on the console where the others take 0.08. Not in the
+ * PS2's scale: *over tells that a colour was over 1.5, which makes the program one of those */
 static bool convert_fast(volatile uint32_t *o, uint32_t n, const Attr *pos, const Attr *col, const Attr *uv,
-	const Attr *bone, const Attr *nrm, bool ps2, float *amin_out, uint32_t *top_out)
+	const Attr *bone, const Attr *nrm, bool ps2, float *amin_out, uint32_t *top_out, bool *over)
 {
+	*over = false;
 	if (!pos->ok || !pos->host || pos->format != 9u || pos->comps < 3u)
 		return false;
-	if (col->ok && (!col->host || (col->format != 0u && col->format != 4u) || col->comps < 3u))
+	const bool colf = col->ok && col->format == 9u;
+	if (colf && (!col->host || ps2 || col->comps != 4u))
+		return false;
+	if (col->ok && !colf && (!col->host || (col->format != 0u && col->format != 4u) || col->comps < 3u))
 		return false;
 	if (uv->ok && (!uv->host || (uv->format != 9u && uv->format != 8u) || uv->comps < 2u))
 		return false;
@@ -4584,14 +4605,15 @@ static bool convert_fast(volatile uint32_t *o, uint32_t n, const Attr *pos, cons
 		return false;
 	if (nrm->ok && (!nrm->host || nrm->format != 5u || nrm->comps < 3u))
 		return false;
-	const uint16_t *trgb = col->ok ? colour_table(col->format, ps2, false) : 0;
-	const uint16_t *ta = col->ok ? colour_table(col->format, ps2, true) : 0;
+	const uint16_t *trgb = col->ok && !colf ? colour_table(col->format, ps2, false) : 0;
+	const uint16_t *ta = col->ok && !colf ? colour_table(col->format, ps2, true) : 0;
 	/* without a fourth component the alpha is 1 before the scale (read_attr) */
 	uint32_t a_one = col->ok ? (col->format == 4u ? 255u : 1u) : 0u;
 	uint32_t half_one = half_of(ps2 && col->ok ? 1.f / 255.f : 1.f);
 	if (col->ok && col->comps < 4u && col->format == 0u)
 		half_one = half_of(ps2 ? 1.f / 255.f : 1.f);
 	uint32_t amin_b = 255u, top = 0;
+	int32_t amin_f = 0x3F800000;
 	bool any_alpha = false;
 	enum { VW = GXM_MESH_VERTEX_BYTES / 4 };
 	uint32_t block[VBLOCK * VW] __attribute__((aligned(16)));
@@ -4610,7 +4632,21 @@ static bool convert_fast(volatile uint32_t *o, uint32_t n, const Attr *pos, cons
 #define VB_SANE(x) (((x) & 0x7F800000u) >= 0x5E000000u ? 0u : (x))
 		b[0] = VB_SANE(w0), b[1] = VB_SANE(w1), b[2] = VB_SANE(w2), b[3] = VB_SANE(w3);
 #undef VB_SANE
-		if (col->ok) {
+		if (colf) {
+			const uint8_t *cp = col->host + (size_t)v * col->stride;
+			uint32_t c0 = vb_rd32(cp), c1 = vb_rd32(cp + 4), c2 = vb_rd32(cp + 8), c3 = vb_rd32(cp + 12);
+			b[4] = half_bits(c0) | half_bits(c1) << 16;
+			b[5] = half_bits(c2) | half_bits(c3) << 16;
+#define VB_OVER(x) ((x) - 0x3FC00001u <= 0x7F800000u - 0x3FC00001u) /* over 1.5, not a NaN */
+			if (__builtin_expect(VB_OVER(c0) | VB_OVER(c1) | VB_OVER(c2) | VB_OVER(c3), 0)) {
+				*over = true;
+				return false;
+			}
+#undef VB_OVER
+			int32_t a = float_order(c3);
+			if (a < amin_f && (c3 & 0x7FFFFFFFu) <= 0x7F800000u)
+				amin_f = a;
+		} else if (col->ok) {
 			const uint8_t *cp = col->host + (size_t)v * col->stride;
 			b[4] = trgb[cp[0]] | (uint32_t)trgb[cp[1]] << 16;
 			if (col->comps >= 4u) {
@@ -4655,7 +4691,10 @@ static bool convert_fast(volatile uint32_t *o, uint32_t n, const Attr *pos, cons
 	}
 	vblock_out(out, block, (uint32_t)(b - block));
 	float amin = 1.f;
-	if (any_alpha) {
+	if (colf) {
+		uint32_t u = amin_f < 0 ? (uint32_t)-amin_f | 0x80000000u : (uint32_t)amin_f;
+		memcpy(&amin, &u, 4);
+	} else if (any_alpha) {
 		float a = col->format == 4u ? (float)amin_b * (1.f / 255.f) : (float)amin_b;
 		if (ps2)
 			a *= 1.f / 255.f;
@@ -4850,7 +4889,13 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 		attr_host(&bone, n);
 		attr_host(&nrm, n);
 		bool ps2 = ps2col_known(vp);
-		for (uint32_t v = 0; v < n && col.ok && !ps2; ++v) {
+		float amin = 1.f;
+		/* (floats: told by the conversion itself; u8n is never over 1) */
+		bool over = false, fast = false;
+		const bool one_pass = col.ok && col.host && col.format == 9u && !ps2;
+		if (one_pass)
+			fast = convert_fast(o, n, &pos, &col, &uv, &bone, &nrm, false, &amin, &top_bone, &over);
+		for (uint32_t v = 0; v < n && col.ok && !ps2 && !fast && col.format != 4u; ++v) {
 			float c[4] = {0, 0, 0, 0};
 			read_attr(&col, v, c);
 			if (c[0] > 1.5f || c[1] > 1.5f || c[2] > 1.5f || (col.comps >= 4 && c[3] > 1.5f)) {
@@ -4858,8 +4903,8 @@ static bool gpu_mesh(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index
 				ps2 = true;
 			}
 		}
-		float amin = 1.f;
-		bool fast = convert_fast(o, n, &pos, &col, &uv, &bone, &nrm, ps2, &amin, &top_bone);
+		if (!one_pass)
+			fast = convert_fast(o, n, &pos, &col, &uv, &bone, &nrm, ps2, &amin, &top_bone, &over);
 		for (uint32_t v = 0; v < n && !fast; ++v, o += GXM_MESH_VERTEX_BYTES / 4u) {
 			float p[4] = {0, 0, 0, 1}, c[4] = {1, 1, 1, 1}, t[4] = {0, 0, 0, 0}, bi[4] = {0, 0, 0, 0};
 			read_attr(&pos, v, p);
@@ -5473,7 +5518,7 @@ static float native_alpha_min(const NativeAttr *a, const uint32_t *sbase, const 
 static bool native_columns(volatile uint32_t *o, uint32_t n, uint32_t ow, const uint32_t *row0, const NativeAttr *at, uint32_t na,
 	const uint8_t *const *hp, const uint32_t *nbs, const uint32_t *sstride)
 {
-	struct { const uint8_t *q; uint32_t step, fixed; int kind; } col[32]; /* kind 0 constant, 1 word, 2 half */
+	struct { const uint8_t *q; uint32_t step, fixed; int kind; } col[32]; /* kind 0 constant, 1 word, 2 half, 3 a byte, 4 three bytes */
 	if (ow > 32u)
 		return false;
 	for (uint32_t w = 0; w < ow; ++w) {
@@ -5482,7 +5527,7 @@ static bool native_columns(volatile uint32_t *o, uint32_t n, uint32_t ow, const 
 		col[w].q = 0, col[w].step = 0, col[w].fixed = GOW_LE32(x), col[w].kind = 0;
 	}
 	for (uint32_t i = 0; i < na; ++i) {
-		if ((at[i].slot & 3u) || (nbs[i] & 1u) || (at[i].slot + nbs[i] + 3u) / 4u > ow)
+		if ((at[i].slot & 3u) || !nbs[i] || (at[i].slot + nbs[i] + 3u) / 4u > ow)
 			return false;
 		for (uint32_t k = 0; k < nbs[i]; k += 4u) {
 			uint32_t w = (at[i].slot + k) / 4u;
@@ -5490,8 +5535,9 @@ static bool native_columns(volatile uint32_t *o, uint32_t n, uint32_t ow, const 
 				return false;
 			col[w].q = hp[i] + k;
 			col[w].step = sstride[at[i].stream];
-			col[w].kind = nbs[i] - k >= 4u ? 1 : 2;
-			col[w].fixed &= 0xFFFF0000u;
+			const uint32_t left = nbs[i] - k;
+			col[w].kind = left >= 4u ? 1 : left == 3u ? 4 : left == 2u ? 2 : 3;
+			col[w].fixed &= left >= 4u ? 0u : 0xFFFFFFFFu << (8u * left);
 		}
 	}
 	uint32_t block[VBLOCK * 32] __attribute__((aligned(16)));
@@ -5516,6 +5562,12 @@ static bool native_columns(volatile uint32_t *o, uint32_t n, uint32_t ow, const 
 			else if (col[w].kind == 2)
 				for (uint32_t k = 0; k < m; ++k, b += ow, q += step)
 					*b = vb_rd16(q) | fixed;
+			else if (col[w].kind == 3) /* (a lone bone number; these two went to the slower loops below) */
+				for (uint32_t k = 0; k < m; ++k, b += ow, q += step)
+					*b = q[0] | fixed;
+			else if (col[w].kind == 4)
+				for (uint32_t k = 0; k < m; ++k, b += ow, q += step)
+					*b = vb_rd16(q) | (uint32_t)q[2] << 16 | fixed;
 			else
 				for (uint32_t k = 0; k < m; ++k, b += ow)
 					*b = fixed;
