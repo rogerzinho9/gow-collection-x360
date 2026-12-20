@@ -2653,7 +2653,8 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	const float *mp, const float ucol[4])
 {
 	GxmSoftState *s = d->s;
-	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || count == 51u || (count == 81u && g_key.held) ||
+	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || count == 51u ||
+		(count == 81u && (g_key.held || (g_key_seen.tap && g_frame - g_key_seen_frame < 60u))) ||
 		(count == 6u && (g_key.held || g_frame - g_key_seen_frame < 60u)))) {
 		if (g_key.held)
 			key_emit(s, "");
@@ -2708,6 +2709,31 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 			xsdk_log_write("vita: GXM: a key's label without its box at %.0f,%.0f: the key seen %u frames ago", lx, ly,
 				(unsigned)(g_frame - g_key_seen_frame));
 		g_key_seen_frame = g_frame;
+	}
+	/* a key pressed again and again (God of War's doors past the second hydra), at the press: the game leaves out its side
+	 * (51 indices) and draws an orange glow (81 indices, 76x30 and 81x32 on the face's 69x27) and then the face. The glow
+	 * was not the key's, and ended it; without a side the face and the label stayed the PlayStation's: "R2" under the RT */
+	if (count == 81u && tw == 64u && th == 8u) {
+		const bool held = g_key.held && g_key.tap;
+		const float rx0 = held ? g_key.x0 : g_key_seen.x0, rx1 = held ? g_key.x1 : g_key_seen.x1, rw = rx1 - rx0;
+		const bool same = (held || (!g_key.held && g_key_seen.tap && g_frame - g_key_seen_frame < 60u)) &&
+			(held ? g_key.target : g_key_seen.target) == s->target && fabsf((lx + hx) - (rx0 + rx1)) < 12.f && hx - lx > rw * 0.9f &&
+			hx - lx < rw * 1.4f && hy > g_key_seen.y0 - rw * 0.5f && ly < g_key_seen.y1 + 8.f;
+		if (same && hx - lx > rw + 4.f)
+			return true; /* the glow */
+		if (same && !held) {
+			g_key = g_key_seen;
+			g_key.held = true;
+			g_key.label = false;
+			g_key.letter = -1;
+			g_key.digit = 0;
+			g_key.alpha = ucol[3];
+			g_key.st = (GxmGpuDraw){.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
+			g_key.y0 = ly;
+			g_key.y1 = hy;
+			g_key_seen_frame = g_frame;
+			return true;
+		}
 	}
 	float below = g_key.big ? 8.f : 3.f;
 	bool in_box = g_key.held && g_key.target == s->target && lx >= g_key.x0 - near && hx <= g_key.x1 + near &&
