@@ -1449,6 +1449,8 @@ static struct {
  * main thread writes them; gow_vita_log_main_calls (the "gow: times" line's caller) reads and clears them, racing it
  * harmlessly. To see what the game's logic spends its frame on besides its own code. */
 static uint32_t g_main_calls[RESOLVE_SLOTS];
+/* (only in a build made to measure: each call asked for a thread-local variable, a function call on this toolchain) */
+#if defined(GOW_PROFILE)
 static __thread int t_is_main = -1;
 static void prof_register(void);
 #define COUNT_MAIN_CALL(h) do { \
@@ -1459,6 +1461,9 @@ static void prof_register(void);
 	if (t_is_main) \
 		g_main_calls[(h)]++; \
 } while (0)
+#else
+#define COUNT_MAIN_CALL(h) ((void)(h))
+#endif
 
 /* ---- the sampling profiler ----
  * Every recompiled function writes its guest address to its hardware thread's gow_prof_hw word when it starts and after each call it makes returns
@@ -1550,7 +1555,7 @@ static __attribute__((unused)) uint32_t prof_main(void *unused)
 	return 0;
 }
 
-static void prof_register(void)
+static __attribute__((unused)) void prof_register(void)
 {
 #if defined(GOW_PROFILE)
 	const char *name = gow_hle_thread_name();
@@ -1590,6 +1595,8 @@ void gow_vita_log_main_calls(double frames)
 				break;
 			}
 	}
+	if (!total)
+		return;
 	char line[512];
 	int len = snprintf(line, sizeof line, "gow: main thread calls per frame: %.0f;", (double)total / frames);
 	for (int k = 0; k < 6 && at[k] >= 0 && len < (int)sizeof line - 80; ++k) {
@@ -1617,8 +1624,81 @@ static inline bool resolved_at(uint32_t *h)
 #endif
 }
 
+/* ---- the short way for the calls made thousands of times a frame ----
+ * A draw is some 25 system calls (its state, its textures' modes, its programs), 25000 a frame in a fight, each small:
+ * finding it, its counts and its records took longer than the call. Those that never wait, and the functions of other
+ * modules, are kept here by stub once resolved, with no count or record: one pair read at once, so the two always
+ * belong together. The last call in the log's thread dump is the last of the others. */
+#define QUICK_SLOTS 2048u
+#if defined(__PPC__) || defined(__powerpc__)
+typedef uint64_t QuickPair; /* stub, function (bit 0: recompiled code) */
+static inline uint32_t quick_stub(QuickPair q) { return (uint32_t)(q >> 32); }
+static inline bool quick_guest(QuickPair q) { return q & 1u; }
+static inline uintptr_t quick_function(QuickPair q) { return (uint32_t)q & ~1u; }
+static inline QuickPair quick_pair(uint32_t stub, uintptr_t f, bool guest) { return (uint64_t)stub << 32 | f | guest; }
+#else
+typedef struct { /* (the PC tests) */
+	uint64_t f, stub; /* (written in this order; once) */
+} QuickPair __attribute__((aligned(16)));
+static inline uint32_t quick_stub(QuickPair q) { return (uint32_t)q.stub; }
+static inline bool quick_guest(QuickPair q) { return q.stub >> 32; }
+static inline uintptr_t quick_function(QuickPair q) { return (uintptr_t)q.f; }
+static inline QuickPair quick_pair(uint32_t stub, uintptr_t f, bool guest) { return (QuickPair){f, stub | (uint64_t)guest << 32}; }
+#endif
+static QuickPair g_quick[QUICK_SLOTS] __attribute__((aligned(128)));
+/* a module's stubs lie 16 bytes apart in a row; the modules (by the address's top byte) are set apart */
+static inline uint32_t quick_slot(uint32_t stub) { return ((stub >> 4) + (stub >> 24) * 0x155u) % QUICK_SLOTS; }
+
+static void quick_keep(uint32_t h)
+{
+	static const char *const calls[] = {"sceGxmSet", "sceGxmTextureSet", "sceGxmTextureGet", "sceGxmReserve", "sceGxmDraw",
+		"sceGxmShaderPatcherCreateVertexProgram", "sceGxmShaderPatcherCreateFragmentProgram",
+		"sceGxmShaderPatcherGetProgramFromId", "sceKernelGetProcessTimeWide", "sceKernelLockLwMutex",
+		"sceKernelTryLockLwMutex", "sceKernelUnlockLwMutex", "memcpy", "memmove", "memset", "memcmp", "strlen", "strcmp",
+		"strncmp", 0};
+	uintptr_t f = 0;
+#if defined(GOW_PROFILE)
+	return;
+#elif defined(GOW_GXM_TRACE)
+	if (getenv("GOW_TRACE_IMPORTS"))
+		return;
+#endif
+	if (g_trace_calls)
+		return;
+	if (g_resolved[h].direct) {
+		f = (uintptr_t)g_resolved[h].direct;
+	} else if (g_resolved[h].fn) {
+		for (int i = 0; calls[i] && !f; ++i)
+			if (!strncmp(g_resolved[h].name, calls[i], strlen(calls[i])))
+				f = (uintptr_t)g_resolved[h].fn;
+	}
+	/* (the first there stays: two that took turns would both go the long way) */
+	QuickPair *q = &g_quick[quick_slot(g_resolved[h].stub)];
+	if (!f || quick_function(*(volatile QuickPair *)q))
+		return;
+	pthread_mutex_lock(&g_resolve_lock);
+	if (!quick_function(*q))
+		*(volatile QuickPair *)q = quick_pair(g_resolved[h].stub, f, g_resolved[h].direct != 0);
+	pthread_mutex_unlock(&g_resolve_lock);
+}
+
+static __attribute__((noinline)) void call_external(Cpu *c, uint32_t stub);
 
 void recomp_call_external(Cpu *c, uint32_t stub)
+{
+	const QuickPair q = *(volatile QuickPair *)&g_quick[quick_slot(stub)];
+	if (__builtin_expect(quick_stub(q) == stub, 1)) {
+		const uintptr_t f = quick_function(q);
+		if (quick_guest(q))
+			gow_call_q(c, (GuestFnQ)f);
+		else
+			((GowHleFn)f)(c);
+		return;
+	}
+	call_external(c, stub);
+}
+
+static __attribute__((noinline)) void call_external(Cpu *c, uint32_t stub)
 {
 	/* the stub's resolution, cached: names were looked up on every call (a twelfth of the game's time) */
 	int hit = -1;
@@ -1629,6 +1709,7 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 				break;
 			if (g_resolved[h].stub == stub && g_resolved[h].direct) {
 				COUNT_MAIN_CALL(h);
+				quick_keep(h);
 				gow_call_q(c, g_resolved[h].direct);
 				return;
 			}
@@ -1685,6 +1766,7 @@ void recomp_call_external(Cpu *c, uint32_t stub)
 	pthread_mutex_unlock(&g_resolve_lock);
 resolved:;
 	COUNT_MAIN_CALL(h);
+	quick_keep(h);
 	GOW_PROF(0xF0000000u | h); /* (the profiler: inside this system call, until the caller's next mark) */
 	/* the count kept by each thread and added to the shared one 64 at a time (written on every call, its line went
 	 * between the cores each time); k is approximate across threads, as it was */

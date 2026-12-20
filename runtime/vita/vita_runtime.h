@@ -42,6 +42,7 @@ bool gow_vita_select_program(const char *name);
 const char *gow_vita_program(void);
 /* sceAppMgrLoadExec: the platform replaces the process with the chosen program (the Xbox 360 relaunches the XEX). */
 extern void (*gow_vita_load_exec_hook)(const char *path);
+void gow_hle_audio_stop(void); /* hle_ngs.c: before the title ends */
 /* Loads a VRIM image from a host path; regions for its segments are created as needed. */
 bool gow_vita_load_image(const char *path);
 /* Runs the modules' module_start, then the program's (entry: its module_start address, Thumb bit as in the table).

@@ -48,7 +48,22 @@ def STRIP2(name, game):
     return ("{ static __thread int in_hook; if (!in_hook) { int m = gow_strip2_mode(); if (m == 0) { in_hook = 1; "
             "gow_strip2_verify(c, %d, %s); in_hook = 0; return; } if (m == 1 && gow_strip2(c, %d)) return; } }"
             % (game, name, game))
+# one particle, whole (both games, the same instructions): native (runtime/vita/particles.c), checked against this
+# original first; what it leaves goes on here, with the parts below (particle_hooks)
+def PARTICLE(name, game):
+    return "if (gow_particle(c, %d, %s)) return;" % (game, name)
+# a draw's uniforms (the Render thread, both games, the same instructions): native (runtime/vita/hle_gxm.c), checked first
+def UNIFORMS(name, game):
+    return "if (gow_uniforms(c, %d, %s)) return;" % (game, name)
+# the Render thread's work on a mesh starts here (r0: its lists of values and its program): their lines asked for at
+# once, where each was waited for in turn
+MATERIAL = "gow_prefetch_material(c->r[0]);"
+MESH = "gow_prefetch_mesh(c->r[0]);"  # (and a mesh's command itself, with the next ones: they lie in a row)
 HOOKS = {
+    "gow1_810a1760": UNIFORMS("gow1_810a1760", 1), "gow2_810d10c0": UNIFORMS("gow2_810d10c0", 2),
+    "gow1_810a28a0": MATERIAL, "gow2_810d2200": MATERIAL,
+    "gow1_8109d0d6": MESH, "gow2_810cc716": MESH,
+    "gow1_81118b58": PARTICLE("gow1_81118b58", 1), "gow2_8114ebb4": PARTICLE("gow2_8114ebb4", 2),
     "gow1_81141af4": DO_FRAME, "gow1_8114c1a8": SKIP_DECODE,
     "gow1_8110e65c": MATMUL, "gow2_8113d2b4": MATMUL,
     "gow2_8117a5b0": DO_FRAME, "gow2_81184c64": SKIP_DECODE,
@@ -69,7 +84,7 @@ HOOKS = {
     "gow1_81109230": "gow_pad_out(c->r[1], c->r[2]);",
     "gow2_8113b7a4": "gow_pad_out(c->r[1], c->r[2]);",
 }
-DECLS = "extern int gow_sin(Cpu *c);\nextern void gow_pad_out(uint32_t channel, uint32_t value);\nextern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\nextern int gow_strip_mode(void);\nextern void gow_strip_build(Cpu *c);\nextern void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c));\nvoid gow1_810b31ce(Cpu *c);\nvoid gow2_810e2eac(Cpu *c);\nextern int gow_bones_mode(void);\nextern void gow_bones(Cpu *c, int game, void (*constraint)(Cpu *c));\nextern void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow1_810d69ee(Cpu *c);\nvoid gow1_810d5f3c(Cpu *c);\nvoid gow2_8110897c(Cpu *c);\nvoid gow2_81107e8c(Cpu *c);\nextern int gow_skin_mode(int v);\nextern int gow_skin(Cpu *c, int v, void (*constraint)(Cpu *c));\nextern void gow_skin_verify(Cpu *c, int v, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow2_811095a8(Cpu *c);\nvoid gow1_810d761a(Cpu *c);\nvoid gow1_810d80e2(Cpu *c);\nvoid gow2_811090a0(Cpu *c);\nvoid gow1_810d7112(Cpu *c);\nvoid gow2_8110a070(Cpu *c);\nextern int gow_strip2_mode(void);\nextern int gow_strip2(Cpu *c, int game);\nextern void gow_strip2_verify(Cpu *c, int game, void (*orig)(Cpu *c));\nvoid gow1_810b354e(Cpu *c);\nvoid gow2_810e329c(Cpu *c);\n"
+DECLS = "extern int gow_uniforms(Cpu *c, int game, void (*original)(Cpu *c));\nvoid gow1_810a1760(Cpu *c);\nvoid gow2_810d10c0(Cpu *c);\nextern void gow_prefetch_material(uint32_t material);\nextern void gow_prefetch_mesh(uint32_t command);\nextern int gow_particle(Cpu *c, int game, void (*original)(Cpu *c));\nvoid gow1_81118b58(Cpu *c);\nvoid gow2_8114ebb4(Cpu *c);\nextern int gow_sin(Cpu *c);\nextern void gow_pad_out(uint32_t channel, uint32_t value);\nextern void gow_matmul4(Cpu *c);\nextern void gow_movie_do_frame(Cpu *c);\nextern int gow_movie_skip_decode(void);\nextern int gow_null_name(Cpu *c);\nextern int gow_null_strcasecmp(Cpu *c);\nextern uint32_t gow_empty_string(uint32_t from);\nextern void gow_entity_string(Cpu *c);\nextern int gow_strip_mode(void);\nextern void gow_strip_build(Cpu *c);\nextern void gow_strip_verify(Cpu *c, void (*orig)(Cpu *c));\nvoid gow1_810b31ce(Cpu *c);\nvoid gow2_810e2eac(Cpu *c);\nextern int gow_bones_mode(void);\nextern void gow_bones(Cpu *c, int game, void (*constraint)(Cpu *c));\nextern void gow_bones_verify(Cpu *c, int game, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow1_810d69ee(Cpu *c);\nvoid gow1_810d5f3c(Cpu *c);\nvoid gow2_8110897c(Cpu *c);\nvoid gow2_81107e8c(Cpu *c);\nextern int gow_skin_mode(int v);\nextern int gow_skin(Cpu *c, int v, void (*constraint)(Cpu *c));\nextern void gow_skin_verify(Cpu *c, int v, void (*orig)(Cpu *c), void (*constraint)(Cpu *c));\nvoid gow2_811095a8(Cpu *c);\nvoid gow1_810d761a(Cpu *c);\nvoid gow1_810d80e2(Cpu *c);\nvoid gow2_811090a0(Cpu *c);\nvoid gow1_810d7112(Cpu *c);\nvoid gow2_8110a070(Cpu *c);\nextern int gow_strip2_mode(void);\nextern int gow_strip2(Cpu *c, int game);\nextern void gow_strip2_verify(Cpu *c, int game, void (*orig)(Cpu *c));\nvoid gow1_810b354e(Cpu *c);\nvoid gow2_810e329c(Cpu *c);\n"
 
 # ---- loops inside functions, native ----
 # The shadow volume builders (gow1_811b6ef4 / gow2_811e3a00 and gow1_811b7924 / gow2_811e4430, the same instructions in

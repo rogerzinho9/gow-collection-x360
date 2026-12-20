@@ -59,6 +59,15 @@ void gxm_gpu_lock(void)
 	g_hitch_lock_ns += now_ns() - t0;
 }
 void gxm_gpu_unlock(void) { pthread_mutex_unlock(&g_lock); }
+bool gxm_gpu_stop(void)
+{
+	for (unsigned ms = 0; ms < 3000u; ++ms) {
+		if (pthread_mutex_trylock(&g_lock) == 0)
+			return true;
+		xsdk_thread_sleep(1);
+	}
+	return false;
+}
 bool gxm_gpu_active(void) { return __atomic_load_n(&g_active, __ATOMIC_ACQUIRE); }
 bool gxm_gpu_ready(void) { return g_ready; }
 

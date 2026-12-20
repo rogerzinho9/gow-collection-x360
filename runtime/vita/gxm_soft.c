@@ -38,34 +38,32 @@
 #endif
 
 /* ---- palettes beside texture structures ---- */
-#define MAX_PALETTES 256
+#define MAX_PALETTES 1024u /* (a texture's place comes from its address; it was looked for in a row, at every texture set) */
 static struct {
 	uint32_t texture, palette;
 } g_palettes[MAX_PALETTES];
 
+static uint32_t palette_slot(uint32_t texture)
+{
+	uint32_t i = (texture >> 2) * 2654435761u >> 22;
+	for (uint32_t n = 0; n < MAX_PALETTES && g_palettes[i].texture && g_palettes[i].texture != texture; ++n)
+		i = (i + 1u) % MAX_PALETTES;
+	return i;
+}
+
 void gxm_soft_set_palette(uint32_t texture, uint32_t palette)
 {
-	int free_slot = -1;
-	for (int i = 0; i < MAX_PALETTES; ++i) {
-		if (g_palettes[i].texture == texture) {
-			g_palettes[i].palette = palette;
-			return;
-		}
-		if (free_slot < 0 && !g_palettes[i].texture)
-			free_slot = i;
-	}
-	if (free_slot >= 0) {
-		g_palettes[free_slot].texture = texture;
-		g_palettes[free_slot].palette = palette;
+	uint32_t i = palette_slot(texture);
+	if (texture && (!g_palettes[i].texture || g_palettes[i].texture == texture)) {
+		g_palettes[i].palette = palette;
+		__atomic_store_n(&g_palettes[i].texture, texture, __ATOMIC_RELEASE);
 	}
 }
 
 uint32_t gxm_soft_palette_of(uint32_t texture)
 {
-	for (int i = 0; i < MAX_PALETTES; ++i)
-		if (g_palettes[i].texture == texture)
-			return g_palettes[i].palette;
-	return 0;
+	uint32_t i = palette_slot(texture);
+	return g_palettes[i].texture == texture ? g_palettes[i].palette : 0;
 }
 
 /* one host depth buffer per depth surface, kept across scenes (a frame is drawn in several) */
@@ -2733,7 +2731,14 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	 * an "RT" over the text.) It neither labels a key nor ends it */
 	if (count == 6u && tw >= 128u && mu >= 0.895f && mv >= 0.905f && mu <= 0.94f && mv <= 0.955f && hx - lx < 4.f && hy - ly < 4.f)
 		return false;
-	if (count == 6u && !g_key.held && tw >= 128u && g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target &&
+	/* (20 December, the console: "the RT shows in the weapons' and magics' upgrade menu, over the orbs' count") GoW II's
+	 * count lies where its key does (62x27 at 58,328): opened within the 60 frames, any of its digits was the key's label,
+	 * and no letter read on a wide key is an "RT"; each frame's started the 60 again. Only an L or an R brings the key back
+	 * (its digit or "T" follows it), and in God of War, whose count is elsewhere, the 1 or the 2 too */
+	static int gow1 = -1;
+	if (gow1 < 0)
+		gow1 = !strcmp(gow_vita_program(), "gow1");
+	if (count == 6u && (glyph_key >= 0 || (gow1 && glyph_digit)) && !g_key.held && tw >= 128u && g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target &&
 		lx >= g_key_seen.x0 - near && hx <= g_key_seen.x1 + near && ly >= g_key_seen.y0 - near &&
 		hy <= g_key_seen.y1 + (g_key_seen.big ? 8.f : 3.f) + (key_glyph ? 5.f : 0.f)) {
 		g_key = g_key_seen;

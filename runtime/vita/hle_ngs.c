@@ -1541,6 +1541,17 @@ static void *mixer_main(void *arg)
 }
 #endif
 
+/* before the title ends: the sound's callback taken out of the console's audio (it went on calling into a title gone) */
+void gow_hle_audio_stop(void)
+{
+#ifdef GOW_AUDIO_MIXER
+	if (!g_mixer)
+		return;
+	xsdk_audio_close();
+	xsdk_thread_sleep(20); /* (the mixer's thread out of its last frame) */
+#endif
+}
+
 static void mixer_start(void)
 {
 #ifdef GOW_AUDIO_MIXER

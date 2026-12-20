@@ -207,6 +207,14 @@ static uint32_t program_object(const uint32_t *w, uint32_t n, uint32_t size)
 	uint32_t h = 2166136261u;
 	for (uint32_t i = 0; i < n; ++i)
 		h = (h ^ w[i]) * 16777619u;
+	/* (nearly always there already, and never changed once it is: found without the lock) */
+	for (uint32_t k = 0, known; k < PROG_CACHE; ++k) {
+		uint32_t i = (h + k) % PROG_CACHE;
+		if (!(known = __atomic_load_n(&g_progs[i].obj, __ATOMIC_ACQUIRE)))
+			break;
+		if (g_progs[i].n == n && !memcmp(g_progs[i].words, w, n * 4u))
+			return known;
+	}
 	pthread_mutex_lock(&g_prog_lock);
 	uint32_t obj = 0;
 	for (uint32_t k = 0; k < PROG_CACHE; ++k) {
@@ -218,7 +226,7 @@ static uint32_t program_object(const uint32_t *w, uint32_t n, uint32_t size)
 					WR32(obj + j * 4u, w[j]);
 				memcpy(g_progs[i].words, w, n * 4u);
 				g_progs[i].n = n;
-				g_progs[i].obj = obj;
+				__atomic_store_n(&g_progs[i].obj, obj, __ATOMIC_RELEASE);
 			}
 			break;
 		}
@@ -748,34 +756,59 @@ static uint32_t uniform_bytes(uint32_t gxp)
 
 uint32_t gow_uniform_reach(uint32_t gxp) { return uniform_bytes(gxp); }
 
-/* a copy of the uniform buffer at from for a queued draw; from itself when there's nothing to copy */
-static uint32_t dq_uniforms(uint32_t from, uint32_t program)
+/* n bytes of the ring for a queued draw's uniforms: whole 128-byte lines, no two draws' share one */
+static uint32_t dq_room(uint32_t n)
 {
-	uint32_t n = from && program ? uniform_bytes(RD32(program)) : 0;
-	const void *src = n ? gow_guest_host_ptr(from, n) : 0;
-	if (!src)
-		return from;
 	uint32_t at = g_snap_head % DQ_SNAP_BYTES;
-	/* whole 128-byte lines: no two draws' copies share one */
 	uint32_t room = (n + 127u) & ~127u, skip = at + room > DQ_SNAP_BYTES ? DQ_SNAP_BYTES - at : 0;
 	if (g_snap_head + skip + room - __atomic_load_n(&g_snap_tail, __ATOMIC_ACQUIRE) > DQ_SNAP_BYTES)
 		dq_drain();
 	g_snap_head += skip;
 	uint32_t to = g_snap + g_snap_head % DQ_SNAP_BYTES;
 	g_snap_head += room;
+#if defined(__PPC__) || defined(__powerpc__)
+	/* (the ring comes round after thousands of draws: its lines are made in the cache, not read from memory first) */
+	unsigned char *p = gow_guest_host_ptr(to, room);
+	for (uint32_t i = 0; p && i < room; i += 128u)
+		__asm__ volatile("dcbzl 0,%0" : : "r"(p + i) : "memory");
+#endif
+	return to;
+}
+
+/* the default uniform buffers reserved from the ring (reserve_uniforms): how much of each. The game fills them once, for
+ * the draws until its next reservation, so a queued draw reads them where they are */
+static uint32_t g_reserved[2], g_reserved_bytes[2];
+
+/* a copy of the uniform buffer at from for a queued draw; from itself when there's nothing to copy */
+static uint32_t dq_uniforms(uint32_t from, uint32_t program, int kind)
+{
+	uint32_t n = from && program ? uniform_bytes(RD32(program)) : 0;
+	if (!n || (from == g_reserved[kind] && n <= g_reserved_bytes[kind]))
+		return from;
+	const void *src = gow_guest_host_ptr(from, n);
+	if (!src)
+		return from;
+	uint32_t to = dq_room(n);
 	memcpy(gow_guest_host_ptr(to, n), src, n);
 	return to;
 }
 
-static void dq_draw(uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count)
+/* a draw with the state as it is but for the vertex program and, from a precomputed one's, its streams (guest address of
+ * four; 0: none of them) */
+static void dq_draw(uint32_t primitive, uint32_t index_type, uint32_t indices, uint32_t count, uint32_t vertex_program,
+	bool precomputed, uint32_t streams)
 {
 	DrawCmd *q = dq_next(DQ_DRAW);
+	q->s.vertex_program = vertex_program;
+	if (precomputed)
+		for (uint32_t i = 0; i < 4u; ++i)
+			q->s.streams[i] = streams ? RD32(streams + i * 4u) : 0;
 	q->a[0] = primitive;
 	q->a[1] = index_type;
 	q->a[2] = indices;
 	q->a[3] = count;
-	q->s.vertex_uniforms = dq_uniforms(g_state.vertex_uniforms, g_state.vertex_program);
-	q->s.fragment_uniforms = dq_uniforms(g_state.fragment_uniforms, g_state.fragment_program);
+	q->s.vertex_uniforms = dq_uniforms(g_state.vertex_uniforms, vertex_program, 0);
+	q->s.fragment_uniforms = dq_uniforms(g_state.fragment_uniforms, g_state.fragment_program, 1);
 	dq_put(q);
 }
 #else
@@ -980,7 +1013,7 @@ static void h_set_fragment_texture(Cpu *c)
 }
 
 /* the default uniform buffers: a fresh slice of a ring per reservation, kept until the next one */
-static uint32_t reserve_uniforms(void)
+static uint32_t reserve_slice(void)
 {
 	pthread_mutex_lock(&g_lock);
 	if (g_uniform_next + UNIFORM_SLICE > g_uniform_ring_size)
@@ -991,9 +1024,26 @@ static uint32_t reserve_uniforms(void)
 	return a;
 }
 
+/* for a queued scene, straight from the draw queue's ring and only what the program set (kind 0 the vertex one, 1 the
+ * fragment one) reaches: a slice of 2 KB each, copied there at the draw, was two sets of lines never in the cache */
+static uint32_t reserve_uniforms(uint32_t program, int kind)
+{
+#ifdef GOW_GPU
+	if (g_scene_queued) {
+		uint32_t n = program ? uniform_bytes(RD32(program)) : 0;
+		g_reserved_bytes[kind] = n ? n : UNIFORM_SLICE;
+		return g_reserved[kind] = dq_room(g_reserved_bytes[kind]);
+	}
+	g_reserved[kind] = 0;
+#else
+	(void)program, (void)kind;
+#endif
+	return reserve_slice();
+}
+
 static void h_reserve_vertex_uniforms(Cpu *c)
 {
-	g_state.vertex_uniforms = reserve_uniforms();
+	g_state.vertex_uniforms = reserve_uniforms(g_state.vertex_program, 0);
 	if (A1)
 		WR32(A1, g_state.vertex_uniforms);
 	RET(GXM_OK);
@@ -1001,20 +1051,15 @@ static void h_reserve_vertex_uniforms(Cpu *c)
 
 static void h_reserve_fragment_uniforms(Cpu *c)
 {
-	g_state.fragment_uniforms = reserve_uniforms();
+	g_state.fragment_uniforms = reserve_uniforms(g_state.fragment_program, 1);
 	if (A1)
 		WR32(A1, g_state.fragment_uniforms);
 	RET(GXM_OK);
 }
 
-/* sceGxmSetUniformDataF(buffer, parameter, component offset, count, float *data) */
-static void h_set_uniform_f(Cpu *c)
+/* count components of data from the parameter's component offset on, in the uniform buffer buf */
+static inline void put_uniform(uint32_t buf, uint32_t param, uint32_t offset, uint32_t count, uint32_t data)
 {
-	uint32_t buf = A0, param = A1, offset = A2, count = A3, data = SARG(0);
-	if (!buf || !param || !data) {
-		RET(GXM_ERROR_INVALID_POINTER);
-		return;
-	}
 	/* the offset and count are in components; an array of 2- or 3-component vectors keeps each element 4 words
 	 * apart in the buffer (GoW's g_lightdir, vec3[2]: 24 and 28, g_lightcolor at 32). Written packed, the second
 	 * light's direction landed a word early and its z was whatever the buffer held before: the light changed from
@@ -1025,18 +1070,149 @@ static void h_set_uniform_f(Cpu *c)
 			uint32_t k = offset + i;
 			WR32(buf + (res + (k / comps) * 4u + k % comps) * 4u, RD32(data + i * 4u));
 		}
-	} else {
-		uint32_t base = buf + (res + offset) * 4u;
-		/* both in the game's byte order: copied as they are (a word at a time it was 5% of Render's time) */
-		void *to = count ? gow_guest_host_ptr(base, count * 4u) : 0;
-		const void *from = to ? gow_guest_host_ptr(data, count * 4u) : 0;
-		if (from)
-			memmove(to, from, count * 4u);
-		else
-			for (uint32_t i = 0; i < count; ++i)
-				WR32(base + i * 4u, RD32(data + i * 4u));
+		return;
 	}
+	uint32_t base = buf + (res + offset) * 4u;
+	/* both in the game's byte order: copied as they are */
+	uint32_t *to = count ? gow_guest_host_ptr(base, count * 4u) : 0;
+	const uint32_t *from = to ? gow_guest_host_ptr(data, count * 4u) : 0;
+	if (from && !((base | data) & 3u) && (base + count * 4u <= data || data + count * 4u <= base)) {
+		uint32_t i = 0;
+		for (; i + 4u <= count; i += 4u) { /* (four read, then four written: no store waits to be read) */
+			uint32_t a = from[i], b = from[i + 1u], c = from[i + 2u], d = from[i + 3u];
+			to[i] = a, to[i + 1u] = b, to[i + 2u] = c, to[i + 3u] = d;
+		}
+		for (; i < count; ++i)
+			to[i] = from[i];
+	} else if (from) {
+		memmove(to, from, count * 4u);
+	} else {
+		for (uint32_t i = 0; i < count; ++i)
+			WR32(base + i * 4u, RD32(data + i * 4u));
+	}
+}
+
+/* sceGxmSetUniformDataF(buffer, parameter, component offset, count, float *data) */
+static void h_set_uniform_f(Cpu *c)
+{
+	uint32_t data = SARG(0);
+	if (!A0 || !A1 || !data) {
+		RET(GXM_ERROR_INVALID_POINTER);
+		return;
+	}
+	put_uniform(A0, A1, A2, A3, data);
 	RET(GXM_OK);
+}
+
+/* A draw's uniforms, native: gow1_810a1760 / gow2_810d10c0 (the same instructions in both games), called twice a draw by
+ * the Render thread. r0: the program's list, 16 bytes a parameter (its name's hash, the parameter, its size, its place;
+ * +0x204 how many), r1: the buffer. Each is looked for by its hash in a table of 512 the caller just filled (the value's
+ * address, the table's turn), and those found are set. The original also hashes the names found to know three usual
+ * sets, which it copies without the system call: the same values in the same places. The first calls run both and
+ * compare the buffer; a difference leaves it to the original. */
+static void uniforms_of(uint32_t list, uint32_t buf, uint32_t table, uint32_t turn)
+{
+	for (uint32_t n = RD8(list + 0x204u), e = list; n; --n, e += 16u) {
+		const uint32_t name = RD32(e);
+		uint32_t i = (name >> 8) & 511u, value = 0;
+		while (RD32(table + 8u * i + 4u) == turn) {
+			const uint32_t v = RD32(table + 8u * i);
+			if (RD32(v) == name) {
+				value = v + 8u;
+				break;
+			}
+			i = (i + 1u) & 511u;
+		}
+		if (!value)
+			continue;
+		const uint32_t param = RD32(e + 4u), size = RD32(e + 8u);
+		uint32_t at = RD32(e + 12u);
+		if (!buf || !param)
+			continue;
+		if ((size & 0xf0000u) == 0x40000u) {
+			put_uniform(buf, param, at, size >> 20, value);
+		} else {
+			const uint32_t comps = (size >> 16) & 15u;
+			for (uint32_t k = (size >> 8) & 255u; k; --k, at += comps, value += 16u)
+				put_uniform(buf, param, at, comps, value);
+		}
+	}
+}
+
+/* the lines a mesh's uniforms are found in (gow1_810a28a0 / gow2_810d2200): three lists of values (+0x24, +0x2c and
+ * +0x34, their sizes after each), and the program's list (+0x10) */
+void gow_prefetch_material(uint32_t material)
+{
+	static const uint16_t program_lines[] = {0u, 0x80u, 0x200u, 0x280u, 0x400u, 0x480u};
+	const uint32_t program = RD32(material + 0x10u);
+	for (uint32_t k = 0; k < 3u; ++k) {
+		const uint32_t from = RD32(material + 0x24u + 8u * k);
+		uint32_t size = RD32(material + 0x28u + 8u * k);
+		size = size > 0x200u ? 0x200u : size;
+		for (uint32_t i = 0; from && i < size; i += 128u)
+			__builtin_prefetch(G(from + i));
+	}
+	for (uint32_t i = 0; program && i < sizeof program_lines / sizeof program_lines[0]; ++i)
+		__builtin_prefetch(G(program + program_lines[i]));
+}
+
+void gow_prefetch_mesh(uint32_t command)
+{
+	static const uint8_t parts[] = {0x0cu, 0x14u, 0x18u, 0x1cu};
+	__builtin_prefetch(G(command + 0x100u));
+	__builtin_prefetch(G(command + 0x180u));
+	for (uint32_t i = 0; i < sizeof parts; ++i) {
+		const uint32_t part = RD32(command + parts[i]);
+		if (part)
+			__builtin_prefetch(G(part));
+	}
+}
+
+int gow_uniforms(Cpu *c, int game, void (*original)(Cpu *c))
+{
+#if !defined(UNIFORM_CHECKS)
+#define UNIFORM_CHECKS 2000
+#endif
+	enum { CHECKS = UNIFORM_CHECKS, WORDS = UNIFORM_SLICE / 4u };
+	static uint32_t checked, off, lock;
+	static Cpu *running;
+	const uint32_t list = A0, buf = A1, table = game == 1 ? 0x812eb548u : 0x81303cd0u;
+	const uint32_t turn = RD32(game == 1 ? 0x812b6578u : 0x812dc6ccu);
+	if (__builtin_expect(off | (checked < CHECKS), 0)) {
+		if (off || running == c || !gow_guest_range_valid(buf, UNIFORM_SLICE) ||
+			__atomic_exchange_n(&lock, 1u, __ATOMIC_ACQUIRE))
+			return 0;
+		static uint32_t before[WORDS], want[WORDS];
+		uint32_t bad = 0;
+		for (uint32_t i = 0; i < WORDS; ++i)
+			before[i] = RD32(buf + 4u * i);
+		running = c;
+		original(c);
+		running = 0;
+		for (uint32_t i = 0; i < WORDS; ++i) {
+			want[i] = RD32(buf + 4u * i);
+			if (want[i] != before[i])
+				WR32(buf + 4u * i, ~want[i]);
+		}
+		uniforms_of(list, buf, table, turn);
+		for (uint32_t i = 0; i < WORDS; ++i)
+			if (RD32(buf + 4u * i) != want[i]) {
+				if (!bad++)
+					xsdk_log_write("gow: uniforms: word %u: %08X for %08X (list %08X, %u)", (unsigned)i,
+						(unsigned)RD32(buf + 4u * i), (unsigned)want[i], (unsigned)list, (unsigned)RD8(list + 0x204u));
+				WR32(buf + 4u * i, want[i]);
+			}
+		if (bad) {
+			off = 1;
+			xsdk_log_write("gow: uniforms: not as the original's: the original from now on");
+		} else if (++checked == CHECKS) {
+			xsdk_log_write("gow: uniforms: %u draws' as the original's: native from now on", (unsigned)CHECKS);
+		}
+		__atomic_store_n(&lock, 0u, __ATOMIC_RELEASE);
+		return 1;
+	}
+	uniforms_of(list, buf, table, turn);
+	return 1;
 }
 
 /* sceGxmDraw(ctx, primitive, index type, indices, count) */
@@ -1051,7 +1227,7 @@ static void h_draw(Cpu *c)
 	}
 #ifdef GOW_GPU
 	if (g_scene_queued) {
-		dq_draw(A1, A2, A3, SARG(0));
+		dq_draw(A1, A2, A3, SARG(0), g_state.vertex_program, false, 0);
 		pthread_mutex_unlock(&g_lock);
 		RET(GXM_OK);
 		return;
@@ -1136,7 +1312,7 @@ static void h_display_queue_add(Cpu *c)
 #endif
 	if (g_display_callback && A2) {
 		uint32_t size = g_display_data_size ? g_display_data_size : 4u;
-		uint32_t copy = reserve_uniforms();
+		uint32_t copy = reserve_slice();
 		for (uint32_t i = 0; i < size && i < 0x400u; i += 4)
 			WR32(copy + i, RD32(A2 + i));
 		gow_vita_call(c, g_display_callback, copy, 0, 0, 0);
@@ -1304,6 +1480,11 @@ static void h_draw_precomputed(Cpu *c)
 	}
 	pthread_mutex_lock(&g_lock);
 	g_draws++;
+#ifdef GOW_GPU
+	if (!g_skip_scene && g_scene_queued) {
+		dq_draw(RD32(pd + 4), RD32(pd + 8), RD32(pd + 12), RD32(pd + 16), RD32(pd), true, RD32(pd + 20));
+	} else
+#endif
 	if (!g_skip_scene) {
 		uint32_t vp = g_state.vertex_program, streams[4];
 		memcpy(streams, g_state.streams, sizeof streams);
@@ -1311,19 +1492,12 @@ static void h_draw_precomputed(Cpu *c)
 		uint32_t extra = RD32(pd + 20);
 		for (uint32_t i = 0; i < 4u; ++i)
 			g_state.streams[i] = extra ? RD32(extra + i * 4u) : 0;
-#ifdef GOW_GPU
-		if (g_scene_queued) {
-			dq_draw(RD32(pd + 4), RD32(pd + 8), RD32(pd + 12), RD32(pd + 16));
-		} else
-#endif
-		{
-			dq_drain();
-			struct timespec t0, t1;
-			clock_gettime(CLOCK_MONOTONIC, &t0);
-			gxm_soft_draw(&g_state, RD32(pd + 4), RD32(pd + 8), RD32(pd + 12), RD32(pd + 16));
-			clock_gettime(CLOCK_MONOTONIC, &t1);
-			g_draw_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000u + (uint64_t)t1.tv_nsec - (uint64_t)t0.tv_nsec;
-		}
+		dq_drain();
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		gxm_soft_draw(&g_state, RD32(pd + 4), RD32(pd + 8), RD32(pd + 12), RD32(pd + 16));
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		g_draw_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000u + (uint64_t)t1.tv_nsec - (uint64_t)t0.tv_nsec;
 		g_state.vertex_program = vp;
 		memcpy(g_state.streams, streams, sizeof streams);
 	}

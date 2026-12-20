@@ -85,6 +85,9 @@ bool gxm_gpu_active(void);
 bool gxm_gpu_ready(void);
 void gxm_gpu_lock(void);
 void gxm_gpu_unlock(void);
+/* before the title ends or another starts: no thread draws or presents from here on (the lock taken and kept). False
+ * when a thread kept it for 3 s */
+bool gxm_gpu_stop(void);
 
 /* sceGxmBeginScene: the colour surface at target (w x h pixels), with a depth surface or not; its depth cleared to
  * background unless load (force load) and eDRAM still holds it */

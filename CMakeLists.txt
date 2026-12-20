@@ -91,7 +91,7 @@ endif()
 # Etapa 3: the Vita runtime and, with GOW_MENU_RECOMP_DIR, the menu's recompiled modules.
 target_sources(gow_collection PRIVATE
 	runtime/vita/vita_runtime.c runtime/vita/hle.c runtime/vita/hle_kernel.c runtime/vita/hle_thread.c
-	runtime/vita/hle_io.c runtime/vita/hle_sys.c runtime/vita/hle_ngs.c runtime/vita/hle_gxm.c runtime/vita/gxm_soft.c runtime/vita/movie.c)
+	runtime/vita/hle_io.c runtime/vita/hle_sys.c runtime/vita/hle_ngs.c runtime/vita/hle_gxm.c runtime/vita/gxm_soft.c runtime/vita/movie.c runtime/vita/particles.c)
 # ATRAC9 (NGS voices): LibAtrac9's C decoder, MIT (third_party/libatrac9/LICENSE)
 file(GLOB GOW_LIBATRAC9_SOURCES "${CMAKE_SOURCE_DIR}/third_party/libatrac9/*.c")
 target_sources(gow_collection PRIVATE ${GOW_LIBATRAC9_SOURCES})

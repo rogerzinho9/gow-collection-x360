@@ -27,6 +27,9 @@ const uint32_t xsdk_sbrk_max_bytes = 80u << 20;
 #include <string.h>
 #include "xsdk/kernel.h"
 #include "xsdk/xam.h"
+#ifdef GOW_GPU
+#include "../graphics/xenos/gxm_gpu.h"
+#endif
 
 /* the console's memory as the kernel counts it: the title's free pages and what its image, heap and stacks hold */
 static void log_memory(const char *when)
@@ -63,6 +66,27 @@ static void keep_awake(void)
 		reset();
 }
 
+/* Before the title ends: its sound, its motors and its draws stopped, in this order. (20 December, the console froze on
+ * the title screen's "X = Collection Menu": the collection starts a game from its own thread, at rest then, but X comes
+ * from the pad's, with the game still drawing on two threads while the GPU was closed under them, and its sound still
+ * registered.) The log is written line by line from here, to say how far it came */
+static bool g_gpu_kept;
+static void quiet(void)
+{
+	xsdk_log_set_async(false);
+	xsdk_log_write("gow: ending: the sound");
+	gow_hle_audio_stop();
+	INPUT_VIBRATION still = {0};
+	(void)XamInputSetState(0, 0, &still);
+#ifdef GOW_GPU
+	xsdk_log_write("gow: ending: the draws");
+	g_gpu_kept = gxm_gpu_stop();
+	if (!g_gpu_kept)
+		xsdk_log_write("gow: ending: a thread kept the GPU");
+#endif
+	xsdk_log_write("gow: ending: all stopped");
+}
+
 /* sceAppMgrLoadExec: the Vita replaces the process; here an XEX starts with the chosen program as launch data. God of
  * War II is an XEX of its own (gow2.xex: the menu and GoW II), the collection and GoW I another (gow_collection.xex):
  * one XEX with both games took 80 MB of the console's 480 MB, and with what the games commit the console ran out. */
@@ -88,11 +112,17 @@ static void relaunch(const char *path)
 	/* the language chosen goes along (gow_lang_choose reads it there) */
 	char data[160];
 	snprintf(data, sizeof data, "%s;lang=%s", path, gow_lang_code());
+	quiet();
 	for (int i = 0; i < 3 && candidates[i]; ++i) {
 		xsdk_log_write("gow: relaunching %s for %s", candidates[i], data);
 		xsdk_launch(candidates[i], data, strlen(data) + 1u);
 	}
 	xsdk_log_write("gow: relaunch failed");
+#ifdef GOW_GPU
+	if (g_gpu_kept)
+		gxm_gpu_unlock(); /* the game goes on, without its sound */
+	g_gpu_kept = false;
+#endif
 }
 
 static void *menu_thread(void *arg)
@@ -223,6 +253,9 @@ int main(void)
 #endif
 	}
 
+#if defined(GOW_MENU)
+	quiet();
+#endif
 	gow_xbox360_shutdown(&platform);
 	gow_vitart_shutdown(&vitart);
 	xsdk_log_write("gow: bootstrap exited cleanly");
