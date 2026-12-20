@@ -15,7 +15,7 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 | | Playable (estimate) | Status |
 |---|---|---|
 | **God of War** | **100% of the story** (polish left) | Collection menu, menus, cutscenes and gameplay work; played through on a real Xbox 360, from the ship through Athens, the Desert of Lost Souls, Pandora's Temple and Hades back to Athens and the end (16 December 2026); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates. Left to do: steady heavy fights and the graphics in [known issues](#known-issues). The 19 December builds (music, 720p cutscenes, lighter fights) haven't been measured in its gameplay yet |
-| **God of War II** | **~80%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time, the Island of Lakhesis, the Barbarian King, Perseus and Icarus to Atlas (19 December 2026); a second 77-minute session went on from Atlas the same day; the Palace of the Fates and the ending haven't been reached yet |
+| **God of War II** | **~90%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time, the Island of Lakhesis, the Barbarian King, Perseus and Icarus to Atlas (19 December 2026); then past the Palace of the Fates the same day; the ending hasn't been reached yet |
 
 God of War's percentage is the story played through on the console; God of War II's estimates how much of the game works end to end, not how much of the code is done:
 
@@ -26,7 +26,7 @@ God of War's percentage is the story played through on the console; God of War I
 | Cutscenes (Bink videos) with correct colours | ✅ | ✅ |
 | Smooth cutscenes (videos converted to MPEG-1, `movies_x360/`) | ✅ | ✅ |
 | 1280x720 cutscenes (optional, `movies_x360_720p/`) | ✅ not yet checked on the console | ✅ four played on the console, 0.7% of the frames late |
-| Gameplay | ✅ played from the ship to the end | ✅ tested from Rhodes to Atlas; the rest not reached yet |
+| Gameplay | ✅ played from the ship to the end | ✅ tested from Rhodes past the Palace of the Fates; the ending not reached yet |
 | Audio (music, voices, effects) | ✅ | ✅ |
 | Language: English, Brazilian Portuguese or Spanish (the console's language) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
