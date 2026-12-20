@@ -15,7 +15,7 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 | | Playable (estimate) | Status |
 |---|---|---|
 | **God of War** | **100% of the story** (polish left) | Collection menu, menus, cutscenes and gameplay work; played through on a real Xbox 360, from the ship through Athens, the Desert of Lost Souls, Pandora's Temple and Hades back to Athens and the end (16 December 2026); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates. Left to do: steady heavy fights and the graphics in [known issues](#known-issues). The 19 December builds (music, 720p cutscenes, lighter fights) haven't been measured in its gameplay yet |
-| **God of War II** | **~90%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time, the Island of Lakhesis, the Barbarian King, Perseus and Icarus to Atlas (19 December 2026); then past the Palace of the Fates the same day; the ending hasn't been reached yet |
+| **God of War II** | **~97%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time, the Island of Lakhesis, the Barbarian King, Perseus and Icarus to Atlas (19 December 2026), then past the Palace of the Fates, the Kraken, the Phoenix, Lakhesis and Atropos to the Mirror of Fate (20 December, 97 minutes without a stop); the ending hasn't been reached yet |
 
 God of War's percentage is the story played through on the console; God of War II's estimates how much of the game works end to end, not how much of the code is done:
 
@@ -32,7 +32,7 @@ God of War's percentage is the story played through on the console; God of War I
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
 | Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
 | Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery shows wrong textures; snow fixed, not yet checked on the console |
-| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, 30 to 60 fps: 49 fps at the median, 59 in light scenes, 41 in medium ones, 28 in the heaviest; 60 fps 39% of the time, under 28 fps 12% (16 December build, 48 minutes from Pandora's Temple to Hades) | ⚠️ 30 fps in light and medium scenes, 28 in heavy ones, down to 16 in the worst; under 27 fps 6% of the time (second 19 December build, 77 minutes from Atlas on) |
+| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, 30 to 60 fps: 49 fps at the median, 59 in light scenes, 41 in medium ones, 28 in the heaviest; 60 fps 39% of the time, under 28 fps 12% (16 December build, 48 minutes from Pandora's Temple to Hades) | ✅ 30 fps in light, medium and heavy scenes; under 27 fps 0.8% of the time, every minute at 29.4 fps or more on average (20 December build, 84 minutes measured from the Palace of the Fates to the Mirror of Fate) |
 | Performance on a phone (X360 Mobile emulator) | ⚠️ ~22 fps in Pandora's Temple (20–26; 16 December), 17–20 fps fighting on the ship; held back by the phone's GPU | ⚠️ ~22 fps in light scenes (16–26; 16 December), 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
 | Whole game from start to finish | ✅ played through on a real Xbox 360 | ❌ not tested |
@@ -101,13 +101,30 @@ samples of heavy ones:
 | Heavy (600+) | 26.8 | 50% |
 | Whole session | 30.0 | 6% |
 
+**The 20 December build** (84 minutes measured, from the Palace of the Fates to the Mirror of Fate), with the native
+particles, the uniforms written straight into the draw queue and the effect sprites on the fast path:
+
+| Scene | Median fps | Under 27 fps |
+|---|---|---|
+| Light (100–300 models) | 30.1 | 1% |
+| Medium (300–600) | 30.0 | 0.5% |
+| Heavy (600+) | 30.0 | 1% |
+| Whole session | 30.0 | 0.8% |
+
+Against the session before it, scenes of 700–900 models went from 24.4 to 29.9 fps on average (under 22 fps: 43% of
+the time to none) and those over 900 from 23.7 to 29.6; the particle thread's work fell by about half and the Render
+thread's by about a third. The effect-sprite hitches (149 in the session before) are gone.
+
 In scenes of the same size, submitting the models fell from 4.2 to 2.5 ms a frame and looking for changed vertices from
 2.0 to 1.4. The slow moments left are fights with effect sprites (see the vertex conversion below) and scenes where the
 game's logic (30–43 ms) and particles (up to 27 ms) take the time.
 
 ### Framerate changes
 
-- **Effect sprites' vertices on the fast path (newest, not yet measured on the console).** The sprites that show the
+- **Native particles and draw uniforms (20 December, measured above).** Each particle sprite is worked out in VMX
+  and each draw's uniforms are written straight into the draw queue; both are checked against the game's own code
+  first (600 sprites, 2000 draws) and go back to it on any difference.
+- **Effect sprites' vertices on the fast path (measured on the console with the 20 December build).** The sprites that show the
   screen through them keep their colours as four floats, which the fast vertex conversion didn't take: 0.88 microseconds
   a vertex on the console against 0.08 for the others, some 12 of the 20 ms a frame that the conversion took in the
   worst fights. They now go through it, and so do models whose vertices carry a lone byte (a bone number) or three.
