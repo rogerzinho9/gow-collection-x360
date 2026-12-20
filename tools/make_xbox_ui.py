@@ -5,7 +5,8 @@ Writes a C file with the images the runtime draws in place of the game's PlaySta
 the low byte, as runtime/vita/gxm_soft.c's images are), straight alpha:
   gow_xbox_button[4][BUTTON * BUTTON]   A, B, X, Y, each fitted into a square with its aspect kept
   gow_xbox_keys[2][KEY_W * KEY_H]       LB, RB (the shoulder buttons, in place of the Vita's L / R keys)
-  gow_xbox_triggers[2][TRIGGER * TRIGGER]  LT, RT (in place of the Vita's rear / front touch prompts)
+  gow_xbox_triggers[4][TRIGGER * TRIGGER]  LT, RT (in place of the Vita's rear / front touch prompts), LS, RS (the
+                                        sticks pressed: GoW II's "L3 + R3")
   gow_xbox_names[2][NAME_W * NAME_H]    the names LT, RT on a dark key (chests, doors, altars: drawn here)
   gow_xbox_controls[CONTROLS_W * CONTROLS_H]  the controls screen (the Xbox controller with the game's actions)
   gow_xbox_returns[3][RETURN_W * RETURN_H]  "= Collection Menu" in the three languages (the games' title screens)
@@ -379,7 +380,7 @@ def main():
         emit(f, "gow_xbox_keys", words)
         f.write("const unsigned gow_xbox_trigger_size = %d;\n" % TRIGGER)
         words = []
-        for n in ("LT_Light", "RT_Light"):
+        for n in ("LT_Light", "RT_Light", "LS_Button", "RS_Button"):
             words += rgba_words(fit(sp[n], TRIGGER, TRIGGER))
         emit(f, "gow_xbox_triggers", words)
         f.write("const unsigned gow_xbox_name_w = %d, gow_xbox_name_h = %d;\n" % (NAME_W, NAME_H))

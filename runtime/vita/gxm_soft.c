@@ -2682,6 +2682,117 @@ static bool replace_key_pair(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	return true;
 }
 
+/* ---- GoW II's "L3 + R3" (the HUD's clip "L3-R3": Rage of the Titans, the Kraken) as LS + RS ----
+ * The clip, as drawn each frame: for each key a ball (a 64x64 texture, about 59x45, in three layers: 40%, a dark 20%,
+ * 65%), its label in the font (the letter and the "3", each after its shadow), and the "+" between them. A ball whose
+ * letter (L or R) and "3" were read on it becomes the Xbox stick (LS, RS: the user: "L3+R3 shows in the Kraken fight,
+ * replace it with LS+RS as the Xbox has it") from the next frame on, its layers and label left out; the "+" stays */
+static struct {
+	float cx, cy, w, h;
+	int stick, letter;       /* stick: 2 LS, 3 RS once read; letter: the letter read on it this frame, -1 none */
+	bool three;              /* its "3" read this frame */
+	uint32_t frame, target, drawn;
+} g_sticks[4];
+
+static bool replace_stick_pair(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
+	const float *mp, const float ucol[4])
+{
+	GxmSoftState *s = d->s;
+	static int gow2 = -1;
+	if (gow2 < 0)
+		gow2 = !strcmp(gow_vita_program(), "gow2");
+	if (!gow2 || count != 6u || d->vp.model || !d->fp.textured)
+		return false;
+	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
+	bool ball = tw == 64u && th == 64u, glyph = tw == 256u && th == 256u;
+	if (!ball && !glyph)
+		return false;
+	if (glyph) { /* (only near a ball of this frame) */
+		bool near = false;
+		for (int k = 0; k < 4 && !near; ++k)
+			near = g_sticks[k].frame == g_frame && g_sticks[k].target == s->target;
+		if (!near)
+			return false;
+	}
+	bool u32 = index_type == 0x01000000u;
+	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f, su = 0.f, sv = 0.f;
+	for (uint32_t i = 0; i < count; ++i) {
+		Vtx t;
+		if (!vertex(d, vp, u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u), mp, ucol, &t))
+			return false;
+		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
+		su += t.u;
+		sv += t.v;
+	}
+	float w = hx - lx, h = hy - ly, cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f;
+	if (ball) {
+		bool grey = fabsf(ucol[0] - ucol[1]) < 0.02f && fabsf(ucol[1] - ucol[2]) < 0.02f && ucol[0] > 0.7f;
+		/* (a HUD clip's: 2D and on bones, as the game's animated prompts; no particle) */
+		if (!grey || !d->vp.skinned || w < 30.f || w > 130.f || h < w * 0.6f || h > w * 0.95f)
+			return false;
+		int k, free_k = -1, old_k = 0;
+		for (k = 0; k < 4; ++k) {
+			if (g_sticks[k].target == s->target && g_frame - g_sticks[k].frame <= 30u && fabsf(g_sticks[k].cx - cx) < 15.f &&
+				fabsf(g_sticks[k].cy - cy) < 15.f && fabsf(g_sticks[k].w - w) < w * 0.3f)
+				break;
+			if (free_k < 0 && (!g_sticks[k].frame || g_frame - g_sticks[k].frame > 30u))
+				free_k = k;
+			if ((!g_sticks[k].stick && g_sticks[old_k].stick) || (!g_sticks[k].stick == !g_sticks[old_k].stick &&
+				g_sticks[k].frame < g_sticks[old_k].frame))
+				old_k = k; /* (one not read first) */
+		}
+		if (k == 4) {
+			k = free_k >= 0 ? free_k : old_k;
+			g_sticks[k].stick = 0;
+		}
+		if (g_sticks[k].frame != g_frame) {
+			g_sticks[k].letter = -1;
+			g_sticks[k].three = false;
+		}
+		g_sticks[k].cx = cx; g_sticks[k].cy = cy; g_sticks[k].w = w; g_sticks[k].h = h;
+		g_sticks[k].frame = g_frame;
+		g_sticks[k].target = s->target;
+		/* the other key's ball, beside a ball read (the same size and height, one to three widths away): the other stick,
+		 * its label or not (the PC's picture of the clip had the "R3" not drawn) */
+		for (int j = 0; j < 4 && !g_sticks[k].stick; ++j)
+			if (j != k && g_sticks[j].stick && g_sticks[j].target == s->target && g_frame - g_sticks[j].frame <= 2u &&
+				fabsf(g_sticks[j].cy - cy) < 10.f && fabsf(g_sticks[j].w - w) < w * 0.2f && fabsf(g_sticks[j].cx - cx) > w &&
+				fabsf(g_sticks[j].cx - cx) < w * 3.f)
+				g_sticks[k].stick = g_sticks[j].stick == 2 ? 3 : 2;
+		if (!g_sticks[k].stick)
+			return false; /* (drawn: not read yet) */
+		if (g_sticks[k].drawn != g_frame) { /* at its first layer (40%: as opaque as the game's three) */
+			g_sticks[k].drawn = g_frame;
+			float r = h * 0.62f;
+			GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
+			gxm_gpu_trigger(cx - r, cy - r, cx + r, cy + r, g_sticks[k].stick, fminf(ucol[3] * 2.5f, 1.f), &st);
+		}
+		return true;
+	}
+	for (int k = 0; k < 4; ++k) {
+		if (g_sticks[k].frame != g_frame || g_sticks[k].target != s->target || cx < g_sticks[k].cx - g_sticks[k].w * 0.5f ||
+			cx > g_sticks[k].cx + g_sticks[k].w * 0.5f || cy < g_sticks[k].cy - g_sticks[k].h * 0.5f ||
+			cy > g_sticks[k].cy + g_sticks[k].h * 0.5f)
+			continue;
+		float u = su / 6.f, v = sv / 6.f;
+		int letter = key_of_uv(u, v);
+		bool three = fabsf(u - 0.531f) < 0.03f && fabsf(v - 0.555f) < 0.04f; /* the font's "3" */
+		if (letter >= 0)
+			g_sticks[k].letter = letter;
+		g_sticks[k].three |= three;
+		if (!g_sticks[k].stick && g_sticks[k].letter >= 0 && g_sticks[k].three) {
+			g_sticks[k].stick = 2 + g_sticks[k].letter;
+			static unsigned said;
+			if (said++ < 6u)
+				xsdk_log_write("vita: GXM: \"%c3\" ball %.0fx%.0f at %.0f,%.0f as %s", g_sticks[k].letter ? 'R' : 'L',
+					g_sticks[k].w, g_sticks[k].h, g_sticks[k].cx - g_sticks[k].w * 0.5f, g_sticks[k].cy - g_sticks[k].h * 0.5f,
+					g_sticks[k].letter ? "RS" : "LS");
+		}
+		return g_sticks[k].stick != 0; /* the label, once the stick shows */
+	}
+	return false;
+}
+
 /* true when the draw is part of a key and was replaced */
 static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
 	const float *mp, const float ucol[4])
@@ -6602,6 +6713,8 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	{
 #ifdef UI_XBOX
 		if (UI_ON() && controls_screen(&d, vp, index_type, indices, count, mp, ucol))
+			return;
+		if (UI_ON() && replace_stick_pair(&d, vp, index_type, indices, count, mp, ucol))
 			return;
 		if (UI_ON() && replace_key_pair(&d, vp, index_type, indices, count, mp, ucol))
 			return;

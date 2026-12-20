@@ -103,6 +103,7 @@ bool gxm_gpu_language_screen(int sel);
 void gxm_gpu_button(float x0, float y0, float x1, float y1, int button, float alpha, const GxmGpuDraw *state);
 /* the Xbox shoulder button (0 LB, 1 RB) over a Vita L / R key's box, in target pixels */
 void gxm_gpu_key(float x0, float y0, float x1, float y1, int key, float alpha, const GxmGpuDraw *state);
+/* the Xbox LT (0) or RT (1), or the sticks LS (2) and RS (3), square, centred on the box given */
 void gxm_gpu_trigger(float x0, float y0, float x1, float y1, int which, float alpha, const GxmGpuDraw *state);
 /* an animated prompt (the quick time events'): kind 0 a button (0 A .. 3 Y), 1 a trigger (0 LT, 1 RT), centred on cx,
  * cy, half sizes rx, ry; with the state's depth_test, at window depth z and behind what's nearer */

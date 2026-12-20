@@ -61,7 +61,7 @@ static void gxm_gpu_trigger(float x0, float y0, float x1, float y1, int which, f
 	float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, h = fmaxf(x1 - x0, y1 - y0) * 0.5f;
 	unsigned n = gow_xbox_trigger_size;
 	(void)st;
-	ui_image(gow_xbox_triggers + (size_t)(which & 1) * n * n, n, n, cx - h, cy - h, cx + h, cy + h, alpha);
+	ui_image(gow_xbox_triggers + (size_t)(which & 3) * n * n, n, n, cx - h, cy - h, cx + h, cy + h, alpha);
 }
 
 static void gxm_gpu_icon(float cx, float cy, float rx, float ry, int kind, int which, float alpha, float z,

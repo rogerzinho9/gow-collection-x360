@@ -137,7 +137,7 @@ static XsdkTexture g_lang_tex; /* the language screen (tools/make_xbox_ui.py) */
 static bool g_have_lang;
 static XsdkTexture g_keys[2]; /* LB, RB */
 static bool g_have_keys;
-static XsdkTexture g_triggers[2]; /* LT, RT */
+static XsdkTexture g_triggers[4]; /* LT, RT, LS, RS */
 static bool g_have_triggers;
 static XsdkTexture g_names[2]; /* the names LT, RT */
 static bool g_have_names;
@@ -1621,8 +1621,9 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 		extern const unsigned gow_xbox_trigger_size;
 		extern const uint32_t gow_xbox_triggers[];
 		uint32_t ts = gow_xbox_trigger_size;
-		g_have_triggers = make_texture(&g_triggers[0], ts, ts, gow_xbox_triggers) &&
-			make_texture(&g_triggers[1], ts, ts, gow_xbox_triggers + ts * ts);
+		g_have_triggers = true;
+		for (unsigned k = 0; k < 4u; ++k)
+			g_have_triggers = g_have_triggers && make_texture(&g_triggers[k], ts, ts, gow_xbox_triggers + (size_t)k * ts * ts);
 		extern const unsigned gow_xbox_name_w, gow_xbox_name_h;
 		extern const uint32_t gow_xbox_names[];
 		g_have_names = make_texture(&g_names[0], gow_xbox_name_w, gow_xbox_name_h, gow_xbox_names) &&
@@ -2132,7 +2133,7 @@ void gxm_gpu_key(float x0, float y0, float x1, float y1, int key, float alpha, c
 	gxm_gpu_unlock();
 }
 
-/* the Xbox LT (0) or RT (1), square, centred on the box given (the Vita's touch prompt it stands for) */
+/* the Xbox LT (0) or RT (1), square, centred on the box given (the Vita's touch prompt it stands for); LS (2), RS (3) */
 void gxm_gpu_trigger(float x0, float y0, float x1, float y1, int which, float alpha, const GxmGpuDraw *state)
 {
 	if (!g_ready || !g_have_triggers)
@@ -2143,7 +2144,7 @@ void gxm_gpu_trigger(float x0, float y0, float x1, float y1, int which, float al
 		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE);
 		set_depth(false, 0, false);
 		set_scissor(state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1);
-		set_program(&g_triggers[which & 1], 1, -1.f);
+		set_program(&g_triggers[which & 3], 1, -1.f);
 		uint32_t a = (uint32_t)((alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha) * 255.f + 0.5f);
 		quad(cx - h, cy - h, cx + h, cy + h, 0.f, 0.f, 1.f, 1.f, 0.f, a << 24 | 0xFFFFFFu);
 	}
