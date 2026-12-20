@@ -2433,7 +2433,6 @@ static struct {
 	GxmGpuDraw st;
 } g_key, g_key_seen; /* g_key_seen: the last key taken, at g_key_seen_frame */
 static uint32_t g_key_seen_frame;
-static uint32_t g_hint_dump_frame; /* GoW II's "L1 + R1" hint: its pieces said in the log this frame and the next */
 
 /* a quick time event's B drawn on a key's place (GoW II's gates: the R1 key, then the circle to press again and again
  * on it): the key and the white disc under it are left out while it shows, the B alone pulsing (the user: "leave just
@@ -2450,13 +2449,12 @@ static bool key_qte_at(uint32_t target, float x0, float y0, float x1, float y1)
 
 static int key_of_uv(float u, float v)
 {
-	static const float rect[7][5] = {
+	static const float rect[6][5] = {
 		{0.07f, 0.76f, 0.15f, 0.86f, 0}, {0.25f, 0.92f, 0.33f, 1.00f, 0}, /* L */
 		{0.24f, 0.22f, 0.34f, 0.32f, 1}, {0.37f, 0.68f, 0.46f, 0.77f, 1}, /* R */
 		{0.49f, 0.68f, 0.57f, 0.77f, 1}, {0.34f, 0.92f, 0.42f, 1.00f, 0}, /* the font's other R and L */
-		{0.895f, 0.905f, 0.94f, 0.955f, 0}, /* GoW II's "L1 + R1" (the rage), its L: the console's log, uv 0.916 0.928 */
 	};
-	for (int k = 0; k < 7; ++k)
+	for (int k = 0; k < 6; ++k)
 		if (u >= rect[k][0] && v >= rect[k][1] && u <= rect[k][2] && v <= rect[k][3])
 			return (int)rect[k][4];
 	return -1;
@@ -2557,29 +2555,104 @@ static void key_emit(GxmSoftState *s, const char *why)
 	}
 }
 
+/* ---- GoW II's "L1 + R1" (the HUD's clip "L1-R1": the keys to press together or in turns) as LB + RB ----
+ * The clip, as drawn each frame: a red plate (147 indices, a 64x64 texture, 180x36), then for each key, R1 first, its
+ * dark side (51 indices, 55x8, not while the key is pressed), its face in two halves (39 and 42 indices, 64x8), and its
+ * label in the font, the digit and then the letter, each after its shadow; the "+" last. The halves move up and down as
+ * the keys are pressed. On the plate, the sides, faces and labels are left out and the Xbox button is drawn on the face
+ * at the label's letter, so it moves with the key. */
+static struct {
+	uint32_t frame, target;
+	float x0, y0, x1, y1;     /* the plate */
+	float kx0, ky0, kx1, ky1; /* the face of the key being drawn */
+	bool face;
+	int digit;
+} g_pair;
+
+static bool replace_key_pair(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
+	const float *mp, const float ucol[4])
+{
+	GxmSoftState *s = d->s;
+	static int gow2 = -1;
+	if (gow2 < 0)
+		gow2 = !strcmp(gow_vita_program(), "gow2");
+	if (!gow2 || d->vp.model || !d->fp.textured)
+		return false;
+	bool plate = count == 147u, on = g_pair.frame == g_frame && g_pair.target == s->target;
+	if (!plate && !(on && (count == 51u || count == 39u || count == 42u || count == 6u)))
+		return false;
+	uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16;
+	if (plate && (tw != 64u || th != 64u))
+		return false;
+	bool u32 = index_type == 0x01000000u;
+	float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f, su = 0.f, sv = 0.f;
+	for (uint32_t i = 0; i < count; ++i) {
+		Vtx t;
+		if (!vertex(d, vp, u32 ? RD32(indices + i * 4u) : RD16(indices + i * 2u), mp, ucol, &t))
+			return false;
+		lx = fminf(lx, t.x); hx = fmaxf(hx, t.x); ly = fminf(ly, t.y); hy = fmaxf(hy, t.y);
+		su += t.u;
+		sv += t.v;
+	}
+	float w = hx - lx, h = hy - ly, cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f;
+	if (plate) {
+		if (w > h * 3.5f && w < h * 7.f && w > (float)s->target_width * 0.1f && w < (float)s->target_width * 0.5f) {
+			g_pair.frame = g_frame;
+			g_pair.target = s->target;
+			g_pair.x0 = lx; g_pair.y0 = ly; g_pair.x1 = hx; g_pair.y1 = hy;
+			g_pair.face = false;
+		}
+		return false; /* (drawn) */
+	}
+	if (cx < g_pair.x0 || cx > g_pair.x1 || cy < g_pair.y0 - 6.f || cy > g_pair.y1 + 6.f)
+		return false;
+	if (count == 51u)
+		return tw <= 8u && th <= 8u;
+	if (count == 39u || count == 42u) {
+		if (tw != 64u || th != 8u)
+			return false;
+		if (count == 39u || !g_pair.face) { /* the right half, first */
+			g_pair.kx0 = lx; g_pair.ky0 = ly; g_pair.kx1 = hx; g_pair.ky1 = hy;
+			g_pair.face = true;
+			g_pair.digit = 0;
+		} else {
+			g_pair.kx0 = fminf(g_pair.kx0, lx); g_pair.kx1 = fmaxf(g_pair.kx1, hx);
+			g_pair.ky0 = fminf(g_pair.ky0, ly); g_pair.ky1 = fmaxf(g_pair.ky1, hy);
+		}
+		return true;
+	}
+	if (!g_pair.face || tw < 128u || cx < g_pair.kx0 || cx > g_pair.kx1)
+		return false;
+	int letter = key_of_uv(su / 6.f, sv / 6.f), digit = digit_of_uv(su / 6.f, sv / 6.f);
+	if (letter < 0 && !digit)
+		return false;
+	if (digit) {
+		g_pair.digit = digit;
+		return true;
+	}
+	if (ucol[0] + ucol[1] + ucol[2] < 0.9f)
+		return true; /* the letter's shadow */
+	float mx = (g_pair.kx0 + g_pair.kx1) * 0.5f, my = (g_pair.ky0 + g_pair.ky1) * 0.5f, kw = g_pair.kx1 - g_pair.kx0;
+	GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
+	static unsigned said;
+	if (said++ < 4u)
+		xsdk_log_write("vita: GXM: \"L1 + R1\" key %.0fx%.0f at %.0f,%.0f as %s", kw, g_pair.ky1 - g_pair.ky0, g_pair.kx0,
+			g_pair.ky0, g_pair.digit == 2 ? letter ? "RT" : "LT" : letter ? "RB" : "LB");
+	if (g_pair.digit == 2)
+		gxm_gpu_trigger(mx - kw * 0.3f, my - kw * 0.3f, mx + kw * 0.3f, my + kw * 0.3f, letter, ucol[3], &st);
+	else { /* (gxm_gpu_key draws a box h high at 1.6 h + 4, twice as wide: here as wide as the key) */
+		float kh = kw * 0.27f;
+		gxm_gpu_key(mx - kh, my - kh * 0.5f, mx + kh, my + kh * 0.5f, letter, ucol[3], &st);
+	}
+	g_pair.face = false;
+	return true;
+}
+
 /* true when the draw is part of a key and was replaced */
 static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32_t indices, uint32_t count,
 	const float *mp, const float ucol[4])
 {
 	GxmSoftState *s = d->s;
-	if (g_hint_dump_frame && g_frame - g_hint_dump_frame <= 1u && !d->vp.model && count <= 300u) {
-		bool u32d = index_type == 0x01000000u;
-		float dlx = 1e9f, dly = 1e9f, dhx = -1e9f, dhy = -1e9f, du = 0.f, dv = 0.f;
-		uint32_t ok = 0;
-		for (uint32_t i = 0; i < count; ++i) {
-			Vtx t;
-			if (!vertex(d, vp, u32d ? RD32(indices + i * 4u) : RD16(indices + i * 2u), mp, ucol, &t))
-				break;
-			++ok;
-			dlx = fminf(dlx, t.x); dhx = fmaxf(dhx, t.x); dly = fminf(dly, t.y); dhy = fmaxf(dhy, t.y);
-			du += t.u; dv += t.v;
-		}
-		if (ok == count && dly > 260.f && dlx < 360.f)
-			xsdk_log_write("vita: GXM: hint piece (frame %u): %u indices %.0fx%.0f at %.0f,%.0f, texture %ux%u, uv %.3f %.3f, colour "
-				"%.2f %.2f %.2f %.2f", (unsigned)(g_frame - g_hint_dump_frame), (unsigned)count, dhx - dlx, dhy - dly, dlx, dly,
-				(unsigned)(s->textures[0][2] & 0xFFFFu), (unsigned)(s->textures[0][2] >> 16), du / (float)count, dv / (float)count,
-				ucol[0], ucol[1], ucol[2], ucol[3]);
-	}
 	if (!d->fp.textured || d->vp.model || !(count == 69u || count == 63u || count == 51u || (count == 81u && g_key.held) ||
 		(count == 6u && (g_key.held || g_frame - g_key_seen_frame < 60u)))) {
 		if (g_key.held)
@@ -2619,15 +2692,11 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	bool key_glyph = glyph_key >= 0 || glyph_digit;
 	float near = key_glyph ? 8.f : 3.f;
 	float mu = su / (float)count, mv = sv / (float)count;
-	bool rage_l = count == 6u && tw >= 128u && mu >= 0.895f && mv >= 0.905f && mu <= 0.94f && mv <= 0.955f;
-	if (rage_l) { /* diagnostics: the hint's pieces, two frames, to draw it as LB + RB later */
-		static unsigned dumps;
-		if (dumps < 3u && g_hint_dump_frame + 30u < g_frame) {
-			++dumps;
-			g_hint_dump_frame = g_frame;
-		}
-	}
-	if (count == 6u && !rage_l && !g_key.held && tw >= 128u && g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target &&
+	/* the font's space (a pixel at uv 0.916 0.928). (It had been taken for an L: by a key in a message it made an "LT" or
+	 * an "RT" over the text.) It neither labels a key nor ends it */
+	if (count == 6u && tw >= 128u && mu >= 0.895f && mv >= 0.905f && mu <= 0.94f && mv <= 0.955f && hx - lx < 4.f && hy - ly < 4.f)
+		return false;
+	if (count == 6u && !g_key.held && tw >= 128u && g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target &&
 		lx >= g_key_seen.x0 - near && hx <= g_key_seen.x1 + near && ly >= g_key_seen.y0 - near &&
 		hy <= g_key_seen.y1 + (g_key_seen.big ? 8.f : 3.f) + (key_glyph ? 5.f : 0.f)) {
 		g_key = g_key_seen;
@@ -6319,7 +6388,8 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	}
 	/* on the GPU, a large draw reads only the bones its vertices use (gpu_mesh); the CPU's paths read them all */
 	if (d.vp.bones >= 0 && s->vertex_uniforms && !small && (!GPU_ON() || count <= 96u || count == 288u || count == 204u ||
-		count == 207u || count == 228u || count == 144u || count == 276u || count == 279u)) { /* (the circle's layers: replace_qte, replace_floating_circle) */
+		count == 207u || count == 228u || count == 144u || count == 276u || count == 279u ||
+		(count == 147u && !d.vp.model))) { /* (the circle's layers: replace_qte, replace_floating_circle; replace_key_pair's plate) */
 		uint32_t B = s->vertex_uniforms + (uint32_t)d.vp.bones * 4u;
 		for (int b = 0; b < 16; ++b)
 			for (int k = 0; k < 16; ++k)
@@ -6352,6 +6422,8 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 	{
 #ifdef UI_XBOX
 		if (UI_ON() && controls_screen(&d, vp, index_type, indices, count, mp, ucol))
+			return;
+		if (UI_ON() && replace_key_pair(&d, vp, index_type, indices, count, mp, ucol))
 			return;
 		if (UI_ON() && replace_key_icon(&d, vp, index_type, indices, count, mp, ucol))
 			return;
