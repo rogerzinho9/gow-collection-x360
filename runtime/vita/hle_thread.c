@@ -98,6 +98,7 @@ typedef struct {
 	uint32_t q_id[32], q_n[32];
 	uint32_t q_head, q_len;
 	uint32_t sleepers;    /* mutexes: threads asleep on cond (under g_mx) */
+	uint32_t fast;        /* mutexes: the state without g_mx (see mx_slow) */
 	bool delete_on_exit;  /* thread: deleted (or ExitDeleteThread): its stack goes back when it ends */
 } Obj;
 
@@ -191,12 +192,58 @@ static uint32_t mutex_self_of(MxThread *t)
 }
 static uint32_t mutex_self(void) { return mutex_self_of(&t_mx); }
 
+/* The lock without g_mx: 91% of the calls in fights lock a free mutex no one waits for, and almost all the rest lock
+ * again one the thread holds (~2800 calls a frame, 0.7-0.9 ms of the main thread on the console, each taking the one
+ * g_mx the Render and Particle threads take too). o->fast is the whole state while no one waits: 0 free, or the owner
+ * (mutex_self, under 0x8000) << 16 | its count, changed by one compare-and-swap. A thread that must wait, or anything
+ * else under g_mx, first makes it MX_SLOW (mx_slow): the owner and count move to mowner and mcount, and the owner's
+ * next compare-and-swap fails, so it unlocks under g_mx and wakes whoever waits. Fast again when a release under g_mx
+ * leaves the mutex free with no one queued or asleep on it (mx_release_locked) */
+#define MX_SLOW 0x80000000u
+static void mx_slow(Obj *o) /* (under g_mx) */
+{
+	uint32_t w = __atomic_load_n(&o->fast, __ATOMIC_ACQUIRE);
+	while (w != MX_SLOW)
+		if (__atomic_compare_exchange_n(&o->fast, &w, MX_SLOW, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			o->mowner = w >> 16;
+			o->mcount = w & 0xFFFFu;
+			return;
+		}
+}
+/* locked (n more times) without g_mx, if no one waits: false, nothing done */
+static inline bool mx_fast_lock(Obj *o, uint32_t me, uint32_t n)
+{
+	uint32_t w = 0;
+	if (me >= 0x8000u || n >= 0x10000u)
+		return false;
+	if (__atomic_compare_exchange_n(&o->fast, &w, me << 16 | n, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+		t_mx.held++;
+		return true;
+	}
+	return w != MX_SLOW && w >> 16 == me && (w & 0xFFFFu) + n < 0x10000u &&
+		__atomic_compare_exchange_n(&o->fast, &w, w + n, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+static inline bool mx_fast_unlock(Obj *o, uint32_t me, uint32_t n)
+{
+	uint32_t w = __atomic_load_n(&o->fast, __ATOMIC_RELAXED);
+	if (w == MX_SLOW || w >> 16 != me || (w & 0xFFFFu) < n)
+		return false;
+	const uint32_t left = (w & 0xFFFFu) - n;
+	if (!__atomic_compare_exchange_n(&o->fast, &w, left ? w - n : 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+		return false;
+	if (!left)
+		t_mx.held--;
+	return true;
+}
+
 static void mx_init(Obj *o, uint32_t count)
 {
 	pthread_cond_init(&o->cond, 0);
 	o->mcount = count;
 	o->mowner = count ? mutex_self() : 0u;
 	o->q_head = o->q_len = 0;
+	o->sleepers = 0;
+	__atomic_store_n(&o->fast, count ? MX_SLOW : 0u, __ATOMIC_RELEASE);
 }
 
 /* diagnostics: each thread's last lock operations (op, work area, the import call they were at), dumped with the
@@ -256,6 +303,8 @@ static void mx_release_locked(Obj *o, const MxThread *t)
 	}
 	if (o->sleepers)
 		pthread_cond_broadcast(&o->cond);
+	else if (!o->mcount && !o->q_len)
+		__atomic_store_n(&o->fast, 0u, __ATOMIC_RELEASE);
 }
 
 /* a lock held by another thread is waited for, in o's queue; the owner locks again (recursion). The two ways a lock
@@ -281,7 +330,12 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 {
 	MxThread *t = &t_mx; /* (looked up once) */
 	uint32_t me = mutex_self_of(t);
+	if (mx_fast_lock(o, me, n)) {
+		lock_note_of(me, 'L', o->work);
+		return true;
+	}
 	lock_spin(&g_mx);
+	mx_slow(o);
 	/* a thread not of FIOS's (another core on the Vita) takes a free lock only if no one waits for it: it waited behind
 	 * them (it took SceFiosChunk ahead of the FIOS thread waiting for it and, letting it go, handed it to that thread,
 	 * which then waited for the SceFiosScheduler the next one held) */
@@ -300,6 +354,7 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 		lock_spin(&g_mx);
 		bool have_turn = false, timed_out = false;
 		for (;;) {
+			mx_slow(o); /* (g_mx was let go) */
 			if (o->mowner == me) {
 				t->held++; /* handed over, with its count */
 				break;
@@ -364,6 +419,7 @@ static bool mx_lock_until(Obj *o, uint32_t n, const struct timespec *deadline)
 			pthread_mutex_unlock(&g_mx);
 			gow_hle_block_end();
 			lock_spin(&g_mx);
+			mx_slow(o);
 		}
 		if (timed_out) {
 			lock_note_of(me, 'x', o->work);
@@ -389,7 +445,12 @@ static bool mx_trylock(Obj *o, uint32_t n)
 {
 	MxThread *t = &t_mx; /* (looked up once) */
 	uint32_t me = mutex_self_of(t);
+	if (mx_fast_lock(o, me, n)) {
+		lock_note_of(me, 'T', o->work);
+		return true;
+	}
 	lock_spin(&g_mx);
+	mx_slow(o);
 	bool ok = (!o->mcount && (t->fios || !o->q_len)) || (o->mcount && o->mowner == me);
 	if (ok) {
 		if (!o->mcount)
@@ -407,7 +468,12 @@ static bool mx_unlock(Obj *o, uint32_t n)
 {
 	MxThread *t = &t_mx; /* (looked up once) */
 	uint32_t me = mutex_self_of(t);
+	if (mx_fast_unlock(o, me, n)) {
+		lock_note_of(me, 'U', o->work);
+		return true;
+	}
 	lock_spin(&g_mx);
+	mx_slow(o);
 	bool ok = o->mcount >= n && o->mowner == me;
 	if (ok) {
 		o->mcount -= n;
@@ -428,7 +494,7 @@ void gow_hle_dump_mutexes(void)
 	lock_spin(&g_mx);
 	for (int i = 0; i < MAX_OBJS; ++i) {
 		Obj *o = &g_objs[i];
-		if ((o->kind == OBJ_LWMUTEX || o->kind == OBJ_MUTEX) && o->mcount)
+		if ((o->kind == OBJ_LWMUTEX || o->kind == OBJ_MUTEX) && (mx_slow(o), o->mcount))
 			xsdk_log_write("vita:   %s %-20s work %08X held %u times by thread id %u", o->kind == OBJ_LWMUTEX ? "lwmutex" : "mutex",
 				o->name, (unsigned)o->work, (unsigned)o->mcount, (unsigned)o->mowner);
 	}
@@ -535,6 +601,7 @@ static void h_trylock_lwmutex(Cpu *c)
 		 * lock, and the two waited for each other), unless it has tried long enough that the owner must run */
 		fails = 0;
 		lock_spin(&g_mx);
+		mx_slow(o);
 		uint32_t owner = o->mowner;
 		pthread_mutex_unlock(&g_mx);
 		gow_hle_block_begin_for(owner);
@@ -668,6 +735,7 @@ static void h_wait_lwcond(Cpu *c)
 	gow_hle_block_begin();
 	lock_spin(&g_mx);
 	/* the mutex let go (however often it was locked), the condition waited for, the mutex taken back as it was */
+	mx_slow(m);
 	uint32_t held = m->mowner == me ? m->mcount : 1u;
 	if (m->mowner == me && m->mcount)
 		t_held--;
