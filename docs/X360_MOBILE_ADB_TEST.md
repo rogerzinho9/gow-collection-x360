@@ -47,8 +47,7 @@ Input: `build-stage1/gow_collection.xex` (507,904 bytes, MD5 `b762afa6fa29af9b39
 How to see the title's log: `game:` is read-only in X360 Mobile, so `gow_collection.log` can't be created there
 (xsdk falls back to `cache:`). Put a `dbgprint.txt` beside the `.xex`; every log line then also goes to `DbgPrint`,
 which Xenia prints as `(DbgPrint) ...` in logcat (`adb logcat | grep DbgPrint`). The title must be started from
-inside X360 Mobile (its deep link needs the library's internal UUID); the home-screen "God of War Collection" icon is
-the separate Android port (`com.luisxl.gowcollection`).
+inside X360 Mobile (its deep link needs the library's internal UUID), not from a home-screen icon.
 
 This time the launch hold was released and the main thread ran:
 

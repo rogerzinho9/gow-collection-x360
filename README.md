@@ -418,7 +418,7 @@ tools/make_font_ptbr.py xbox_font_gow2.bin $O/xbox_font_gow2.bin
 ```
 
 In the Xbox fonts (the main ones and those in `pt-BR/`), the messages' `[R2Button]` ("Press and hold [R2Button] to open
-chests") comes out as the Android port font's LB, while the PS TV's R2 is on RT. To change it, for each font:
+chests") comes out as the source font's LB, while the PS TV's R2 is on RT. To change it, for each font:
 `tools/make_font_r2.py xbox_font_gowN.bin xbox_font_gowN.bin`.
 
 ### Spanish
