@@ -188,6 +188,8 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 
 ### Recently fixed
 
+- **"R2" under the RT (God of War):** the prompt to press R2 again and again (doors past the second hydra) showed the
+  PlayStation's key at each press. It now stays RT. Checked on the PC test build in 48 pictures; not yet on the console.
 - **"L1 + R1" as LB + RB (God of War II):** the prompt to press both (Atlas) kept the PlayStation's keys, with an "LT"
   flashing over the L1. It now shows the Xbox buttons, moving with the key presses. Checked on the PC test build; not
   yet on the console. The font's space was also being read as an "L", which may have been the RT seen over subtitles.
@@ -446,7 +448,7 @@ memory ran out with what the games reserve at start-up.
 For 1280x720 cutscenes, run `tools/movies_720p.sh movies_x360 movies_x360_720p` and put `movies_x360_720p/` beside
 `movies_x360/` (keep both: the sound and timing still come from the game's own files, and a console that can't keep up goes
 back to the 720x480 ones by itself). They are enlarged from the game's 720x480 videos, so they get cleaner rather than more
-detailed. New, not yet confirmed on a real console.
+detailed. Four of them were played on a real console (19 December 2026), with 0.7% of the frames late.
 
 ## Layout
 
