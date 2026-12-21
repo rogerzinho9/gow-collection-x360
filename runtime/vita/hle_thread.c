@@ -1660,12 +1660,15 @@ static void h_sprintf(Cpu *c)
 	RET(n);
 }
 
+void gow_hle_audio_no_voice(void); /* hle_ngs.c: what holds the voices */
 static void log_guest_text(const char *who, const char *text)
 {
 	size_t n = strlen(text);
 	while (n && (text[n - 1] == '\n' || text[n - 1] == '\r'))
 		n--;
 	xsdk_log_write("vita: [%s] %.*s", who, (int)n, text);
+	if (strstr(text, "Could not allocate voice"))
+		gow_hle_audio_no_voice();
 }
 
 /* sceClibPrintf(format, ...) / printf */

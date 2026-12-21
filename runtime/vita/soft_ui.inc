@@ -86,13 +86,25 @@ static void gxm_gpu_return_label(float x0, float y0, float x1, float y1, int lan
 {
 	extern const unsigned gow_xbox_return_w, gow_xbox_return_h;
 	extern const uint32_t gow_xbox_returns[];
+	const uint32_t n = gow_xbox_return_w * gow_xbox_return_h;
+	static uint32_t *img;
 	(void)st;
-	ui_image(gow_xbox_returns + (size_t)language * gow_xbox_return_w * gow_xbox_return_h, gow_xbox_return_w,
-		gow_xbox_return_h, x0, y0, x1, y1, alpha);
+	if (!img && (img = malloc(n * 4u)) && !gow_ui_return_label(img, (int)gow_xbox_return_w, (int)gow_xbox_return_h, language))
+		memcpy(img, gow_xbox_returns + (size_t)language * n, n * 4u);
+	ui_image(img, gow_xbox_return_w, gow_xbox_return_h, x0, y0, x1, y1, alpha);
 }
 
-static void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *st)
+static void gxm_gpu_controls(float x0, float y0, float x1, float y1, int language, const GxmGpuDraw *st)
 {
-	(void)x0; (void)y0; (void)x1; (void)y1; (void)st;
+	extern const unsigned gow_xbox_controls_w, gow_xbox_controls_h;
+	extern const uint32_t gow_xbox_controls[];
+	const uint32_t n = gow_xbox_controls_w * gow_xbox_controls_h;
+	static uint32_t *img;
+	(void)st;
+	if (!img && (img = malloc(n * 4u))) {
+		memcpy(img, gow_xbox_controls, n * 4u);
+		gow_ui_controls(img, (int)gow_xbox_controls_w, (int)gow_xbox_controls_h, language);
+	}
+	ui_image(img, gow_xbox_controls_w, gow_xbox_controls_h, x0, y0, x1, y1, 1.f);
 }
 static uint32_t gxm_gpu_frame(void) { return g_frame; }

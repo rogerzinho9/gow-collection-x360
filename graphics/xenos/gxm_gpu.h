@@ -44,6 +44,9 @@ typedef struct {
 } GxmGpuVertex;
 
 typedef struct {
+	uint32_t stencil, stencil_back; /* GxmSoftState's stencil words; stencil 0: no test */
+	uint8_t stencil_ref, stencil_ref_back;
+	bool two_sided;                 /* the back faces have theirs */
 	/* the GXM texture structure's four words (address, format, size, control) and its palette; textured false: white */
 	bool textured;
 	uint32_t tex[4];
@@ -114,7 +117,7 @@ void gxm_gpu_name(float x0, float y0, float x1, float y1, int which, float alpha
 /* "= Collection Menu" in a language (hle_sys.c's order), eight times as wide as high, over the box given */
 void gxm_gpu_return_label(float x0, float y0, float x1, float y1, int language, float alpha, const GxmGpuDraw *state);
 /* the controls screen's image (tools/make_xbox_ui.py) over the rectangle, in target pixels */
-void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *state);
+void gxm_gpu_controls(float x0, float y0, float x1, float y1, int language, const GxmGpuDraw *state);
 /* sceDisplaySetFrameBuf: shows the surface at base (false: no scene drew it, nothing shown) */
 bool gxm_gpu_present(uint32_t base, uint32_t width, uint32_t height);
 /* the game's frame is drawn: what its depth surfaces hold is not the next one's */

@@ -1332,6 +1332,38 @@ static void set_depth(bool test, uint32_t func, bool write)
 	xsdk_gpu_set_depth_stencil(&g_depth[test][func & 7u][write]);
 }
 
+/* a draw's depth and stencil tests */
+static void set_depth_stencil(const GxmGpuDraw *g)
+{
+	if (!g->stencil) {
+		set_depth(g->depth_test, g->depth_func, g->depth_write);
+		return;
+	}
+	static struct {
+		uint32_t depth, front, back, refs;
+	} last;
+	const uint32_t depth = (g->depth_test ? 1u : 0u) | (g->depth_write ? 2u : 0u) | (g->two_sided ? 4u : 0u) | (g->depth_func & 7u) << 3;
+	const uint32_t refs = g->stencil_ref | (uint32_t)g->stencil_ref_back << 8;
+	if (g_set.valid && g_set.depth_key == -2 && last.depth == depth && last.front == g->stencil && last.back == g->stencil_back &&
+		last.refs == refs)
+		return;
+	g_set.depth_key = -2;
+	last.depth = depth;
+	last.front = g->stencil;
+	last.back = g->stencil_back;
+	last.refs = refs;
+	const uint32_t f = g->stencil, k = g->stencil_back;
+	XsdkDepthStencil d = {.depth_test = g->depth_test, .depth_write = g->depth_test && g->depth_write,
+		.depth_compare = g->depth_func & 7u, .stencil_test = true, .stencil_compare = f & 7u, .stencil_fail = f >> 4 & 7u,
+		.stencil_depth_fail = f >> 8 & 7u, .stencil_pass = f >> 12 & 7u, .stencil_reference = g->stencil_ref,
+		.stencil_read_mask = (uint8_t)(f >> 16), .stencil_write_mask = (uint8_t)(f >> 24), .two_sided = g->two_sided,
+		.back = {.compare = k & 7u, .fail = k >> 4 & 7u, .depth_fail = k >> 8 & 7u, .pass = k >> 12 & 7u,
+			.reference = g->stencil_ref_back, .read_mask = (uint8_t)(k >> 16), .write_mask = (uint8_t)(k >> 24)}};
+	XsdkDepthStencilState state;
+	xsdk_gpu_depth_stencil_state(&state, &d);
+	xsdk_gpu_set_depth_stencil(&state);
+}
+
 static void set_scissor(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 {
 	if (!g_cur)
@@ -1780,7 +1812,7 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 		/* the depth clear: a screen of the background depth, written always, no colour */
 		float z = background < 0.f ? 0.f : background > 1.f ? 1.f : background;
 		set_blend(false, 0, 0);
-		set_depth(true, XSDK_COMPARE_ALWAYS, true);
+		set_depth_stencil(&(GxmGpuDraw){.depth_test = true, .depth_func = XSDK_COMPARE_ALWAYS, .depth_write = true, .stencil = 0xFFFF2227u}); /* and the stencil: 0 */
 		set_program(&g_white, 0, -1.f);
 		quad(0, 0, (float)aw, (float)ah, 0.f, 0.f, 1.f, 1.f, z, 0xFFFFFFFFu);
 	}
@@ -2051,7 +2083,7 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 	g_bias_units = d->bias_units;
 	uint32_t mask = d->depth_only ? 0u : d->blend ? xmask(d->blend_info & 0xFu) : XSDK_WRITE_ALL;
 	set_blend(d->blend, d->blend_info, mask);
-	set_depth(d->depth_test, d->depth_func, d->depth_write);
+	set_depth_stencil(d);
 	set_scissor(d->clip_x0, d->clip_y0, d->clip_x1, d->clip_y1);
 	g_premul_next = d->premultiply ? 1.f : 0.f;
 	g_fkind_next = (float)d->fkind;
@@ -2189,28 +2221,63 @@ void gxm_gpu_name(float x0, float y0, float x1, float y1, int which, float alpha
 	gxm_gpu_unlock();
 }
 
+/* the port's words in the game's letters (runtime/vita/ui_text.inc), over the images made at the start; before their
+ * first draw, the lock held */
+static void ui_words(XsdkTexture *t, uint32_t w, uint32_t h, const uint32_t *rgba, int language, bool (*words)(uint32_t *, int, int, int))
+{
+	uint32_t *img = malloc((size_t)w * h * 4u);
+	if (!img)
+		return;
+	memcpy(img, rgba, (size_t)w * h * 4u);
+	if (words(img, (int)w, (int)h, language)) {
+		for (uint32_t i = 0; i < w * h; ++i)
+			img[i] = (img[i] & 0xFF00FF00u) | (img[i] & 0xFFu) << 16 | (img[i] >> 16 & 0xFFu);
+		xsdk_texture_upload(t, 0, img, w * 4u);
+		xsdk_gpu_invalidate(t->address, t->size_bytes);
+	}
+	free(img);
+}
+bool gow_ui_return_label(uint32_t *img, int w, int h, int language);
+bool gow_ui_controls(uint32_t *img, int w, int h, int language);
+
 /* "= Collection Menu" (the games' title screens) */
 void gxm_gpu_return_label(float x0, float y0, float x1, float y1, int language, float alpha, const GxmGpuDraw *state)
 {
 	if (!g_ready || !g_have_returns)
 		return;
 	gxm_gpu_lock();
+	language = language < 0 || language > 2 ? 0 : language;
+	static bool words[3];
+	if (!words[language]) {
+		extern const unsigned gow_xbox_return_w, gow_xbox_return_h;
+		extern const uint32_t gow_xbox_returns[];
+		words[language] = true;
+		ui_words(&g_returns[language], gow_xbox_return_w, gow_xbox_return_h,
+			gow_xbox_returns + (size_t)language * gow_xbox_return_w * gow_xbox_return_h, language, gow_ui_return_label);
+	}
 	if (g_cur) {
 		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE);
 		set_depth(false, 0, false);
 		set_scissor(state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1);
-		set_program(&g_returns[language < 0 || language > 2 ? 0 : language], 1, -1.f);
+		set_program(&g_returns[language], 1, -1.f);
 		uint32_t a = (uint32_t)((alpha < 0.f ? 0.f : alpha > 1.f ? 1.f : alpha) * 255.f + 0.5f);
 		quad(x0, y0, x1, y1, 0.f, 0.f, 1.f, 1.f, 0.f, a << 24 | 0xFFFFFFu);
 	}
 	gxm_gpu_unlock();
 }
 
-void gxm_gpu_controls(float x0, float y0, float x1, float y1, const GxmGpuDraw *state)
+void gxm_gpu_controls(float x0, float y0, float x1, float y1, int language, const GxmGpuDraw *state)
 {
 	if (!g_ready || !g_have_controls)
 		return;
 	gxm_gpu_lock();
+	static bool words;
+	if (!words) {
+		extern const unsigned gow_xbox_controls_w, gow_xbox_controls_h;
+		extern const uint32_t gow_xbox_controls[];
+		words = true;
+		ui_words(&g_controls_tex, gow_xbox_controls_w, gow_xbox_controls_h, gow_xbox_controls, language, gow_ui_controls);
+	}
 	if (g_cur) {
 		set_blend(true, 0x54541100u, XSDK_WRITE_RED | XSDK_WRITE_GREEN | XSDK_WRITE_BLUE); /* SA, 1 - SA, add */
 		set_depth(false, 0, false);
@@ -3174,7 +3241,7 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 	g_bias_units = n->st.bias_units;
 	uint32_t mask = n->st.depth_only ? 0u : n->st.blend ? xmask(n->st.blend_info & 0xFu) : XSDK_WRITE_ALL;
 	set_blend(n->st.blend, n->st.blend_info, mask);
-	set_depth(n->st.depth_test, n->st.depth_func, n->st.depth_write);
+	set_depth_stencil(&n->st);
 	set_scissor(n->st.clip_x0, n->st.clip_y0, n->st.clip_x1, n->st.clip_y1);
 	set_raster(n->cull == 1 ? 1 : n->cull == 2 ? 2 : 0);
 	const XsdkShader *ps = &((GxmGpuShader *)n->ps)->ps;

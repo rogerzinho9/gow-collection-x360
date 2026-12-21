@@ -991,6 +991,32 @@ static void h_set_front_depth_bias(Cpu *c)
 }
 /* SceGxmDepthFunc: NEVER 0 .. ALWAYS 0x01C00000, in steps of 0x00400000; SceGxmDepthWriteMode: DISABLED 0x00100000 */
 static void h_depth_func(Cpu *c) { g_state.depth_func = (A1 >> 22) & 7u; RET(GXM_OK); }
+/* sceGxmSetFrontStencilFunc(ctx, func, stencil fail, depth fail, depth pass, compare mask, write mask), Back; SceGxmStencilFunc
+ * steps by 0x02000000 (never .. always), SceGxmStencilOp by 1 (keep, zero, replace, ++, --, invert, ++ and -- wrapping). The
+ * games' shadows are made with it (gxm_soft.c) */
+static void stencil_func(Cpu *c, int back)
+{
+	const uint32_t v = (A1 >> 25 & 7u) | (A2 & 7u) << 4 | (A3 & 7u) << 8 | (SARG(0) & 7u) << 12 | (SARG(1) & 255u) << 16 |
+		(SARG(2) & 255u) << 24;
+	if (g_state.stencil[back] != v) {
+		static uint32_t told[24]; /* each setting once */
+		static unsigned n;
+		unsigned k = 0;
+		while (k < n && told[k] != v)
+			++k;
+		if (k == n && n < 24u && (told[n++] = v, true))
+			xsdk_log_write("vita: GXM: %s stencil: func %08X, fail %X, depth fail %X, pass %X, masks %02X %02X (two sides %d, reference %u)",
+				back ? "back" : "front", (unsigned)A1, (unsigned)A2, (unsigned)A3, (unsigned)SARG(0), (unsigned)SARG(1) & 255u,
+				(unsigned)SARG(2) & 255u, g_state.two_sided, g_state.stencil_ref[back]);
+	}
+	g_state.stencil[back] = v;
+	RET(GXM_OK);
+}
+static void h_front_stencil(Cpu *c) { stencil_func(c, 0); }
+static void h_back_stencil(Cpu *c) { stencil_func(c, 1); }
+static void h_front_stencil_ref(Cpu *c) { g_state.stencil_ref[0] = (uint8_t)A1; RET(GXM_OK); }
+static void h_back_stencil_ref(Cpu *c) { g_state.stencil_ref[1] = (uint8_t)A1; RET(GXM_OK); }
+static void h_two_sided(Cpu *c) { g_state.two_sided = A1 != 0; RET(GXM_OK); } /* (0x800 enabled) */
 static void h_fp_enable(Cpu *c) { g_state.fp_disabled = A1 == 0x00200000u; RET(GXM_OK); }
 
 static void h_depth_write(Cpu *c) { g_state.depth_write = A1 != 0x00100000u; RET(GXM_OK); }
@@ -1606,15 +1632,15 @@ const GowHleEntry gow_hle_gxm[] = {
 	{"sceGxmSetBackDepthFunc", h_ok},
 	{"sceGxmSetFrontDepthWriteEnable", h_depth_write},
 	{"sceGxmSetBackDepthWriteEnable", h_ok},
-	{"sceGxmSetFrontStencilRef", h_ok},
-	{"sceGxmSetBackStencilRef", h_ok},
-	{"sceGxmSetFrontStencilFunc", h_ok},
-	{"sceGxmSetBackStencilFunc", h_ok},
+	{"sceGxmSetFrontStencilRef", h_front_stencil_ref},
+	{"sceGxmSetBackStencilRef", h_back_stencil_ref},
+	{"sceGxmSetFrontStencilFunc", h_front_stencil},
+	{"sceGxmSetBackStencilFunc", h_back_stencil},
 	{"sceGxmSetFrontPolygonMode", h_ok},
 	{"sceGxmSetBackPolygonMode", h_ok},
 	{"sceGxmSetFrontPointLineWidth", h_ok},
 	{"sceGxmSetBackPointLineWidth", h_ok},
-	{"sceGxmSetTwoSidedEnable", h_ok},
+	{"sceGxmSetTwoSidedEnable", h_two_sided},
 	{"sceGxmSetFrontDepthBias", h_set_front_depth_bias},
 	{"sceGxmSetBackDepthBias", h_ok},
 	{"sceGxmSetFrontVisibilityTestEnable", h_ok},

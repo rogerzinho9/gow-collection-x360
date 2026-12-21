@@ -114,6 +114,7 @@ void gxm_soft_init(GxmSoftState *s)
 	memset(s, 0, sizeof *s);
 	s->depth_func = 7; /* ALWAYS, writes on: the context's defaults */
 	s->depth_write = true;
+	s->stencil[0] = s->stencil[1] = 0xFFFF0007u; /* always, keep */
 }
 
 static inline bool depth_pass(uint32_t func, float z, float d)
@@ -200,6 +201,9 @@ typedef struct {
 	bool depth_sampler;
 	/* a fragment program's kind and alpha test (fp_kinds.inc; shaders/gxm_draw.frag's z and w) */
 	int fkind, ftest;
+	/* God of War II's passes over the whole picture (uniforms_of): 1 Downsample's and Bloom's g_ColorScale (a float2),
+	 * 2 CameraFilter's g_ColorMod, 3 FSWarp's g_Parameters; 4 ShadowVolume's g_transform (a 4x4); its word */
+	int post, post_reg;
 } ProgramInfo;
 
 #include "vcolor_k1.inc"
@@ -283,6 +287,16 @@ static void inspect(uint32_t gxp, ProgramInfo *pi, bool fragment)
 			else
 				pi->resolve_h = (int)res;
 			continue;
+		}
+		if (!fragment && category == 1) {
+			const uint32_t comps = RD16(p + 4) >> 8 & 15u;
+			const int post = !strcmp(name, "g_colorscale") && comps == 2u ? 1 : !strcmp(name, "g_colormod") && comps == 4u ? 2 :
+				!strcmp(name, "g_parameters") && comps == 4u ? 3 : !strcmp(name, "g_transform") ? 4 : 0;
+			if (post) {
+				pi->post = post;
+				pi->post_reg = (int)res;
+				continue;
+			}
 		}
 		if (fragment && category == 2 && strstr(name, "depthsampler"))
 			pi->depth_sampler = true;
@@ -374,7 +388,7 @@ static struct {
 
 static void inspect_cached(uint32_t gxp, ProgramInfo *pi, bool fragment)
 {
-	static const ProgramInfo none = {-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0, false, -1, -1, -1, -1, false, 0, 0};
+	static const ProgramInfo none = {-1, -1, -1, -1, -1, false, -1, -1, -1, false, false, 0, -1, -1, -1, {0, 0, 0, 0, 0}, false, -1, -1, -1, -1, -1, -1, -1, 0, 0, false, -1, -1, -1, -1, false, 0, 0, 0, 0};
 	uint32_t slot = ((gxp >> 4) * 2654435761u) % INSPECT_CACHE;
 	for (uint32_t i = 0; i < INSPECT_CACHE; ++i) {
 		uint32_t k = (slot + i) % INSPECT_CACHE;
@@ -1198,6 +1212,10 @@ static void pack_load(void)
 	pack_load_locked();
 	pthread_mutex_unlock(&g_pack_lock);
 }
+
+#ifdef UI_XBOX
+#include "ui_text.inc"
+#endif
 
 /* the font and the game's shaders read on a thread of their own from the program's start: read by the Render thread as
  * they were first drawn, they froze the game ~1 s at its first text and ~3.8 s at its first 3D scene (the console, from
@@ -2440,11 +2458,13 @@ static bool controls_screen(DrawCtx *d, uint32_t vp, uint32_t index_type, uint32
 		/* labels (the font's letters) and the icons on the Vita; the corner art (wide, at the edges) stays */
 		drop = hy < bottom && hx - lx < 64.f && hy - ly < 64.f;
 	}
+	else if (d->fp.textured && count == 90u && tw == 64u && th == 64u && box)
+		drop = hy < bottom && hx - lx < 64.f && hy - ly < 64.f; /* the Vita's two sticks: grey balls over the picture */
 	/* drawn once a frame, after the dark overlay (drawn before it, the image was covered) */
 	if (drop && g_ctl.drawn != frame && g_ctl.dark == frame) {
 		g_ctl.drawn = frame;
 		GxmGpuDraw st = {.clip_x0 = s->clip_x0, .clip_y0 = s->clip_y0, .clip_x1 = s->clip_x1, .clip_y1 = s->clip_y1};
-		gxm_gpu_controls(0.f, 0.f, (float)s->target_width, (float)s->target_height, &st);
+		gxm_gpu_controls(0.f, 0.f, (float)s->target_width, (float)s->target_height, gow_lang(), &st);
 	}
 	return drop;
 }
@@ -2467,6 +2487,7 @@ static struct {
 	GxmGpuDraw st;
 } g_key, g_key_seen; /* g_key_seen: the last key taken, at g_key_seen_frame */
 static uint32_t g_key_seen_frame;
+static int g_key_seen_letter = -1; /* the letter last read on it */
 
 /* a quick time event's B drawn on a key's place (GoW II's gates: the R1 key, then the circle to press again and again
  * on it): the key and the white disc under it are left out while it shows, the B alone pulsing (the user: "leave just
@@ -2500,6 +2521,13 @@ static int digit_of_uv(float u, float v)
 	if (v < 0.76f || v > 0.87f)
 		return 0;
 	return u >= 0.62f && u <= 0.69f ? 2 : u >= 0.83f && u <= 0.875f ? 1 : 0;
+}
+
+/* the "T" of a key's "RT" or "LT", as God of War's translations write its R2 and L2 (13x12 text keys: R at 0.338 0.270,
+ * T at 0.721 0.725) */
+static bool key_t_of_uv(float u, float v)
+{
+	return u >= 0.69f && u <= 0.75f && v >= 0.69f && v <= 0.76f;
 }
 
 /* the key read: LB / RB in the box's place, LT / RT (square) on it. why: "" from the next draw, "at the scene's end"
@@ -2577,6 +2605,12 @@ static void key_emit(GxmSoftState *s, const char *why)
 		if (said_t++ < 40u)
 			xsdk_log_write("vita: GXM: RT on a key %.0fx%.0f at %.0f,%.0f (%s), %.0f high", g_key.x1 - g_key.x0,
 				g_key.y1 - g_key.y0, g_key.x0, g_key.y0, chest ? "GoW II's L" : "a 2", tk * 2.f);
+	}
+	if (!gow2 && !g_key.big && g_key.digit == 2) {
+		/* God of War's messages: the key its doors and chests show (the user: "use the same RT icon as on the doors") */
+		float hh = fminf((g_key.y1 - g_key.y0) * 0.75f, 13.f);
+		gxm_gpu_name(cx - hh * 2.f, cy - hh, cx + hh * 2.f, cy + hh, g_key.letter, g_key.alpha, &g_key.st);
+		return;
 	}
 	if (chest) {
 		gxm_gpu_trigger(cx - tk, cy - tk, cx + tk, cy + tk, 1, g_key.alpha, &g_key.st);
@@ -2846,10 +2880,16 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	 * count lies where its key does (62x27 at 58,328): opened within the 60 frames, any of its digits was the key's label,
 	 * and no letter read on a wide key is an "RT"; each frame's started the 60 again. Only an L or an R brings the key back
 	 * (its digit or "T" follows it), and in God of War, whose count is elsewhere, the 1 or the 2 too */
+	/* (21 December, the console: "LT shows in God of War's upgrade menu") the "L" of a weapon's "Lv 1" lies just under the
+	 * door key's place (13x9 at 95,356, the key 62x27 at 58,328) and brought it back as an L: a key's own letter has its
+	 * middle in the box, and is the one it had */
 	static int gow1 = -1;
 	if (gow1 < 0)
 		gow1 = !strcmp(gow_vita_program(), "gow1");
-	if (count == 6u && (glyph_key >= 0 || (gow1 && glyph_digit)) && !g_key.held && tw >= 128u && g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target &&
+	const float mid_x = (lx + hx) * 0.5f, mid_y = (ly + hy) * 0.5f;
+	const bool its_own = mid_x >= g_key_seen.x0 && mid_x <= g_key_seen.x1 && mid_y >= g_key_seen.y0 && mid_y <= g_key_seen.y1 &&
+		(glyph_key < 0 || g_key_seen_letter < 0 || glyph_key == g_key_seen_letter);
+	if (count == 6u && its_own && (glyph_key >= 0 || (gow1 && glyph_digit)) && !g_key.held && tw >= 128u && g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target &&
 		lx >= g_key_seen.x0 - near && hx <= g_key_seen.x1 + near && ly >= g_key_seen.y0 - near &&
 		hy <= g_key_seen.y1 + (g_key_seen.big ? 8.f : 3.f) + (key_glyph ? 5.f : 0.f)) {
 		g_key = g_key_seen;
@@ -2923,9 +2963,13 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 				.clip_y1 = s->clip_y1};
 		}
 		if (g_key.letter < 0 && letter >= 0)
-			g_key.letter = letter;
+			g_key.letter = g_key_seen_letter = letter;
 		if (digit)
 			g_key.digit = digit;
+		/* (21 December, the user: "the caption says LB opens chests") a message's key, "RT" in letters, had no digit read and
+		 * came out as the RB */
+		else if (!g_key.big && key_t_of_uv(u, v))
+			g_key.digit = 2;
 		if (ucol[3] > g_key.alpha)
 			g_key.alpha = ucol[3];
 		return true;
@@ -3711,6 +3755,16 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 	}
 	if ((white || coloured) && flat && !in_disc && !gauge && (count <= 36u || count == 288u) && button_of_symbol(count) >= 0 &&
 		((hx - lx < 24.f && hy - ly < 24.f) || (squarish && hx - lx < 96.f && hy - ly < 96.f))) {
+		/* (21 December, the user: "the gorgons' quick time event shows a Y when it asks to turn the stick") the gold
+		 * arrow of a stick to turn draws itself bit by bit, 9 indices, 21, 27, 45 ... 204 (the console's log): on its way it
+		 * has the triangle's 27, or another symbol's 24, 30 or 36. No symbol is gold */
+		if (ucol[0] > 0.5f && ucol[1] > ucol[0] * 0.7f && ucol[1] < ucol[0] * 0.95f && ucol[2] < ucol[0] * 0.6f) {
+			static unsigned said;
+			if (said++ < 12u)
+				xsdk_log_write("vita: GXM: the turning arrow's piece %.0fx%.0f at %.0f,%.0f (%u indices, a %c's count): left as drawn",
+					bw, bh, lx, ly, (unsigned)count, "ABXY"[button_of_symbol(count)]);
+			return false;
+		}
 		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, r = fmaxf(hx - lx, hy - ly) * 0.6f;
 		draw_xbox_button(s, cx - r, cy - r, cx + r, cy + r, button_of_colour(count, ucol), ucol[3]);
 		return true;
@@ -4324,6 +4378,14 @@ static void gpu_state(DrawCtx *d, GxmGpuDraw *dr)
 	dr->clip_y0 = s->clip_y0;
 	dr->clip_x1 = s->clip_x1;
 	dr->clip_y1 = s->clip_y1;
+	/* the stencil test, when it does something */
+	const bool st = s->has_depth && !(gxm_gpu_debug & 0x100000u) &&
+		((s->stencil[0] & 0xFFFFu) != 7u || (s->two_sided && (s->stencil[1] & 0xFFFFu) != 7u));
+	dr->stencil = st ? s->stencil[0] : 0u;
+	dr->stencil_back = st ? s->stencil[1] : 0u;
+	dr->stencil_ref = s->stencil_ref[0];
+	dr->stencil_ref_back = s->stencil_ref[1];
+	dr->two_sided = st && s->two_sided;
 }
 
 static void gpu_submit(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t index_type, uint32_t indices,
@@ -4331,6 +4393,14 @@ static void gpu_submit(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t ind
 {
 	GpuBatch b = {.d = d};
 	gpu_state(d, &b.dr);
+	/* a scale over 1 (the filter's, up to 2): a vertex colour stops at 1, so what is above it is added in a second pass */
+	static bool above;
+	float over[4] = {ucol[0] - 1.f, ucol[1] - 1.f, ucol[2] - 1.f, ucol[3] - 1.f};
+	const bool twice = d->vp.post == 1 && !above && over[0] > 0.004f;
+	if (above) {
+		b.dr.blend = true;
+		b.dr.blend_info = 0x1111110Fu; /* ONE, ONE, add; every channel */
+	}
 	if (++g_slot_g == 0) {
 		memset(g_slot_gen, 0, sizeof g_slot_gen);
 		g_slot_g = 1;
@@ -4389,6 +4459,13 @@ static void gpu_submit(DrawCtx *d, uint32_t vp, uint32_t primitive, uint32_t ind
 	}
 #undef IDX
 	gpu_flush(&b);
+	if (twice) {
+		above = true;
+		++g_vgen; /* (the vertices kept have the first pass's colour) */
+		gpu_submit(d, vp, primitive, index_type, indices, count, mp, over);
+		++g_vgen;
+		above = false;
+	}
 }
 
 /* ---- the GPU path for GoW's vertex programs: the game's buffers cached on the GPU, transformed there ---- */
@@ -6443,6 +6520,50 @@ static bool emulated_setup(DrawCtx *d, float m[16], float ucol[4])
 			ucol[k] *= f32_of(RD32(s->fragment_uniforms + ((uint32_t)d->fp.frag_color + (uint32_t)k) * 4u));
 	if (d->fp.frag_alpha >= 0 && s->fragment_uniforms)
 		ucol[3] *= f32_of(RD32(s->fragment_uniforms + (uint32_t)d->fp.frag_alpha * 4u));
+	/* (21 December, the user: "the time's green filter doesn't show in God of War II") the Amulet of the Fates' filter is
+	 * three passes: the picture into a 192x128 surface, that over the picture in the filter's colour, and the picture
+	 * over itself through a wavy mesh. As their programs have it (the translations in shaders_x360.pack's sources):
+	 *  - g_ColorScale (x, y): the four channels times mix(x, y, alpha), and the picture's alpha is 1 by then. Read as a
+	 *    colour, the two words after it were its blue and alpha: -1, no blue and no alpha (the bloom's too, which came
+	 *    out yellow);
+	 *  - g_ColorMod: blended ONE, 1 - SA, its colour times its own alpha;
+	 *  - g_Parameters: the vertex colour doubled, alpha times x. Taken as it was it darkened the picture by a quarter */
+	if (d->blend && d->blend_info == 0x1919330Eu && d->fp.nparams == 0 && !d->fp.textured && d->vp.color_uniform < 0) {
+		/* ApplyShadow: a tenth of white off the picture, where the destination's alpha is 0 (the characters write 1:
+		 * the ground takes the shadow, they don't) */
+		ucol[0] = ucol[1] = ucol[2] = 0.1f;
+	}
+	if (d->vp.post == 4 && have) { /* the volume's own matrix, before the projection */
+		float t[16], pr[16];
+		memcpy(pr, m, sizeof pr);
+		for (int k = 0; k < 16; ++k)
+			t[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d->vp.post_reg + (uint32_t)k) * 4u));
+		for (int r = 0; r < 4; ++r)
+			for (int k = 0; k < 4; ++k)
+				m[r * 4 + k] = t[r * 4] * pr[k] + t[r * 4 + 1] * pr[4 + k] + t[r * 4 + 2] * pr[8 + k] + t[r * 4 + 3] * pr[12 + k];
+	} else if (d->vp.post && s->vertex_uniforms) {
+		float c[4];
+		for (int k = 0; k < 4; ++k)
+			c[k] = f32_of(RD32(s->vertex_uniforms + ((uint32_t)d->vp.post_reg + (uint32_t)k) * 4u));
+		if (d->vp.post == 1) {
+			ucol[0] = ucol[1] = ucol[2] = ucol[3] = c[1];
+		} else if (d->vp.post == 2) {
+			for (int k = 0; k < 3; ++k)
+				ucol[k] = c[k] * c[3];
+			ucol[3] = c[3];
+		} else {
+			ucol[0] = ucol[1] = ucol[2] = 2.f;
+			ucol[3] = 2.f * c[0];
+		}
+		static unsigned said;
+		static float last[4];
+		if (said < 24u && (fabsf(last[d->vp.post] - c[0] - c[1] - c[3]) > 0.3f)) {
+			said++;
+			last[d->vp.post] = c[0] + c[1] + c[3];
+			xsdk_log_write("vita: GXM: %s %.2f %.2f %.2f %.2f", d->vp.post == 1 ? "g_ColorScale" : d->vp.post == 2 ? "g_ColorMod" :
+				"g_Parameters", c[0], c[1], c[2], c[3]);
+		}
+	}
 	return have;
 }
 
@@ -6590,12 +6711,14 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 		ST(st_skip[1]++);
 		return;
 	}
-	/* GoW's stencil shadows: volumes into the stencil (colour mask none), then a screen pass that subtracts the shadow
-	 * where the stencil was marked. Without stencil that pass darkened the whole screen (the first level came out
-	 * black): left out until stencil is emulated. */
+	/* GoW's stencil shadows: volumes into the stencil (ShadowVolume, colour mask none), then a screen pass that takes 0.1
+	 * of the picture's light where the stencil was marked (ApplyShadow, reverse subtract). Without the stencil that pass
+	 * darkened the whole screen (the first level came out black), and both were left out until 21 December: no shadow of
+	 * Kratos or of an enemy on the ground. The CPU's path has no stencil still */
+	const bool stencil = !(gxm_gpu_debug & 0x100000u) && GPU_ON() && s->has_depth && ((s->stencil[0] & 0xFFFFu) != 7u || (s->two_sided && (s->stencil[1] & 0xFFFFu) != 7u));
 	{
 		uint32_t bi = RD32(fp + 4), cfn = (bi >> 8) & 15u;
-		if (RD32(fp + 8) && (cfn == 2u || cfn == 3u) && d.fp.nparams == 0) {
+		if (RD32(fp + 8) && (cfn == 2u || cfn == 3u) && d.fp.nparams == 0 && !stencil) {
 			ST(st_skip[1]++);
 			return;
 		}
@@ -6609,18 +6732,34 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 		static unsigned said;
 		if (said++ < 4u)
 			xsdk_log_write("vita: GXM: a draw with the fragment program off (%u indices): depth only, no colour", (unsigned)count);
-		if (!(GPU_ON() ? s->has_depth : s->depth && s->depth_w) || !s->depth_write) {
+		if (!(GPU_ON() ? s->has_depth : s->depth && s->depth_w) || (!s->depth_write && !stencil)) {
 			ST(st_skip[2]++);
 			return;
 		}
 		d.depth_only = true;
 	}
 	if (RD32(fp + 8) && (d.blend_info & 0xFu) == 0) {
-		if (!(GPU_ON() ? s->has_depth : s->depth && s->depth_w) || !s->depth_write) {
+		if (!(GPU_ON() ? s->has_depth : s->depth && s->depth_w) || (!s->depth_write && !stencil)) {
 			ST(st_skip[2]++);
 			return;
 		}
 		d.depth_only = true;
+	}
+	if (stencil) {
+		static uint32_t told[40];
+		static unsigned n;
+		const uint32_t key = s->stencil[0] * 31u ^ d.blend_info * 7u ^ (uint32_t)s->two_sided;
+		unsigned k = 0;
+		while (k < n && told[k] != key)
+			++k;
+		if (k == n && n < 40u) {
+			told[n++] = key;
+			xsdk_log_write("vita: GXM: a draw with the stencil: %u indices, blend %08X on %d, front %08X (%u) back %08X (%u), two sides %d, "
+				"depth %u write %d, cull %u, matrix %d transform %d, frame %u", (unsigned)count, (unsigned)d.blend_info, (int)(RD32(fp + 8) != 0),
+				(unsigned)s->stencil[0], s->stencil_ref[0], (unsigned)s->stencil[1], s->stencil_ref[1], s->two_sided,
+				(unsigned)s->depth_func, s->depth_write, (unsigned)s->cull, d.vp.matrix, d.vp.post == 4 ? d.vp.post_reg : -1,
+				(unsigned)gxm_gpu_frame());
+		}
 	}
 	d.blend = RD32(fp + 8) != 0;
 #ifdef GOW_GXM_TRACE

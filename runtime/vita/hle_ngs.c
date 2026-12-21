@@ -36,7 +36,9 @@ typedef struct {
 	uint32_t rack;
 	uint32_t params; /* NGS_MODULES x NGS_PARAM_BYTES */
 	uint32_t updates;
+	uint32_t since, idle; /* updates since it was played; and since it ended with the game still holding it (voices_watch) */
 	bool playing;
+	bool fcb_due;  /* its finished callback found the queue full: made at the next update */
 	bool paused, key_off; /* key_off: ends at the next update, the game told (finished callback) */
 	uint32_t kind;   /* its rack's definition: 0 master, 1 reverb, 2 compressor, 3 side chain, 4 scream, 5 ATRAC9 */
 	uint32_t mcb[NGS_MODULES], mcb_user[NGS_MODULES]; /* module callbacks */
@@ -323,7 +325,8 @@ static void h_voice_play(Cpu *c)
 	Voice *v = voice(A0);
 	if (v) {
 		v->playing = true;
-		v->paused = v->key_off = false;
+		v->since = 0;
+		v->paused = v->key_off = v->fcb_due = false;
 		v->releasing = v->released_out = false;
 		v->env_pt = 0;
 		v->env_ms = v->env_level = 0.f;
@@ -430,7 +433,7 @@ static void h_voice_stop(Cpu *c)
 	pthread_mutex_lock(&g_lock);
 	Voice *v = voice(A0);
 	if (v)
-		v->playing = v->paused = v->key_off = v->releasing = false;
+		v->playing = v->paused = v->key_off = v->releasing = v->fcb_due = false;
 	pthread_mutex_unlock(&g_lock);
 	RET(NGS_OK);
 }
@@ -646,12 +649,27 @@ typedef struct {
 } Callback;
 static Callback g_cbs[256];
 static unsigned g_cb_n;
+static uint32_t g_cb_lost;
 
 static void queue_cb(uint32_t fn, const Voice *v, uint32_t module, uint32_t reason, uint32_t reason2, uint32_t ptr,
 	uint32_t user)
 {
-	if (fn && g_cb_n < 256u)
+	if (!fn)
+		return;
+	if (g_cb_n < 256u)
 		g_cbs[g_cb_n++] = (Callback){fn, v->handle, v->rack, module, reason, reason2, ptr, user};
+	else
+		g_cb_lost++;
+}
+
+/* the voice's sound is over: the game gets its voice back in the finished callback. Lost (the queue full), the voice was
+ * never free again: then it is made at the next update */
+static void voice_finished(Voice *v)
+{
+	v->playing = v->paused = v->key_off = v->releasing = v->released_out = false;
+	v->fcb_due = v->fcb && g_cb_n >= 256u;
+	if (!v->fcb_due)
+		queue_cb(v->fcb, v, 0, 0, 0, 0, v->fcb_user);
 }
 
 enum { AT9_END_OF_DATA = 0, AT9_SWAPPED_BUFFER = 1, AT9_LOOPED_BUFFER = 4 };
@@ -713,8 +731,13 @@ static bool at9_decode(Voice *v, uint32_t p, uint32_t module)
 static void at9_render(Voice *v, float *out)
 {
 	uint32_t module = 0, p = at9_params(v, &module);
-	if (!p || !v->at9_config)
+	if (!p)
 		return;
+	if (!v->at9_config) { /* (not decoded: over, or its voice was taken for good) */
+		if (v->since > 8u)
+			voice_finished(v);
+		return;
+	}
 	float freq, scalar;
 	uint32_t fb = RD32(p + 72), sb = RD32(p + 76);
 	memcpy(&freq, &fb, 4);
@@ -727,8 +750,7 @@ static void at9_render(Voice *v, float *out)
 	for (uint32_t i = 0; i < g_granularity; ++i) {
 		while (v->pcm_pos >= v->pcm_n) {
 			if (!at9_decode(v, p, module)) {
-				v->playing = false;
-				queue_cb(v->fcb, v, 0, 0, 0, 0, v->fcb_user);
+				voice_finished(v);
 				return;
 			}
 		}
@@ -836,8 +858,7 @@ static void player_render(Voice *v, float *out)
 	for (uint32_t i = 0; i < g_granularity; ++i) {
 		while (v->pcm_pos >= v->pcm_n) {
 			if (!player_decode(v, p, module)) {
-				v->playing = false;
-				queue_cb(v->fcb, v, 0, 0, 0, 0, v->fcb_user);
+				voice_finished(v);
 				return;
 			}
 		}
@@ -1335,9 +1356,103 @@ static void compress(Voice *v, float *acc, uint32_t gn)
 
 /* sceNgsSystemUpdate(system): one grain of every playing voice through its modules and routes, the buses in order,
  * then the callbacks */
+/* the voices each rack has in use, for the log: SCREAM ran out of them on the console (21 December, before the return to
+ * Rhodes: 55 streams and 917 effects not played). A voice the game still holds (its object's byte +0x4b, which the
+ * finished callback clears: gow2 0x8116ced0) while nothing plays on it is one it never got back. When a rack is full,
+ * what is on each voice */
+static bool held(const Voice *v)
+{
+	return v->kind >= 4u && v->fcb && v->fcb_user && gow_guest_range_valid(v->fcb_user, 0x50u) && RD8(v->fcb_user + 0x4bu);
+}
+static void voices_watch(void)
+{
+	static uint32_t upd, most[MAX_RACKS], dumps, quiet;
+	for (unsigned i = 0; i < g_voice_count; ++i) {
+		Voice *v = &g_voices[i];
+		v->since++;
+		v->idle = !v->playing && held(v) ? v->idle + 1u : 0u;
+	}
+	if (quiet)
+		quiet--;
+	for (unsigned k = 0; k < g_rack_count; ++k) {
+		const Rack *r = &g_racks[k];
+		uint32_t used = 0, sound = 0;
+		for (uint32_t i = r->first_voice; i < r->first_voice + r->voice_count && i < g_voice_count; ++i) {
+			sound += g_voices[i].kind >= 4u;
+			used += g_voices[i].playing || g_voices[i].idle;
+		}
+		if (used > most[k])
+			most[k] = used;
+		if (sound && used == r->voice_count && !quiet && dumps < 12u) {
+			dumps++;
+			quiet = 2000u;
+			xsdk_log_write("vita: NGS: every voice of rack %u in use (%u):", k, (unsigned)used);
+			for (uint32_t i = r->first_voice; i < r->first_voice + r->voice_count; ++i) {
+				const Voice *v = &g_voices[i];
+				uint32_t at = at9_params(v, 0), pl = player_params(v, 0);
+				xsdk_log_write("vita: NGS:   %u: %s%s%s%s %.1f s, %s loops %d buffer %d at %u of %u, level %.2f", (unsigned)(i - r->first_voice),
+					v->playing ? "plays" : "ENDED, HELD", v->paused ? " paused" : "", v->releasing ? " releasing" : "",
+					v->key_off ? " key off" : "", (double)((float)v->since * (float)g_granularity / NGS_RATE),
+					at ? "at9" : pl ? "pcm" : "none", v->loops_left, v->cur_buf, (unsigned)v->byte_pos,
+					(unsigned)(at ? RD32(AT9_BUF(at, v->cur_buf & 3) + 4) : pl ? RD32(PL_BUF(pl, v->cur_buf & 3) + 4) : 0u),
+					(double)v->env_level);
+			}
+		}
+	}
+	if (++upd % 2800u) /* (30 s) */
+		return;
+	char line[300];
+	int n = snprintf(line, sizeof line, "vita: NGS: voices, the most in use:");
+	for (unsigned k = 0; k < g_rack_count && n < 200; ++k)
+		if (g_racks[k].first_voice < g_voice_count && g_voices[g_racks[k].first_voice].kind >= 4u) {
+			n += snprintf(line + n, sizeof line - (size_t)n, " %u of %u,", (unsigned)most[k], (unsigned)g_racks[k].voice_count);
+			most[k] = 0;
+		}
+	uint32_t ended = 0;
+	for (unsigned i = 0; i < g_voice_count; ++i)
+		ended += g_voices[i].idle > 100u;
+	snprintf(line + n, sizeof line - (size_t)n, " ended but held %u, callbacks lost %u", (unsigned)ended, (unsigned)g_cb_lost);
+	xsdk_log_write("%s", line);
+}
+
+/* SCREAM found no voice ("Could not allocate voice", said by the game): its own table, at most four times. God of War II's
+ * (0x811654f4..): the free voices of each of the six kinds at 0x8167CCC4; the channels, 0x68 bytes each, at *0x812E070C,
+ * *0x8167CCA8 of them: +9 priority, +0xB kind, +0x10 state (0 free, 1 plays), +0x28 the sound's handler, +0x60 the voice */
+void gow_hle_audio_no_voice(void);
+void gow_hle_audio_no_voice(void)
+{
+	static unsigned said;
+	static uint32_t last;
+	uint32_t now = (uint32_t)(gow_hle_now_us() / 1000000u);
+	if (said >= 4u || (said && now - last < 20u) || strcmp(gow_vita_program(), "gow2"))
+		return;
+	said++;
+	last = now;
+	uint32_t tab = RD32(0x812E070Cu), n = RD32(0x8167CCA8u);
+	xsdk_log_write("vita: NGS: SCREAM has no voice: free by kind %u %u %u %u %u %u, %u channels", (unsigned)RD32(0x8167CCC4u),
+		(unsigned)RD32(0x8167CCC8u), (unsigned)RD32(0x8167CCCCu), (unsigned)RD32(0x8167CCD0u), (unsigned)RD32(0x8167CCD4u),
+		(unsigned)RD32(0x8167CCD8u), (unsigned)n);
+	if (n > 256u || !gow_guest_range_valid(tab, n * 0x68u))
+		return;
+	char line[240];
+	int len = 0;
+	for (uint32_t i = 0; i < n; ++i) {
+		uint32_t e = tab + i * 0x68u, state = RD32(e + 0x10u), vo = RD32(e + 0x60u);
+		if (state)
+			len += snprintf(line + len, sizeof line - (size_t)len, " %u:%u/k%d/p%d/%08X%s", (unsigned)i, (unsigned)state,
+				(int8_t)RD8(e + 0xBu), (int8_t)RD8(e + 9u), (unsigned)RD32(e + 0x28u),
+				gow_guest_range_valid(vo, 0x50u) && RD8(vo + 0x4Bu) ? "" : "/ended");
+		if (len > 190 || (i + 1u == n && len)) {
+			xsdk_log_write("vita: NGS:  %s", line);
+			len = 0;
+		}
+	}
+}
+
 static void h_system_update(Cpu *c)
 {
 	pthread_mutex_lock(&g_lock);
+	voices_watch();
 	uint32_t gn = g_granularity;
 	static float tmp[2 * 1024], rvout[2 * 1024];
 	memset(g_mix, 0, sizeof g_mix);
@@ -1350,8 +1465,11 @@ static void h_system_update(Cpu *c)
 	for (unsigned i = 0; i < g_voice_count; ++i) {
 		Voice *v = &g_voices[i];
 		if (v->key_off) {
-			v->playing = v->paused = v->key_off = v->releasing = false;
-			queue_cb(v->fcb, v, 0, 0, 0, 0, v->fcb_user);
+			voice_finished(v);
+			continue;
+		}
+		if (v->fcb_due && !v->playing) {
+			voice_finished(v);
 			continue;
 		}
 		if (!v->playing || v->paused)
@@ -1364,14 +1482,17 @@ static void h_system_update(Cpu *c)
 			at9_render(v, tmp);
 		else if (player_params(v, 0))
 			player_render(v, tmp);
-		else
+		else { /* nothing to play: over (it stayed taken, not even a key off with an envelope ended it) */
+			if (v->since > 8u)
+				voice_finished(v);
 			continue;
+		}
 		voice_stages(v, tmp, gn);
 		route(v, tmp, gn);
 		if (v->released_out) { /* keyed off and its release has run out: finished */
 			if (v->playing)
-				queue_cb(v->fcb, v, 0, 0, 0, 0, v->fcb_user);
-			v->playing = v->releasing = v->released_out = false;
+				voice_finished(v);
+			v->releasing = v->released_out = false;
 		}
 	}
 	/* the buses, each once and after every bus feeding it (a loop between buses is cut in array order) */

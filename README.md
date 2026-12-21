@@ -218,6 +218,18 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 
 ### Recently fixed
 
+- **Shadows on the ground** (21 December, checked on X360 Mobile, not yet on the console). Both games cast Kratos's and the
+  enemies' shadows with stencil volumes, which the port left out: nobody had a shadow. The GXM stencil state now reaches
+  Xenos in every draw path, two-sided, so the volumes run on the GPU.
+- **The Amulet of the Fates' green filter in God of War II** (21 December, checked on X360 Mobile). Its three full-screen
+  passes were read wrong: a two-value scale taken as a colour lost its blue and alpha, so the filter didn't show. The bloom
+  uses the same scale, and it came out yellow.
+- **The gorgons' quick time event showed a Y** when it asked to turn the stick, in both games. The gold arrow draws itself
+  bit by bit, and on the way it has as many indices as the PlayStation's triangle.
+- **One style for the port's own texts** (21 December). "Collection Menu" and the controls screen use the games' own
+  letters, and the controls screen is in the player's language. The Vita's two sticks no longer show on it.
+- **RT in God of War's messages and upgrade menu.** Messages about chests said RB and now show the same RT as the doors; an LT
+  no longer appears over the orb count.
 - **"R2" under the RT (God of War):** the prompt to press R2 again and again (doors past the second hydra) showed the
   PlayStation's key at each press. It now stays RT. Checked on the PC test build in 48 pictures; not yet on the console.
 - **"L1 + R1" as LB + RB (God of War II):** the prompt to press both (Atlas) kept the PlayStation's keys, with an "LT"
@@ -328,7 +340,9 @@ default for now (the console froze loading a save in the first build with it); `
   Mobile, so this is still open.
 - **Sounds missing near the end of God of War II.** For about 10 minutes, before the return to Rhodes, the game's sound engine ran
   out of voices on the console (55 streamed sounds not started, 917 "Insufficient effect resources"), so some effects or
-  voices may not have played. Seen in one session; the cause isn't known yet.
+  voices may not have played. Seen in one session. Voices with nothing left
+  to play are now released (21 December), but the shortage was not reproduced off the console, so this is not confirmed fixed;
+  the log now says what holds the voices if it happens again.
 - Some models, the sky or the floor flicker for a frame on X360 Mobile; this has only been seen there.
 - **Save dates** come from the Xbox's clock. If the console's clock is wrong (without a battery it goes back to 2005),
   saves get the wrong date: set the time in the system settings.

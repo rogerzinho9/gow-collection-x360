@@ -24,6 +24,11 @@ typedef struct {
 	bool fp_disabled; /* sceGxmSetFrontFragmentProgramEnable(DISABLED): depth/stencil and the visibility test only */
 	bool has_depth; /* the scene has a depth surface */
 	uint32_t cull;
+	/* the stencil test (front, back): func | fail << 4 | depth fail << 8 | pass << 12 | read mask << 16 | write mask << 24,
+	 * func and operations numbered as Xenos's (0 never .. 7 always; 0 keep .. 7 decrement, wrapping); its references */
+	uint32_t stencil[2];
+	uint8_t stencil_ref[2];
+	bool two_sided;
 	int32_t bias_factor, bias_units; /* sceGxmSetFrontDepthBias: the slope's factor and the constant, in depth units */
 	/* programs and their inputs (guest addresses of hle_gxm.c's objects) */
 	uint32_t vertex_program, fragment_program;

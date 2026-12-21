@@ -8,8 +8,9 @@ the low byte, as runtime/vita/gxm_soft.c's images are), straight alpha:
   gow_xbox_triggers[4][TRIGGER * TRIGGER]  LT, RT (in place of the Vita's rear / front touch prompts), LS, RS (the
                                         sticks pressed: GoW II's "L3 + R3")
   gow_xbox_names[2][NAME_W * NAME_H]    the names LT, RT on a dark key (chests, doors, altars: drawn here)
-  gow_xbox_controls[CONTROLS_W * CONTROLS_H]  the controls screen (the Xbox controller with the game's actions)
-  gow_xbox_returns[3][RETURN_W * RETURN_H]  "= Collection Menu" in the three languages (the games' title screens)
+  gow_xbox_controls[CONTROLS_W * CONTROLS_H]  the controls screen's controller (the actions: runtime/vita/ui_text.inc)
+  gow_xbox_returns[3][RETURN_W * RETURN_H]  "= Collection Menu" in the three languages (the games' title screens),
+                                        shown when the game's font (xbox_font_gow1.bin) is not there
   gow_xbox_language[LANG_W * LANG_H]    the language screen shown before the game (the flags of the US, Brazil
                                         and Spain, drawn here), with gow_xbox_language_boxes: each flag's box (x0 y0 x1 y1) in it
 
@@ -238,7 +239,7 @@ def language():
 
 
 def controls(assets, sp):
-    """the controls screen: the controller picture, the game's actions on leader lines, in its colours"""
+    """the controls screen: the controller picture, and where the actions' lines end on it"""
     pad = Image.open(os.path.join(assets, "controller_xbox360.jpg")).convert("RGBA")
     # the picture's dark background, made see-through at its edges so the game's own backdrop shows around it
     W, H = CONTROLS_W, CONTROLS_H
@@ -268,43 +269,16 @@ def controls(assets, sp):
         "back": at(0.443, 0.440), "start": at(0.553, 0.440),
         "y": at(0.640, 0.378), "x": at(0.602, 0.437), "b": at(0.678, 0.437), "a": at(0.640, 0.494),
     }
-    gold = (232, 196, 140, 255)
-    f = font(25)
-    labels = [
-        # (text, anchor part, label position, side): left, right, and the two middle buttons above
-        ("MAGIC", "lt", (28, 30), "l"),
-        ("BLOCK", "lb", (28, 92), "l"),
-        ("WALK / RUN", "ls", (28, 210), "l"),
-        ("CHANGE MAGIC", "dpad", (28, 400), "l"),
-        ("INTERACT", "rt", (W - 28, 30), "r"),
-        ("PUSH", "rb", (W - 28, 92), "r"),
-        ("HEAVY ATTACK", "y", (W - 28, 170), "r"),
-        ("GRAB", "b", (W - 28, 232), "r"),
-        ("ATTACK", "x", (W - 28, 294), "r"),
-        ("JUMP", "a", (W - 28, 356), "r"),
-        ("ROLL / EVADE", "rs", (W - 28, 430), "r"),
-        ("MENUS", "back", (W // 2 - 150, 20), "l"),
-        ("PAUSE", "start", (W // 2 + 150, 20), "r"),
-    ]
+    # (the actions' names and their lines are the runtime's, in the player's language and the game's letters:
+    # runtime/vita/ui_text.inc, in this order)
+    order = ("lt", "lb", "ls", "dpad", "rt", "rb", "y", "b", "x", "a", "rs", "back", "start")
+    # LS + RS: the Rage, at the bottom left: the game prints "Y = Back" at the bottom centre
     d = ImageDraw.Draw(img)
-    for text, part, (lx, ly), side in labels:
-        tw = d.textlength(text, font=f)
-        tx = lx if side == "l" else lx - tw
-        # shadow, then the gold label
-        d.text((tx + 2, ly + 2), text, font=f, fill=(0, 0, 0, 200))
-        d.text((tx, ly), text, font=f, fill=gold)
-        ux0, ux1 = (lx, lx + tw) if side == "l" else (lx - tw, lx)
-        uy = ly + 32
-        ex, ey = parts[part]
-        # underline, then the leader to the part
-        d.line([(ux0, uy), (ux1, uy)], fill=gold, width=2)
-        jx = ux1 if side == "l" else ux0
-        d.line([(jx, uy), (ex, ey)], fill=gold, width=2)
-        d.ellipse([ex - 4, ey - 4, ex + 4, ey + 4], fill=gold)
-    # LS + RS: Rage of the Gods, under the controller
-    rage = fit(sp["Rage"], 280, 96)
-    img.alpha_composite(rage, (20, H - 104))  # bottom left: the game prints "Y = Back" at the bottom centre
-    return img
+    for n, x in (("LS_Button", 28), ("RS_Button", 116)):
+        img.alpha_composite(fit(sp[n], 60, 60), (x, H - 80))
+    for box in ((95, H - 51, 109, H - 48), (100, H - 56, 103, H - 43)):
+        d.rectangle(box, fill=(232, 196, 140, 255))
+    return img, [parts[n] for n in order]
 
 
 def name_key(text):
@@ -362,7 +336,7 @@ def main():
     assets, out = sys.argv[1], sys.argv[2]
     sp = sprites(assets)
     buttons = [fit(sp[n], BUTTON, BUTTON) for n in ("A_Color", "B_Color", "X_Color", "Y_Color")]
-    ctl = controls(assets, sp)
+    ctl, parts = controls(assets, sp)
     if len(sys.argv) > 3:
         ctl.save(sys.argv[3])
     with open(out, "w") as f:
@@ -386,6 +360,7 @@ def main():
         f.write("const unsigned gow_xbox_name_w = %d, gow_xbox_name_h = %d;\n" % (NAME_W, NAME_H))
         emit(f, "gow_xbox_names", rgba_words(name_key("LT")) + rgba_words(name_key("RT")))
         emit(f, "gow_xbox_controls", rgba_words(ctl))
+        f.write("const float gow_xbox_controls_parts[13][2] = {%s};\n" % ", ".join("{%.1ff, %.1ff}" % p for p in parts))
         f.write("const unsigned gow_xbox_return_w = %d, gow_xbox_return_h = %d;\n" % (RETURN_W, RETURN_H))
         words = []
         for t in RETURNS:
