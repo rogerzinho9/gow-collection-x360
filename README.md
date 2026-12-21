@@ -31,7 +31,7 @@ The percentages are the story played through on the console, not how much of the
 | Language: English, Brazilian Portuguese or Spanish (the console's language) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
 | Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
-| Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ⚠️ fog correct; Typhon's scenery shows wrong textures; snow fixed, not yet checked on the console |
+| Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ✅ fog correct; Typhon's scenery right (seen on the console, 21 December); see [known issues](#known-issues); snow fixed, not yet checked on the console |
 | Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, 30 to 60 fps: 49 fps at the median, 59 in light scenes, 41 in medium ones, 28 in the heaviest; 60 fps 39% of the time, under 28 fps 12% (16 December build, 48 minutes from Pandora's Temple to Hades) | ✅ 30 fps in light, medium and heavy scenes; under 27 fps 0.8% of the time, every minute at 29.4 fps or more on average (20 December build, 84 minutes measured from the Palace of the Fates to the Mirror of Fate) |
 | Performance on a phone (X360 Mobile emulator) | ⚠️ ~22 fps in Pandora's Temple (20–26; 16 December), 17–20 fps fighting on the ship; held back by the phone's GPU | ⚠️ ~22 fps in light scenes (16–26; 16 December), 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
@@ -324,8 +324,6 @@ default for now (the console froze loading a save in the first build with it); `
 
 ### Known issues
 
-- **Typhon's scenery (God of War II)** was reported with wrong textures on the console. Typhon's cave looks right on X360
-  Mobile, so this is still open.
 - **The mountains behind the giant Ares (God of War)** were also reported wrong on the console. They look right on X360
   Mobile, so this is still open.
 - **Sounds missing near the end of God of War II.** For about 10 minutes, before the return to Rhodes, the game's sound engine ran
