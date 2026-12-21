@@ -14,10 +14,10 @@ Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a
 
 | | Playable (estimate) | Status |
 |---|---|---|
-| **God of War** | **100% of the story** (polish left) | Collection menu, menus, cutscenes and gameplay work; played through on a real Xbox 360, from the ship through Athens, the Desert of Lost Souls, Pandora's Temple and Hades back to Athens and the end (16 December 2026); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates. Left to do: steady heavy fights and the graphics in [known issues](#known-issues). The 19 December builds (music, 720p cutscenes, lighter fights) haven't been measured in its gameplay yet |
-| **God of War II** | **~97%** | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time, the Island of Lakhesis, the Barbarian King, Perseus and Icarus to Atlas (19 December 2026), then past the Palace of the Fates, the Kraken, the Phoenix, Lakhesis and Atropos to the Mirror of Fate (20 December, 97 minutes without a stop); the ending hasn't been reached yet |
+| **God of War** | **100% of the story** (polish left) | Collection menu, menus, cutscenes and gameplay work; played through on a real Xbox 360, from the ship through Athens, the Desert of Lost Souls, Pandora's Temple and Hades back to Athens and the end (16 December 2026); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates. Left to do: steady heavy fights and the graphics in [known issues](#known-issues). The second build of 20 December ran its opening on the ship at a steady 30 fps in medium and heavy scenes (11 minutes) |
+| **God of War II** | **100% of the story** (polish left) | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time, the Island of Lakhesis, the Barbarian King, Perseus and Icarus to Atlas (19 December 2026), then past the Palace of the Fates, the Kraken, the Phoenix, Lakhesis and Atropos to the Mirror of Fate (20 December, 97 minutes without a stop), and on to the end: the last fight, the final cutscenes, the credits and back to the collection menu (21 December, 56 minutes without a stop). Left to do: the graphics and sound in [known issues](#known-issues) |
 
-God of War's percentage is the story played through on the console; God of War II's estimates how much of the game works end to end, not how much of the code is done:
+The percentages are the story played through on the console, not how much of the code is done, nor that every optional area and mode was tried:
 
 | Part | GoW | GoW II |
 |---|---|---|
@@ -26,7 +26,7 @@ God of War's percentage is the story played through on the console; God of War I
 | Cutscenes (Bink videos) with correct colours | ✅ | ✅ |
 | Smooth cutscenes (videos converted to MPEG-1, `movies_x360/`) | ✅ | ✅ |
 | 1280x720 cutscenes (optional, `movies_x360_720p/`) | ✅ not yet checked on the console | ✅ four played on the console, 0.7% of the frames late |
-| Gameplay | ✅ played from the ship to the end | ✅ tested from Rhodes past the Palace of the Fates; the ending not reached yet |
+| Gameplay | ✅ played from the ship to the end | ✅ played from Rhodes to the end |
 | Audio (music, voices, effects) | ✅ | ✅ |
 | Language: English, Brazilian Portuguese or Spanish (the console's language) | ✅ | ✅ |
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
@@ -118,6 +118,19 @@ thread's by about a third. The effect-sprite hitches (149 in the session before)
 In scenes of the same size, submitting the models fell from 4.2 to 2.5 ms a frame and looking for changed vertices from
 2.0 to 1.4. The slow moments left are fights with effect sprites (see the vertex conversion below) and scenes where the
 game's logic (30–43 ms) and particles (up to 27 ms) take the time.
+
+**The second build of 20 December** (lighter mutexes and function lookups, native particle rings), on the console on 21
+December. God of War II from the Mirror of Fate to the end (56 minutes), God of War from a new game (11 minutes):
+
+| Scene | God of War II: median fps | Under 27 fps | God of War: median fps | Under 27 fps |
+|---|---|---|---|---|
+| Light (100–300 models) | 30.0 | 0.7% | 30.0 | 0% |
+| Medium (300–600) | 30.0 | 0% | 30.0 | 1.6% |
+| Heavy (600+) | 30.0 | 0% | 30.0 | 0% |
+| Whole session | 30.0 | 0.2% | 30.0 | 1.6% |
+
+The heavy scenes have few samples (44 in God of War II, 28 in God of War), and the frame rate is held at 30 in medium
+and heavy scenes on purpose, so it doesn't jump between 30 and 60.
 
 ### Framerate changes
 
@@ -315,9 +328,9 @@ default for now (the console froze loading a save in the first build with it); `
   Mobile, so this is still open.
 - **The mountains behind the giant Ares (God of War)** were also reported wrong on the console. They look right on X360
   Mobile, so this is still open.
-- **Heavy scenes don't reach 30 fps yet.** Above 600 models the Render thread took 35–46 ms a frame on the console, and
-  30 fps needs 33 ms. With drawing on its own thread, the limit becomes the game's logic (main thread): 30–42 ms, more
-  in God of War II.
+- **Sounds missing near the end of God of War II.** For about 10 minutes, before the return to Rhodes, the game's sound engine ran
+  out of voices on the console (55 streamed sounds not started, 917 "Insufficient effect resources"), so some effects or
+  voices may not have played. Seen in one session; the cause isn't known yet.
 - Some models, the sky or the floor flicker for a frame on X360 Mobile; this has only been seen there.
 - **Save dates** come from the Xbox's clock. If the console's clock is wrong (without a battery it goes back to 2005),
   saves get the wrong date: set the time in the system settings.
