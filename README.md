@@ -11,10 +11,12 @@ Vita's system (kernel, files, NGS/ATRAC9 audio, controls) and translates GXM to 
 ## Current status
 
 Both games run on a **real Xbox 360 RGH/JTAG console** and on **X360 Mobile** (a Xenia-based emulator for Android).
+**Both have been played from start to finish on the console:** God of War on 16 December 2026, God of War II on 21
+December 2026, through its last fight and credits and back to the collection menu.
 
 | | Playable (estimate) | Status |
 |---|---|---|
-| **God of War** | **100% of the story** (polish left) | Collection menu, menus, cutscenes and gameplay work; played through on a real Xbox 360, from the ship through Athens, the Desert of Lost Souls, Pandora's Temple and Hades back to Athens and the end (16 December 2026); on a real Xbox 360 it runs at 49 fps on average, 60 in light scenes; the controller vibrates. Left to do: steady heavy fights and the graphics in [known issues](#known-issues). The second build of 20 December ran its opening on the ship at a steady 30 fps in medium and heavy scenes (11 minutes) |
+| **God of War** | **100% of the story** (polish left) | Collection menu, menus, cutscenes and gameplay work; played through on a real Xbox 360, from the ship through Athens, the Desert of Lost Souls, Pandora's Temple and Hades back to Athens and the end (16 December 2026); on a real Xbox 360 it now holds 30 fps in light, medium and heavy scenes (21 December builds, 30 minutes measured: under 27 fps 1.4% of the time); the controller vibrates. Left to do: the graphics in [known issues](#known-issues) |
 | **God of War II** | **100% of the story** (polish left) | Starts from the collection menu, cutscenes and gameplay work; played on the console from Rhodes past the Steeds of Time, the Island of Lakhesis, the Barbarian King, Perseus and Icarus to Atlas (19 December 2026), then past the Palace of the Fates, the Kraken, the Phoenix, Lakhesis and Atropos to the Mirror of Fate (20 December, 97 minutes without a stop), and on to the end: the last fight, the final cutscenes, the credits and back to the collection menu (21 December, 56 minutes without a stop). Left to do: the graphics and sound in [known issues](#known-issues) |
 
 The percentages are the story played through on the console, not how much of the code is done, nor that every optional area and mode was tried:
@@ -32,7 +34,7 @@ The percentages are the story played through on the console, not how much of the
 | Saving | ✅ saves made on the console load | ✅ saved on the console |
 | Xbox controller and button icons (A/B/X/Y, LB/RB, controls screen) | ✅ partly | ✅ partly |
 | Graphics on the console | ✅ fog correct; see [known issues](#known-issues) | ✅ fog correct; Typhon's scenery right (seen on the console, 21 December); see [known issues](#known-issues); snow fixed, not yet checked on the console |
-| Performance on the console ([measurements](#speed-on-the-console)) | ⚠️ on a real Xbox 360, 30 to 60 fps: 49 fps at the median, 59 in light scenes, 41 in medium ones, 28 in the heaviest; 60 fps 39% of the time, under 28 fps 12% (16 December build, 48 minutes from Pandora's Temple to Hades) | ✅ 30 fps in light, medium and heavy scenes; under 27 fps 0.8% of the time, every minute at 29.4 fps or more on average (20 December build, 84 minutes measured from the Palace of the Fates to the Mirror of Fate) |
+| Performance on the console ([measurements](#speed-on-the-console)) | ✅ 30 fps in light, medium and heavy scenes; under 27 fps 1.4% of the time (21 December builds, 30 minutes measured in two sessions, up to ~1,000 models on screen) | ✅ 30 fps in light, medium and heavy scenes; under 27 fps 0.8% of the time, every minute at 29.4 fps or more on average (20 December build, 84 minutes measured from the Palace of the Fates to the Mirror of Fate); from the Mirror of Fate to the end, under 27 fps 0.2% of the time (21 December, 56 minutes) |
 | Performance on a phone (X360 Mobile emulator) | ⚠️ ~22 fps in Pandora's Temple (20–26; 16 December), 17–20 fps fighting on the ship; held back by the phone's GPU | ⚠️ ~22 fps in light scenes (16–26; 16 December), 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
 | Whole game from start to finish | ✅ played through on a real Xbox 360 | ❌ not tested |
@@ -131,6 +133,20 @@ December. God of War II from the Mirror of Fate to the end (56 minutes), God of 
 
 The heavy scenes have few samples (44 in God of War II, 28 in God of War), and the frame rate is held at 30 in medium
 and heavy scenes on purpose, so it doesn't jump between 30 and 60.
+
+**God of War with the 21 December build** (stencil shadows on the ground), on the console the same evening: a second
+session of 19 minutes, with up to ~1,000 models on screen. Together with the 11 minutes above, 30 minutes:
+
+| Scene | God of War: median fps | Under 27 fps | Samples |
+|---|---|---|---|
+| Light (100–300 models) | 30.0 | 1.5% | 68 |
+| Medium (300–600) | 30.0 | 1.3% | 157 |
+| Heavy (600+) | 30.0 | 0% | 97 |
+| Whole session | 30.0 | 1.4% | 354 |
+
+Against the 16 December build (48 minutes from Pandora's Temple to Hades, 28 fps at the median in heavy scenes and
+under 28 fps 12% of the time), heavy scenes now stay at 30. The slowest 5 seconds ran at 19.7 fps, in a medium scene.
+The shadows did not bring the heavy scenes under 30.
 
 ### Framerate changes
 
