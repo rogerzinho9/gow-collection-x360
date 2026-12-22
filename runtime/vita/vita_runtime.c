@@ -1238,6 +1238,40 @@ static uint32_t moved(uint32_t address)
 		address - GOW_GUEST_LINKED_VAR_BASE + GOW_GUEST_VAR_BASE : address;
 }
 
+/* the collection menu's credits (the launcher's credits.cpp): a table of {text, three floats} from 0x810862F8, one
+ * line each; a text's '\n' starts another line in the same style. The port's own credit goes under Sanzaru's line, a
+ * second line of it: the text in memory of its own, the entry pointed at it. Only when the entry and its text are
+ * the expected ones (the collection's eboot) */
+static uint32_t g_image_end; /* the program's image's end (0x81000000 on), as loaded */
+static void add_port_credit(void)
+{
+	static const char old_text[] = "PlayStation^Vita Development by Sanzaru Games, Inc.";
+	static const char new_text[] = "PlayStation^Vita Development by Sanzaru Games, Inc.\nXbox 360 Port by rogerzinho9";
+	const uint32_t entry = 0x81086318u, text = 0x81073784u;
+	if (!region_for(entry) || !region_for(text))
+		return;
+	uint32_t *slot = gow_guest_host_ptr(entry, 4);
+	const char *was = gow_guest_host_ptr(text, sizeof old_text);
+	if (!slot || !was || GOW_LE32(*slot) != text || memcmp(was, old_text, sizeof old_text))
+		return;
+	uint32_t a = gow_guest_alloc(sizeof new_text, 16);
+	if (!a && g_image_end) {
+		/* (no heap yet) past the image, in the program's own 8 MiB, where nothing of the game lies */
+		a = (g_image_end + 0xFFFu) & ~0xFFFu;
+		const GowGuestRegion *r = region_for(a);
+		if (!r || !gow_guest_region_commit(r, a + 0x1000u - r->base))
+			a = 0;
+	}
+	char *to = a ? gow_guest_host_ptr(a, sizeof new_text) : 0;
+	if (!to) {
+		xsdk_log_write("vita: credits: no memory for the port's line");
+		return;
+	}
+	memcpy(to, new_text, sizeof new_text);
+	*slot = GOW_LE32(a);
+	xsdk_log_write("vita: credits: the port's line added under Sanzaru's (text at 0x%08X)", (unsigned)a);
+}
+
 bool gow_vita_load_image(const char *path)
 {
 	FILE *f = fopen(path, "rb");
@@ -1266,6 +1300,8 @@ bool gow_vita_load_image(const char *path)
 		}
 		if (has_bytes && fread(gow_guest_host_ptr(address, size), 1, size, f) != size)
 			goto truncated;
+		if ((address & ~(GOW_GUEST_SLICE_SIZE - 1u)) == GOW_GUEST_IMAGE_BASE && address + size > g_image_end)
+			g_image_end = address + size;
 		xsdk_log_write("vita: %s: 0x%08X +0x%06X%s", path, (unsigned)address, (unsigned)size,
 			has_bytes ? "" : " (zero)");
 	}
@@ -1313,6 +1349,7 @@ bool gow_vita_load_image(const char *path)
 		}
 	}
 	fclose(f);
+	add_port_credit();
 	return true;
 truncated:
 	xsdk_log_write("vita: %s is truncated", path);

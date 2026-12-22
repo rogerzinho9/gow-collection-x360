@@ -127,7 +127,10 @@ static XsdkShader g_vs, g_ps, g_vs_mesh, g_ps_yuv, g_ps_fog, g_ps_present, g_ps_
 static bool g_have_yuvp;
 static bool g_have_present;
 static XsdkRasterState g_raster[3]; /* cull none, clockwise, counter-clockwise (on screen) */
-static XsdkSamplerState g_sampler[3]; /* wrap, clamp; point and clamped (the depth) */
+static XsdkSamplerState g_sampler[4]; /* wrap, clamp; point and clamped (the depth); the font's (sharper) */
+/* (21 December, the console's photo of a dialogue: its letters, 18x11 on screen from the 512 font, were sampled a
+ * level too small, soft and smeared) the font pack's texture, sampled from a finer level */
+static uint32_t g_font_addr;
 static XsdkDepthStencilState g_depth[2][8][2]; /* test, func, write */
 static XsdkTexture g_white;
 static XsdkTexture g_buttons[5];
@@ -273,8 +276,11 @@ static uint32_t key_hash(const uint32_t k[5])
 
 static void tex_drop(GpuTex *t)
 {
-	if (t->live)
+	if (t->live) {
 		pool_free_later(t->off, t->size);
+		if (t->tex.address == g_font_addr)
+			g_font_addr = 0;
+	}
 	t->live = false;
 }
 
@@ -963,6 +969,8 @@ static const XsdkTexture *texture_of(const uint32_t tex[4], uint32_t palette)
 	g_hitch_tx[2] += now_ns() - st2 - st_up;
 	memcpy(victim->key, key, sizeof key);
 	victim->tex = nt;
+	if (pack)
+		g_font_addr = nt.address;
 	victim->off = off;
 	victim->size = (nt.size_bytes + PAGE - 1u) & ~(PAGE - 1u);
 	victim->hash = tex_hash_of(tex, palette);
@@ -1087,6 +1095,8 @@ typedef struct {
 	uint32_t color_tile, depth_tile;
 	uint32_t used;
 	uint32_t samples; /* 1, or the anti-aliasing's 2 or 4 for scenes with a depth surface (g_msaa) */
+	XsdkTexture view; /* tex at the GXM texture's size (rt_view) */
+	uint32_t view_w, view_h;
 } Rt;
 static Rt g_rts[MAX_RTS];
 static Rt *g_cur;
@@ -1098,6 +1108,33 @@ static Rt *rt_of(uint32_t addr)
 		if (g_rts[i].made && g_rts[i].addr == addr)
 			return &g_rts[i];
 	return 0;
+}
+
+/* (21 December, the console's photo of God of War II's cherub fountain: its stream a blotch of tiny screens; the fights'
+ * heat and blows the same, glitter at the screen's middle) the programs that show the screen through them work out
+ * where on it to read; left to the emulated path, its plain program read the sprite's own uv, the whole screen in each
+ * sprite. For the game's own program: the surface's texture as a texture of the GXM texture's size over the same
+ * memory (the same pitch, the rows below unread), so its coordinates land where the Vita's would. 0: not so (the
+ * 1280x720 movie target, a size whose pitch differs, a surface not drawn yet) */
+static const XsdkTexture *rt_view(Rt *rt, uint32_t tw, uint32_t th)
+{
+	if (!rt || !rt->content || !tw || !th || tw > rt->pw || th > rt->ph || rt->pw != rt->aw || rt->ph != rt->ah)
+		return 0;
+	if (rt->view_w == tw && rt->view_h == th && rt->view.address == rt->tex.address)
+		return &rt->view;
+	XsdkTexture v;
+	if (!NT_SUCCESS(xsdk_texture_init(&v, XSDK_FORMAT_A8R8G8B8, tw, th, 1, rt->tex.tiled)) || v.pitch != rt->tex.pitch ||
+		v.size_bytes > rt->tex.size_bytes)
+		return 0;
+	xsdk_texture_attach(&v, rt->tex.texels);
+	rt->view = v;
+	rt->view_w = tw;
+	rt->view_h = th;
+	static unsigned said;
+	if (said++ < 8u)
+		xsdk_log_write("gow: GPU: surface %08X (%ux%u, pitch %u) read as a %ux%u texture by the game's own program",
+			(unsigned)rt->addr, (unsigned)rt->aw, (unsigned)rt->ah, (unsigned)rt->tex.pitch, (unsigned)tw, (unsigned)th);
+	return &rt->view;
 }
 
 /* diagnostics: draws with no scene to go to, presents that waited for a scene, scenes, mesh draws */
@@ -1443,7 +1480,8 @@ static void set_program_of(int prog, const XsdkTexture *tex, int sampler, float 
 		g_native_vs_set = g_native_ps_set = 0;
 	}
 	if (!g_set.valid || g_set.tex != tex || g_set.tex_address != (uint32_t)tex->address || g_set.sampler != sampler) {
-		xsdk_gpu_set_texture(GXM_DRAW_FRAG_SAMPLER_0_0, tex, &g_sampler[sampler]);
+		xsdk_gpu_set_texture(GXM_DRAW_FRAG_SAMPLER_0_0, tex,
+			&g_sampler[g_font_addr && tex->address == g_font_addr ? 3 : sampler]);
 		g_set.tex = tex;
 		g_set.tex_address = (uint32_t)tex->address;
 		g_set.sampler = sampler;
@@ -1622,6 +1660,12 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 		XsdkSampler s = {.mag_filter = XSDK_FILTER_POINT, .min_filter = XSDK_FILTER_POINT,
 			.mip_filter = XSDK_FILTER_POINT, .address_u = XSDK_ADDRESS_CLAMP, .address_v = XSDK_ADDRESS_CLAMP};
 		xsdk_texture_sampler_state(&g_sampler[2], &s);
+	}
+	{
+		XsdkSampler s = {.mag_filter = XSDK_FILTER_LINEAR, .min_filter = XSDK_FILTER_LINEAR, .max_anisotropy = 4u,
+			.mip_filter = XSDK_FILTER_LINEAR, .lod_bias = -0.75f, .address_u = XSDK_ADDRESS_CLAMP,
+			.address_v = XSDK_ADDRESS_CLAMP};
+		xsdk_texture_sampler_state(&g_sampler[3], &s);
 	}
 	for (int t = 0; t < 2; ++t)
 		for (int f = 0; f < 8; ++f)
@@ -3195,7 +3239,8 @@ bool gxm_gpu_reads_target(const GxmGpuShader *ps, uint32_t textures[][4])
 		if (ps->sreg[u] < 0 || !textures[u][0] || (textures[u][2] & 0xFFFFu) < 128u || textures[u][2] >> 16 < 128u)
 			continue;
 		gxm_gpu_lock();
-		found = rt_of(textures[u][0]) != 0;
+		Rt *rt = rt_of(textures[u][0]);
+		found = rt && !rt_view(rt, textures[u][2] & 0xFFFFu, textures[u][2] >> 16);
 		gxm_gpu_unlock();
 	}
 	return found;
@@ -3217,10 +3262,15 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 	for (unsigned u = 0; u < 4u; ++u) {
 		if (n->ps->sreg[u] < 0)
 			continue;
-		if (n->tex[u][0] && rt_of(n->tex[u][0])) {
-			gxm_gpu_unlock();
-			native_refused("a render target as texture", n);
-			return false;
+		Rt *rt = n->tex[u][0] ? rt_of(n->tex[u][0]) : 0;
+		if (rt) {
+			tx[u] = rt_view(rt, n->tex[u][2] & 0xFFFFu, n->tex[u][2] >> 16);
+			if (!tx[u]) {
+				gxm_gpu_unlock();
+				native_refused("a render target as texture", n);
+				return false;
+			}
+			continue;
 		}
 		g_tex_solid = u == 0u && n->solid;
 		tx[u] = n->tex[u][0] ? texture_of(n->tex[u], n->palette[u]) : &g_white;
@@ -3286,7 +3336,8 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 	}
 	for (unsigned u = 0; u < 4u; ++u)
 		if (n->ps->sreg[u] >= 0)
-			xsdk_gpu_set_texture((uint32_t)n->ps->sreg[u], tx[u], &g_sampler[n->clamp[u] ? 1 : 0]);
+			xsdk_gpu_set_texture((uint32_t)n->ps->sreg[u], tx[u],
+				&g_sampler[g_font_addr && tx[u]->address == g_font_addr ? 3 : n->clamp[u] ? 1 : 0]);
 	for (uint32_t k = 0; k < n->nstreams; ++k)
 		xsdk_gpu_set_vertices(k, n->streams[k]->gpu, n->streams[k]->bytes);
 	uint32_t cnt = n->index_count, ia = n->indices->gpu;

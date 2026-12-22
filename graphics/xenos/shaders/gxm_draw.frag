@@ -33,5 +33,6 @@ void main()
 	}
 	if (pc.alpha_ref.y > 0.5 && pc.alpha_ref.z < 0.5)
 		c = vec4(c.rgb * c.a, c.a);
-	o_color = c;
+	// (as the Vita's U8 output register: the PS2's scale leaves rgb up to 2, and an alpha over 1 turns 1 - SA negative)
+	o_color = clamp(c, 0.0, 1.0);
 }

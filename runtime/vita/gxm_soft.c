@@ -2504,12 +2504,14 @@ static bool key_qte_at(uint32_t target, float x0, float y0, float x1, float y1)
 
 static int key_of_uv(float u, float v)
 {
-	static const float rect[6][5] = {
+	/* (21 December, the console's photo: an RT over the "KRATOS" of a dialogue in Athens) 0.37-0.46, 0.68-0.77 had been
+	 * an R: it is the font's K. Every key in the logs so far was labelled at 0.338 0.270 (R) or 0.129 0.807 (L) */
+	static const float rect[5][5] = {
 		{0.07f, 0.76f, 0.15f, 0.86f, 0}, {0.25f, 0.92f, 0.33f, 1.00f, 0}, /* L */
-		{0.24f, 0.22f, 0.34f, 0.32f, 1}, {0.37f, 0.68f, 0.46f, 0.77f, 1}, /* R */
+		{0.24f, 0.22f, 0.34f, 0.32f, 1}, /* R */
 		{0.49f, 0.68f, 0.57f, 0.77f, 1}, {0.34f, 0.92f, 0.42f, 1.00f, 0}, /* the font's other R and L */
 	};
-	for (int k = 0; k < 6; ++k)
+	for (int k = 0; k < 5; ++k)
 		if (u >= rect[k][0] && v >= rect[k][1] && u <= rect[k][2] && v <= rect[k][3])
 			return (int)rect[k][4];
 	return -1;
@@ -2887,7 +2889,19 @@ static bool replace_key_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, uint3
 	if (gow1 < 0)
 		gow1 = !strcmp(gow_vita_program(), "gow1");
 	const float mid_x = (lx + hx) * 0.5f, mid_y = (ly + hy) * 0.5f;
-	const bool its_own = mid_x >= g_key_seen.x0 && mid_x <= g_key_seen.x1 && mid_y >= g_key_seen.y0 && mid_y <= g_key_seen.y1 &&
+	/* a letter in a word: the glyph drawn just before it (its shadow aside) lies at its left on the same line (touching
+	 * it: the dialogues' letters overlap a few pixels), its middle left of the key's box. A key's label follows its box, or its own shadow */
+	static struct { float lx, ly, hx, hy; uint32_t frame, target; } prev_glyph;
+	bool in_word = false;
+	if (count == 6u && tw >= 128u) {
+		in_word = prev_glyph.frame == g_frame && prev_glyph.target == s->target && fabsf(prev_glyph.ly - ly) < 4.f &&
+			prev_glyph.lx < lx - 4.f && prev_glyph.hx < hx - 2.f && prev_glyph.hx >= lx - 8.f && prev_glyph.hx - prev_glyph.lx > 4.f &&
+			(prev_glyph.lx + prev_glyph.hx) * 0.5f < g_key_seen.x0 + 4.f;
+		prev_glyph.lx = lx; prev_glyph.ly = ly; prev_glyph.hx = hx; prev_glyph.hy = hy;
+		prev_glyph.frame = g_frame;
+		prev_glyph.target = s->target;
+	}
+	const bool its_own = !in_word && mid_x >= g_key_seen.x0 && mid_x <= g_key_seen.x1 && mid_y >= g_key_seen.y0 && mid_y <= g_key_seen.y1 &&
 		(glyph_key < 0 || g_key_seen_letter < 0 || glyph_key == g_key_seen_letter);
 	if (count == 6u && its_own && (glyph_key >= 0 || (gow1 && glyph_digit)) && !g_key.held && tw >= 128u && g_frame - g_key_seen_frame < 60u && g_key_seen.target == s->target &&
 		lx >= g_key_seen.x0 - near && hx <= g_key_seen.x1 + near && ly >= g_key_seen.y0 - near &&

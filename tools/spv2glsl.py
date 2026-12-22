@@ -626,6 +626,15 @@ class Lifter:
         for loc in sorted(self.outputs):
             n = self.outputs[loc]
             hdr.append("layout(location = %d) out %s o%d;" % (loc, "vec%d" % n if n > 1 else "float", loc))
+        # (21 December, the console's photo: the fights' sparks, a pale cloud with a black dot in each sprite's middle,
+        # in both games) a pixel shader's colour clamped to 0..1 as the Vita's U8 output register does before blending:
+        # these programs leave rgb up to 2 and alpha unclamped, and an alpha over 1 turns 1 - SRC_ALPHA negative
+        if not getattr(self, "wrote_position", False):
+            # (on the store itself: xost can't read an output back)
+            for k, line in enumerate(self.out):
+                m = re.match(r"^(\s*)(o\d+) = (.*);$", line)
+                if m:
+                    self.out[k] = "%s%s = clamp(%s, 0.0, 1.0);" % m.groups()
         nvec = max(1, (self.n_uniform_words + 3) // 4)
         if getattr(self, "dynamic", False):
             nvec = max(nvec, DYNAMIC_VECS)

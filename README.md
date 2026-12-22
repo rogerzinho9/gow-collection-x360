@@ -218,6 +218,16 @@ Screenshots of both games on X360 Mobile, in Portuguese (12 to 14 December 2026)
 
 ### Recently fixed
 
+- **Water and heat that show the screen through them** (21 December, not yet checked on a screen). The cherub fountain's
+  stream in God of War II and the heat and blows of the fights read the screen behind them to bend it. The port gave
+  them a plain program, which drew the whole screen, tiny, inside every drop and spark: blotches at the middle of the
+  screen. They now run the game's own program, reading the screen's texture at the size the game expects.
+- **Sparks with a black dot in the middle** (21 December, not yet checked on a screen). The games' pixel programs leave
+  colours up to 2 and alpha unclamped; the Vita clamps them before blending, Xenos didn't, and an alpha over 1 made the
+  sparks subtract what was under them. Every pixel program's colour is now clamped to 0..1, as on the Vita.
+- **An RT over the dialogues** (21 December). The font's K, as in "KRATOS", was taken for the R of a key label.
+- **Sharper dialogue letters** (21 December). The font is sampled from a finer mip level.
+- **The port's credit** in the collection menu's credits, under Sanzaru's line.
 - **Shadows on the ground** (21 December, checked on X360 Mobile, not yet on the console). Both games cast Kratos's and the
   enemies' shadows with stencil volumes, which the port left out: nobody had a shadow. The GXM stencil state now reaches
   Xenos in every draw path, two-sided, so the volumes run on the GPU.
