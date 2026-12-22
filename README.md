@@ -37,7 +37,7 @@ The percentages are the story played through on the console, not how much of the
 | Performance on the console ([measurements](#speed-on-the-console)) | ✅ 30 fps in light, medium and heavy scenes; under 27 fps 1.4% of the time (21 December builds, 30 minutes measured in two sessions, up to ~1,000 models on screen) | ✅ 30 fps in light, medium and heavy scenes; under 27 fps 0.8% of the time, every minute at 29.4 fps or more on average (20 December build, 84 minutes measured from the Palace of the Fates to the Mirror of Fate); from the Mirror of Fate to the end, under 27 fps 0.2% of the time (21 December, 56 minutes) |
 | Performance on a phone (X360 Mobile emulator) | ⚠️ ~22 fps in Pandora's Temple (20–26; 16 December), 17–20 fps fighting on the ship; held back by the phone's GPU | ⚠️ ~22 fps in light scenes (16–26; 16 December), 13–18 fps in Rhodes (~700 models) |
 | Real Xbox 360 console | ✅ runs | ✅ runs |
-| Whole game from start to finish | ✅ played through on a real Xbox 360 | ❌ not tested |
+| Whole game from start to finish | ✅ played through on a real Xbox 360 | ✅ played through on a real Xbox 360 (19–21 December) |
 
 ### Speed on the console
 
