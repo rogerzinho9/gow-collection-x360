@@ -318,6 +318,12 @@ class Lifter:
                     c = p.const & 0xFFFFFFFF
                     return V([F(flit(half_to_float(c & 0xFFFF)), half_to_float(c & 0xFFFF)),
                               F(flit(half_to_float(c >> 16)), half_to_float(c >> 16))])
+                if isinstance(p, I) and getattr(p, "float_of", None) is not None:
+                    # a float's own bits read as two halves (GoW II's afterimage, c2bb74094f062de0: a register
+                    # reused across a 32-bit value and a half pair); written out only if a lane is used
+                    e = self.fexpr(p.float_of)
+                    return V([F("unpackHalf2x16(floatBitsToUint(%s)).x" % e, None),
+                              F("unpackHalf2x16(floatBitsToUint(%s)).y" % e, None)])
                 raise Unsupported("unpack of " + type(p).__name__)
             fn = {"Fma": None, "FMax": "max", "FMin": "min", "Pow": "pow", "FMix": "mix", "FClamp": "clamp",
                   "InverseSqrt": "inversesqrt", "Sqrt": "sqrt", "Floor": "floor", "SmoothStep": "smoothstep",

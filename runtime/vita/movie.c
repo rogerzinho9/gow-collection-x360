@@ -38,8 +38,23 @@
 #include <malloc.h>
 /* (whole vectors: the frames 128-byte aligned; some bytes to spare past the ends, for reads of whole words) */
 #define PLM_MALLOC(sz) memalign(128, (sz) + 32u)
-#define PLM_REALLOC(p, sz) realloc(p, (sz) + 32u)
+/* (22 December, the user: "the cutscenes freeze with a fatal error", God of War II's from the PS2's own: pictures up
+ * to 189 KB, where the Vita's conversions stayed under 128 KB) a picture larger than its buffer made pl_mpeg grow it
+ * with realloc, which keeps no 128-byte alignment, and the VMX decoding reads whole aligned vectors. Its one realloc
+ * (plm_buffer_write) has the old size at hand: a new aligned block and a copy */
+static void *plm_realloc_aligned(void *p, size_t size, size_t old)
+{
+	void *n = memalign(128, size + 32u);
+	if (n && p) {
+		memcpy(n, p, old < size ? old : size);
+		free(p);
+	}
+	return n;
+}
+#define PLM_REALLOC(p, sz) plm_realloc_aligned(p, sz, self->capacity)
 #define PLM_FREE(p) free(p)
+/* (and large enough for any picture of the movies, so it seldom grows at all) */
+#define PLM_BUFFER_DEFAULT_SIZE (512 * 1024)
 #ifdef GOW_GPU
 struct plm_video_t;
 static void decode_slices(struct plm_video_t *v);
@@ -211,6 +226,167 @@ static bool conversion_path(const char *bk2, const char *folder, char *out, size
 	return true;
 }
 
+#ifdef GOW_GPU
+/* ---- the 1280x720 movies read ahead ----
+ * (22 December, the console's log: a movie of God of War with 45 of its 501 frames late, at 17 ms a frame on average
+ * but up to 200; God of War II's movies now come from the PS2's own, half again as large) pl_mpeg read its file in
+ * 128 KB pieces on the decoding thread itself, from the USB stick the game's sound streams from too: a slow read was
+ * a late frame. A thread of its own now keeps up to 4 MB of the file read ahead, and pl_mpeg takes its pieces from
+ * memory. */
+enum { AHEAD_BYTES = 4u << 20, AHEAD_CHUNK = 256u << 10, AHEAD_ROOM_MIN = 64u << 10 };
+static struct {
+	pthread_mutex_t m;
+	pthread_cond_t cv;
+	pthread_t thread;
+	FILE *f;
+	uint8_t *ring;
+	uint64_t head, tail, seek_to; /* file offsets: read up to head, given to pl_mpeg up to tail */
+	bool eof, seek, stop, running;
+	uint32_t waits;
+	uint64_t wait_ns;
+} g_ahead = {.m = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+
+static void *ahead_main(void *arg)
+{
+	(void)arg;
+	xsdk_thread_move(3u); /* (the files' hardware thread) */
+	pthread_mutex_lock(&g_ahead.m);
+	while (!g_ahead.stop) {
+		if (g_ahead.seek) {
+			fseek(g_ahead.f, (long)g_ahead.seek_to, SEEK_SET);
+			g_ahead.head = g_ahead.tail = g_ahead.seek_to;
+			g_ahead.eof = false;
+			g_ahead.seek = false;
+			pthread_cond_broadcast(&g_ahead.cv);
+			continue;
+		}
+		uint64_t room = AHEAD_BYTES - (g_ahead.head - g_ahead.tail);
+		if (g_ahead.eof || room < AHEAD_ROOM_MIN) {
+			pthread_cond_wait(&g_ahead.cv, &g_ahead.m);
+			continue;
+		}
+		size_t at = (size_t)(g_ahead.head % AHEAD_BYTES), n = AHEAD_BYTES - at;
+		n = n < room ? n : (size_t)room;
+		n = n < AHEAD_CHUNK ? n : AHEAD_CHUNK;
+		pthread_mutex_unlock(&g_ahead.m);
+		size_t got = fread(g_ahead.ring + at, 1, n, g_ahead.f); /* (past head: pl_mpeg's side doesn't read there) */
+		pthread_mutex_lock(&g_ahead.m);
+		if (g_ahead.seek || g_ahead.stop)
+			continue; /* read for a place no longer wanted */
+		g_ahead.head += got;
+		g_ahead.eof = got == 0;
+		pthread_cond_broadcast(&g_ahead.cv);
+	}
+	pthread_mutex_unlock(&g_ahead.m);
+	return 0;
+}
+
+static void ahead_load(plm_buffer_t *b, void *user)
+{
+	(void)user;
+	if (b->discard_read_bytes)
+		plm_buffer_discard_read_bytes(b);
+	size_t want = b->capacity - b->length;
+	pthread_mutex_lock(&g_ahead.m);
+	if (g_ahead.head == g_ahead.tail && !g_ahead.eof && !g_ahead.stop) {
+		uint64_t t0 = gow_clock_ns();
+		while (g_ahead.head == g_ahead.tail && !g_ahead.eof && !g_ahead.stop)
+			pthread_cond_wait(&g_ahead.cv, &g_ahead.m);
+		g_ahead.waits++;
+		g_ahead.wait_ns += gow_clock_ns() - t0;
+	}
+	uint64_t have = g_ahead.head - g_ahead.tail;
+	size_t n = want < have ? want : (size_t)have;
+	size_t at = (size_t)(g_ahead.tail % AHEAD_BYTES), first = AHEAD_BYTES - at < n ? AHEAD_BYTES - at : n;
+	memcpy(b->bytes + b->length, g_ahead.ring + at, first);
+	memcpy(b->bytes + b->length + first, g_ahead.ring, n - first);
+	g_ahead.tail += n;
+	b->length += n;
+	if (!n)
+		b->has_ended = TRUE;
+	pthread_cond_broadcast(&g_ahead.cv);
+	pthread_mutex_unlock(&g_ahead.m);
+}
+
+static void ahead_seek(plm_buffer_t *b, size_t offset, void *user)
+{
+	(void)b;
+	(void)user;
+	pthread_mutex_lock(&g_ahead.m);
+	g_ahead.seek_to = offset;
+	g_ahead.seek = true;
+	pthread_cond_broadcast(&g_ahead.cv);
+	while (g_ahead.seek && !g_ahead.stop)
+		pthread_cond_wait(&g_ahead.cv, &g_ahead.m);
+	pthread_mutex_unlock(&g_ahead.m);
+}
+
+static size_t ahead_tell(plm_buffer_t *b, void *user)
+{
+	(void)b;
+	(void)user;
+	pthread_mutex_lock(&g_ahead.m);
+	size_t at = (size_t)g_ahead.tail;
+	pthread_mutex_unlock(&g_ahead.m);
+	return at;
+}
+
+static void ahead_close(void)
+{
+	if (!g_ahead.running)
+		return;
+	pthread_mutex_lock(&g_ahead.m);
+	g_ahead.stop = true;
+	pthread_cond_broadcast(&g_ahead.cv);
+	pthread_mutex_unlock(&g_ahead.m);
+	pthread_join(g_ahead.thread, 0);
+	fclose(g_ahead.f);
+	g_ahead.f = 0;
+	g_ahead.running = false;
+	xsdk_log_write("vita: movie: read ahead; the decoder waited for the file %u times, %.1f ms in all", (unsigned)g_ahead.waits,
+		(double)g_ahead.wait_ns / 1e6);
+}
+
+/* pl_mpeg on the file through the read-ahead; 0: none (no memory, no file: the caller opens it as before) */
+static plm_t *ahead_open(const char *path)
+{
+	if (g_ahead.running)
+		return 0;
+	if (!g_ahead.ring && !(g_ahead.ring = malloc(AHEAD_BYTES)))
+		return 0;
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return 0;
+	fseek(f, 0, SEEK_END);
+	long size = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	if (size <= 0) {
+		fclose(f);
+		return 0;
+	}
+	g_ahead.f = f;
+	g_ahead.head = g_ahead.tail = 0;
+	g_ahead.eof = g_ahead.seek = g_ahead.stop = false;
+	g_ahead.waits = 0;
+	g_ahead.wait_ns = 0;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	int bad = pthread_create(&g_ahead.thread, &attr, ahead_main, 0);
+	pthread_attr_destroy(&attr);
+	if (bad) {
+		fclose(f);
+		g_ahead.f = 0;
+		return 0;
+	}
+	g_ahead.running = true;
+	plm_buffer_t *b = plm_buffer_create_with_callbacks(ahead_load, ahead_seek, ahead_tell, (size_t)size, 0);
+	plm_t *p = b ? plm_create_with_buffer(b, TRUE) : 0;
+	if (!p)
+		ahead_close();
+	return p;
+}
+#endif
+
 static void stop_locked(void)
 {
 	/* without g_closing the decoding thread, at the movie's end, retook the decoder before this thread got the lock,
@@ -230,6 +406,9 @@ static void stop_locked(void)
 	if (g_plm)
 		plm_destroy(g_plm);
 	g_plm = 0;
+#ifdef GOW_GPU
+	ahead_close(); /* (after pl_mpeg, which may still read) */
+#endif
 	g_index = -1;
 	g_active = 0;
 	g_hbink = 0;
@@ -430,16 +609,20 @@ void gow_movie_open(const char *host_path)
 				xsdk_log_write("vita: movie: 1280x720 decoder: %s", mf_vmx ? "VMX" : differ ? "scalar (the VMX kernels "
 					"differ here)" : "scalar");
 			said = true;
-			g_plm = plm_create_with_filename(hd);
+			g_plm = ahead_open(hd);
+			if (!g_plm)
+				g_plm = plm_create_with_filename(hd);
 			if (g_plm && (plm_get_width(g_plm) != HD_W || plm_get_height(g_plm) != HD_H)) {
 				plm_destroy(g_plm);
 				g_plm = 0;
+				ahead_close();
 			}
 			g_hd = g_plm != 0; /* (before its textures: gxm_gpu.c lets go of those of no movie) */
 			for (int k = 0; k < SLOTS && g_plm; ++k)
 				if (!(g_hd_at[k] = gxm_gpu_movie_plane(k, &g_hd_pitch))) {
 					plm_destroy(g_plm); /* no memory for its frames */
 					g_plm = 0;
+					ahead_close();
 				}
 			g_hd = g_plm != 0;
 			if (g_plm) {

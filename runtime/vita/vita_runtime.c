@@ -1247,13 +1247,20 @@ static void add_port_credit(void)
 {
 	static const char old_text[] = "PlayStation^Vita Development by Sanzaru Games, Inc.";
 	static const char new_text[] = "PlayStation^Vita Development by Sanzaru Games, Inc.\nXbox 360 Port by rogerzinho9";
-	const uint32_t entry = 0x81086318u, text = 0x81073784u;
+	const uint32_t entry = 0x810866F0u, text = 0x81073784u; /* the collection's credits table, 3rd entry */
 	if (!region_for(entry) || !region_for(text))
 		return;
 	uint32_t *slot = gow_guest_host_ptr(entry, 4);
 	const char *was = gow_guest_host_ptr(text, sizeof old_text);
-	if (!slot || !was || GOW_LE32(*slot) != text || memcmp(was, old_text, sizeof old_text))
+	if (!slot || !was || memcmp(was, old_text, sizeof old_text))
+		return; /* (another program: a game's own image) */
+	if (GOW_LE32(*slot) != text) {
+		const char *now = gow_guest_host_ptr(GOW_LE32(*slot), sizeof new_text);
+		if (now && !memcmp(now, new_text, sizeof new_text))
+			return; /* (the image loaded again over memory that kept the line) */
+		xsdk_log_write("vita: credits: Sanzaru's line not where expected (slot holds 0x%08X)", (unsigned)GOW_LE32(*slot));
 		return;
+	}
 	uint32_t a = gow_guest_alloc(sizeof new_text, 16);
 	if (!a && g_image_end) {
 		/* (no heap yet) past the image, in the program's own 8 MiB, where nothing of the game lies */

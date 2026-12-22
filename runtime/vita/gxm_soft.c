@@ -3779,8 +3779,19 @@ static bool replace_button_icon(DrawCtx *d, uint32_t vp, uint32_t index_type, ui
 					bw, bh, lx, ly, (unsigned)count, "ABXY"[button_of_symbol(count)]);
 			return false;
 		}
+		/* (22 December, the user: "GoW I's upgrade menu still shows a B on the weapon's line of orbs") the red marker
+		 * beside the chosen weapon's orb (24 and 27 indices, 29x22) pulses while the orbs go in, under 24 pixels at
+		 * times, and the triangle's 27 in red was taken for the circle. The circle is always the 288-index ring */
+		int button = button_of_colour(count, ucol);
+		if (button == 1 && count != 288u) {
+			static unsigned said;
+			if (said++ < 4u)
+				xsdk_log_write("vita: GXM: a red %u-index piece %.0fx%.0f at %.0f,%.0f (not the circle's ring): left as drawn",
+					(unsigned)count, bw, bh, lx, ly);
+			return false;
+		}
 		float cx = (lx + hx) * 0.5f, cy = (ly + hy) * 0.5f, r = fmaxf(hx - lx, hy - ly) * 0.6f;
-		draw_xbox_button(s, cx - r, cy - r, cx + r, cy + r, button_of_colour(count, ucol), ucol[3]);
+		draw_xbox_button(s, cx - r, cy - r, cx + r, cy + r, button, ucol[3]);
 		return true;
 	}
 	if ((white || coloured) && in_disc) {

@@ -3270,7 +3270,28 @@ bool gxm_gpu_draw_native(const GxmGpuNative *n)
 				native_refused("a render target as texture", n);
 				return false;
 			}
-			continue;
+			/* (21 December, the console's videos: the cherub's stream and the water spouts of God of War II a whitish
+			 * cloud each, read through the game's own program) left out for now, as they'd be with no distortion;
+			 * what each is, for the next look. Those read the very surface being drawn to (the console's log); the
+			 * passes that read another (God of War II's afterimage on Pegasus: the picture and the frame before) are
+			 * drawn */
+			if (rt != g_cur)
+				continue;
+			static struct { uint64_t ps; } seen_rt[8];
+			static unsigned nseen_rt;
+			bool known = false;
+			for (unsigned k = 0; k < nseen_rt; ++k)
+				known |= seen_rt[k].ps == n->ps->hash;
+			if (!known && nseen_rt < 8u) {
+				seen_rt[nseen_rt++].ps = n->ps->hash;
+				xsdk_log_write("gow: GPU: screen-reading draw left out: fragment %016llX vertex %016llX, texture %u (%ux%u) of "
+					"surface %08X%s, blend %d info %08X, %u indices",
+					(unsigned long long)n->ps->hash, (unsigned long long)n->vs->hash, u, (unsigned)(n->tex[u][2] & 0xFFFFu),
+					(unsigned)(n->tex[u][2] >> 16), (unsigned)rt->addr, rt == g_cur ? " (the one drawn to)" : "",
+					(int)n->st.blend, (unsigned)n->st.blend_info, (unsigned)n->index_count);
+			}
+			gxm_gpu_unlock();
+			return true;
 		}
 		g_tex_solid = u == 0u && n->solid;
 		tx[u] = n->tex[u][0] ? texture_of(n->tex[u], n->palette[u]) : &g_white;
