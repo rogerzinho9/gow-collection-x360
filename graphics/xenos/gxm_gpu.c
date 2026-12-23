@@ -1125,7 +1125,15 @@ static Rt *rt_of(uint32_t addr)
  * 1280x720 movie target, a size whose pitch differs, a surface not drawn yet) */
 static const XsdkTexture *rt_view(Rt *rt, uint32_t tw, uint32_t th)
 {
-	if (!rt || !rt->content || !tw || !th || tw > rt->pw || th > rt->ph || rt->pw != rt->aw || rt->ph != rt->ah)
+	if (!rt || !rt->content || !tw || !th)
+		return 0;
+	/* a surface drawn larger than the game's (1280x720 for a 720x408 one): the GXM texture's size scaled alike, so its
+	 * coordinates land on the same picture */
+	if (rt->pw != rt->aw || rt->ph != rt->ah) {
+		tw = tw * rt->pw / rt->aw;
+		th = th * rt->ph / rt->ah;
+	}
+	if (tw > rt->pw || th > rt->ph)
 		return 0;
 	if (rt->view_w == tw && rt->view_h == th && rt->view.address == rt->tex.address)
 		return &rt->view;
@@ -1180,6 +1188,26 @@ static void state_reset(void)
  * the fog's factor, the HUD) stay at 1. 4 samples with antialias4.txt beside the XEX (a 720x408 scene then takes 1836
  * of eDRAM's 2048 tiles with its depth, so other surfaces are let go and drawn back more often), none with
  * no_antialias.txt */
+/* the user, 23 December: "remove God of War II's jaggies". Its scenes are 720x408, enlarged to the TV's 1280x720: each
+ * edge's steps 1.8 times as large, the anti-aliasing's 2 samples smoothing them only a little. Now God of War II draws
+ * its 720x408 surfaces at 1280x720, as the movies' already were (the same scaling of viewport, scissor and the
+ * surfaces read as textures): 3.1 times the pixels, the picture at the TV's own size. no_hd_scene.txt beside the XEX:
+ * 720x408 as before; hd_scene.txt: God of War too */
+static bool hd_scene(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		extern const char *gow_vita_program(void);
+		bool gow2 = !strcmp(gow_vita_program(), "gow2");
+		FILE *f = fopen(gow2 ? "no_hd_scene.txt" : "hd_scene.txt", "rb");
+		if (f)
+			fclose(f);
+		on = gow2 ? !f : f != 0;
+		xsdk_log_write("gow: GPU: the 3D scenes drawn at %s", on ? "1280x720" : "720x408, enlarged at the end");
+	}
+	return on;
+}
+
 static uint32_t msaa_samples(void)
 {
 	if (!g_msaa) {
@@ -1739,8 +1767,9 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 	Rt *rt = rt_of(target);
 	uint32_t aw = (width + 31u) & ~31u, ah = (height + 31u) & ~31u, pw = aw, ph = ah;
 	static bool no_large; /* there was no memory for one */
-	if (width == 720u && height == 408u && !no_large && g_mvh.drawn && g_frame - g_mvh.frame <= 2u) {
-		/* a 1280x720 movie is playing: the picture as large as itself (and the subtitles drawn over it) */
+	if (width == 720u && height == 408u && !no_large && ((g_mvh.drawn && g_frame - g_mvh.frame <= 2u) || hd_scene())) {
+		/* a 1280x720 movie is playing: the picture as large as itself (and the subtitles drawn over it). God of War II:
+		 * always (hd_scene) */
 		aw = width, ah = height;
 		pw = 1280u, ph = 720u;
 	}
@@ -1807,7 +1836,7 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 		slot->made = true;
 		rt = slot;
 		xsdk_log_write("gow: GPU: render target %08X, %ux%u%s", (unsigned)target, (unsigned)width, (unsigned)height,
-			pw == aw ? "" : ", at 1280x720 for a movie");
+			pw == aw ? "" : hd_scene() ? ", drawn at 1280x720" : ", at 1280x720 for a movie");
 	}
 	rt->used = g_frame;
 	g_cur = rt;
@@ -2014,8 +2043,10 @@ static bool apply_state_of(int prog, const GxmGpuDraw *d, const XsdkTexture **te
 		if (!t)
 			return false;
 		uint32_t tw = d->tex[2] & 0xFFFFu, th = d->tex[2] >> 16;
-		*us = tw ? (float)tw / (float)g_dt.w : 1.f;
-		*vs = th ? (float)th / (float)g_dt.h : 1.f;
+		/* (the depth of a surface drawn larger than the game's: its coordinates in the game's pixels) */
+		float dw = g_cur->pw == g_dt.w ? (float)g_cur->aw : (float)g_dt.w, dh = g_cur->ph == g_dt.h ? (float)g_cur->ah : (float)g_dt.h;
+		*us = tw ? (float)tw / dw : 1.f;
+		*vs = th ? (float)th / dh : 1.f;
 		*tex = t;
 		set_blend(d->blend, d->blend_info, d->blend ? xmask(d->blend_info & 0xFu) : XSDK_WRITE_ALL);
 		set_depth(false, 0, false);

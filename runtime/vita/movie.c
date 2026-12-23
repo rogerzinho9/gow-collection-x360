@@ -734,7 +734,10 @@ static Slot *frame_locked(int n)
 		return s;
 	if (!g_plm)
 		return 0;
-	if (g_index < 0 || n < g_index || n > g_index + 15) {
+	/* a movie's first frames: decoded from the start, no seek (pl_mpeg's seek reads the file's end for its duration,
+	 * and back: the read ahead emptied twice; the console's log had the first frame of each movie at 500 ms, the
+	 * game's slowest moments in God of War "heavy scenes" that were movies starting) */
+	if (g_index < 0 ? n > 15 : n < g_index || n > g_index + 15) {
 		plm_frame_t *f = plm_seek_frame(g_plm, g_fps > 0 ? n / g_fps : 0, 1);
 		if (!f)
 			return g_shown >= 0 ? &g_slot[g_shown] : 0;
