@@ -357,8 +357,7 @@ The 3D scenes (the world, Kratos and the enemies) are drawn with 2x MSAA in the 
 averages two samples a pixel, so the edges of Kratos, the pillars and the scenery are no longer jagged. The 2D surfaces
 (HUD, menus, the fog's factor) stay at one sample. On the console MSAA is nearly free on the GPU (the frame rate is
 limited by the CPU); on X360 Mobile it costs the phone's GPU, so `no_antialias.txt` turns it off there.
-`antialias4.txt` asks for 4 samples. Checked on the console in God of War (2 samples). In God of War II it is off by
-default for now (the console froze loading a save in the first build with it); `antialias.txt` turns it on there.
+`antialias4.txt` asks for 4 samples. Both games use 2 samples by default (God of War II since the 23 December build).
 
 ### Known issues
 
@@ -397,8 +396,10 @@ God Of War Collection/
   language.txt     (made by the game) the language in use: en, pt-BR or es
   handheld.txt     (optional, empty) the Vita's controls (L/R and touch panels) instead of the PS TV / PS2 ones
   no_antialias.txt (optional, empty) turns anti-aliasing off (on X360 Mobile it costs the phone's GPU: 22 -> 15 fps)
-  antialias.txt    (optional, empty) anti-aliasing in God of War II too (off there by default)
   antialias4.txt   (optional, empty) 4 samples a pixel instead of 2 (uses most of eDRAM; untested on the console)
+  30fps.txt        (optional, empty) a steady 30 fps in both games: no switching between 60 and 30
+  60fps.txt        (optional, empty) lets God of War go up to 60 fps where a scene is light (30 by default)
+  hd_scene.txt     (optional, empty) draws the 3D scenes at 1280x720 instead of 720x408 (slower on the console)
   movies_x360/     the converted cutscenes (tools/convert_movies.sh): without it, videos play through Bink and stutter
   movies_x360_720p/  the same at 1280x720 (tools/movies_720p.sh), optional: played instead when there
   draw_thread.txt  (optional) fixes where drawing runs instead of letting the game choose: "0" on the Render thread,

@@ -5938,13 +5938,12 @@ static void soft_edges_draw(uint32_t target)
  * material 1.6) comes to its lit program with both lights, their colours and the ambient all zero, read again later in
  * the frame and the next one alike: the program then gives black at a quarter of alpha, blended ONE, 1 - SA: the sky
  * behind showing through, darkened. A lit model with no light at all is the game's light groups not found for it
- * (ambient is never zero where a model is lit); it takes the lights of the last lit model drawn (this frame or the
- * one before), in the GPU's copy only */
+ * (ambient is never zero where a model is lit). (The console's next log, the lights of the last lit model given: still
+ * blue at night and olive by day, those lights cold; the texture itself averages R 0.62 G 0.51 B 0.23, bronze.) A white
+ * ambient of 1 instead, no directional light: the texture's own colour times 0.8 (material 1.6, the program's halves),
+ * the same on every GPU, in the GPU's copy only */
 static void native_unlit_fix(const DrawCtx *d, uint32_t vp, uint32_t U, volatile uint32_t *gpu, float *cpu, uint32_t words)
 {
-	static float last[20];
-	static bool have;
-	static uint32_t at;
 	if (!d->vp.model || d->vp.light_dir < 0 || d->vp.light_color < 0 || d->vp.ambient < 0 || !U)
 		return;
 	const uint32_t offs[5] = {(uint32_t)d->vp.light_dir, (uint32_t)d->vp.light_dir + 4u, (uint32_t)d->vp.light_color,
@@ -5952,44 +5951,43 @@ static void native_unlit_fix(const DrawCtx *d, uint32_t vp, uint32_t U, volatile
 	for (int k = 0; k < 5; ++k)
 		if (offs[k] + 4u > words || !gow_guest_range_valid(U + offs[k] * 4u, 16u))
 			return;
-	float v[20];
-	bool zero = true;
 	for (int k = 0; k < 5; ++k)
-		for (int j = 0; j < 4; ++j) {
-			v[k * 4 + j] = f32_of(RD32(U + (offs[k] + (uint32_t)j) * 4u));
-			zero &= j == 3 || v[k * 4 + j] == 0.f;
-		}
-	uint32_t frame = gxm_gpu_frame();
-	if (!zero) {
-		if (v[16] + v[17] + v[18] > 0.f) {
-			memcpy(last, v, sizeof last);
-			have = true;
-			at = frame;
-		}
-		return;
-	}
-	if (!have || frame - at > 1u)
-		return;
+		for (int j = 0; j < 3; ++j)
+			if (f32_of(RD32(U + (offs[k] + (uint32_t)j) * 4u)) != 0.f)
+				return;
 	if (d->vp.material >= 0 && (uint32_t)d->vp.material + 3u <= words && gow_guest_range_valid(U + (uint32_t)d->vp.material * 4u, 12u)) {
 		float m = f32_of(RD32(U + (uint32_t)d->vp.material * 4u)) + f32_of(RD32(U + ((uint32_t)d->vp.material + 1u) * 4u)) +
 			f32_of(RD32(U + ((uint32_t)d->vp.material + 2u) * 4u));
 		if (m <= 0.f)
 			return; /* a model meant black (a silhouette): left so */
-	}
+	} else
+		return;
 	static unsigned said;
 	if (said++ < 4u)
-		xsdk_log_write("vita: GXM: a lit model with no light at all (vp %08X): the last lit model's lights given", (unsigned)RD32(vp));
-	for (int k = 0; k < 5; ++k)
-		for (int j = 0; j < 3; ++j) {
-			float f = last[k * 4 + j];
-			uint32_t w = offs[k] + (uint32_t)j;
-			if (gpu) {
-				uint32_t b;
-				memcpy(&b, &f, 4);
-				gpu[w] = b;
-			} else if (cpu)
-				cpu[w] = f;
-		}
+		xsdk_log_write("vita: GXM: a lit model with no light at all (vp %08X): a white ambient given", (unsigned)RD32(vp));
+	for (int j = 0; j < 3; ++j) {
+		float one = 1.f;
+		uint32_t w = offs[4] + (uint32_t)j;
+		if (gpu) {
+			uint32_t b;
+			memcpy(&b, &one, 4);
+			gpu[w] = b;
+		} else if (cpu)
+			cpu[w] = one;
+	}
+	/* (23 December, the console's next log: the Colossus still blue) these draws' alpha is the
+	 * specular's w, 0.25 on them alone (1 on every other lit model): with ONE, 1 - SA the sky showed through three
+	 * quarters. Made whole, as the PS2's solid bronze */
+	if (d->vp.specular >= 0 && (uint32_t)d->vp.specular + 4u <= words) {
+		uint32_t w = (uint32_t)d->vp.specular + 3u;
+		float one = 1.f;
+		if (gpu) {
+			uint32_t b;
+			memcpy(&b, &one, 4);
+			gpu[w] = b;
+		} else if (cpu)
+			cpu[w] = one;
+	}
 }
 
 static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive, uint32_t index_type, uint32_t indices,
@@ -6401,6 +6399,27 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 				for (uint32_t w = 0; w < 8u && s->fragment_uniforms; ++w)
 					len += snprintf(line + len, sizeof line - (size_t)len, " %.2f", f32_of(RD32(s->fragment_uniforms + w * 4u)));
 				xsdk_log_write("%s", line);
+				/* the average of every block's two colours (DXT: 16-byte blocks, the colours at bytes 8-11 for DXT5,
+				 * 0-3 for DXT1), as the texture's own hue */
+				uint32_t tw = s->textures[0][2] & 0xFFFFu, th = s->textures[0][2] >> 16, fmtb = s->textures[0][1] >> 24;
+				uint32_t bs = fmtb == 0x85u ? 8u : 16u, co = fmtb == 0x85u ? 0u : 8u, nb = (tw / 4u) * (th / 4u);
+				double r = 0, g = 0, b = 0;
+				uint32_t got = 0;
+				for (uint32_t k = 0; k < nb; ++k) {
+					uint32_t a = probe + k * bs + co;
+					if (!gow_guest_range_valid(a, 4u))
+						break;
+					for (uint32_t e = 0; e < 2u; ++e) {
+						uint32_t c = RD8(a + e * 2u) | (uint32_t)RD8(a + e * 2u + 1u) << 8;
+						r += (c >> 11) / 31.0;
+						g += ((c >> 5) & 63u) / 63.0;
+						b += (c & 31u) / 31.0;
+						++got;
+					}
+				}
+				if (got)
+					xsdk_log_write("vita: probe: texture %ux%u format %02X: %u colours, average R %.3f G %.3f B %.3f", (unsigned)tw,
+						(unsigned)th, (unsigned)fmtb, (unsigned)got, r / got, g / got, b / got);
 			}
 		}
 	}
