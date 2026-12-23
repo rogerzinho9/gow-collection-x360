@@ -849,8 +849,13 @@ static bool sixty_allowed(void)
 {
 	static int allowed = -1;
 	if (allowed < 0) {
-		allowed = !file_here("30fps.txt");
+		/* God of War: 30 fps at most unless 60fps.txt is beside the XEX (the user, 23 December: "the menus' animations
+		 * are too fast, the enemies too", at 60 fps 70% of the time in the console's last log: its menus move a step a
+		 * frame, and at 60 the world kept to 100% of the real time where 30 fps had the 80% the user chose) */
+		bool gow1 = !strcmp(gow_vita_program(), "gow1");
+		allowed = !file_here("30fps.txt") && (!gow1 || file_here("60fps.txt"));
 		xsdk_log_write("vita: frame rate: %s", allowed ? "60 fps where the frame takes under 16 ms, else 30 / 20 fps"
+			: gow1 && !file_here("30fps.txt") ? "30 fps at most, the world at the balanced speed (60fps.txt for 60)"
 			: "30 fps at most (30fps.txt)");
 	}
 	return allowed;

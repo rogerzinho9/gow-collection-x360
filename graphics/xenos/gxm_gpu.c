@@ -42,11 +42,18 @@ void gxm_gpu_hitch_counters(uint64_t out[11])
 	out[2] = g_hitch_upload_ns;
 	out[3] = g_hitch_uploads;
 }
+static uint32_t g_msaa;
 static NTSTATUS gpu_wait_timed(uint32_t fence, uint32_t ms)
 {
 	uint64_t t0 = now_ns();
 	NTSTATUS st = xsdk_gpu_wait(fence, ms);
 	g_hitch_wait_ns += now_ns() - t0;
+	/* the GPU not done after a second with the anti-aliasing on: off for the rest of the session (the console froze
+	 * loading a God of War II save with the first build that had it; a hang there now costs a second, not the game) */
+	if (!NT_SUCCESS(st) && g_msaa > 1u) {
+		g_msaa = 1u;
+		xsdk_log_write("gow: GPU: the GPU didn't finish in %u ms with anti-aliasing on: anti-aliasing off", (unsigned)ms);
+	}
 	return st;
 }
 
@@ -1173,25 +1180,20 @@ static void state_reset(void)
  * the fog's factor, the HUD) stay at 1. 4 samples with antialias4.txt beside the XEX (a 720x408 scene then takes 1836
  * of eDRAM's 2048 tiles with its depth, so other surfaces are let go and drawn back more often), none with
  * no_antialias.txt */
-static uint32_t g_msaa;
 static uint32_t msaa_samples(void)
 {
 	if (!g_msaa) {
-		/* God of War II: off unless antialias.txt or antialias4.txt is beside the XEX (the console froze loading a save
-		 * in its first build with it, a freeze the phone doesn't show) */
-		extern const char *gow_vita_program(void);
-		bool gow2 = !strcmp(gow_vita_program(), "gow2");
+		/* both games at 2 samples (the user, 23 December: "remove the jaggies from God of War II's character models").
+		 * It was off in God of War II after a console freeze loading a save with its first build (cause never
+		 * confirmed; the save machinery was fixed since): a GPU that doesn't finish now turns it off (gpu_wait_timed) */
 		FILE *f = fopen("no_antialias.txt", "rb");
-		g_msaa = gow2 ? 1u : 2u;
+		g_msaa = 2u;
 		if (f) {
 			fclose(f);
 			g_msaa = 1u;
 		} else if ((f = fopen("antialias4.txt", "rb")) != 0) {
 			fclose(f);
 			g_msaa = 4u;
-		} else if (gow2 && (f = fopen("antialias.txt", "rb")) != 0) {
-			fclose(f);
-			g_msaa = 2u;
 		}
 		xsdk_log_write("gow: GPU: anti-aliasing: %u samples a pixel in the 3D scenes", (unsigned)g_msaa);
 	}

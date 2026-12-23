@@ -51,7 +51,16 @@ typedef struct {
 	DIR *d;
 	char path[300];
 	bool video; /* a Bink movie (.bk2) */
+	bool ro; /* opened read-only: sceIoPread goes through the read cache below */
+	uint8_t *cache; /* sceIoPread's last block read (PREAD_BLOCK bytes from cpos, clen of them there) */
+	uint64_t cpos;
+	uint32_t clen;
 } Fd;
+/* the games load their archives with sceIoPread, ~1000 reads of ~26 KB for a God of War II save, each at its own
+ * offset: the seek there and back emptied stdio's 64 KiB buffer every time, so each read took 64 KiB from the drive
+ * for 26 (twice the data and a trip each from the USB drive). Now a 256 KiB block a file, read once, the reads after
+ * it copied from memory */
+#define PREAD_BLOCK (256u << 10)
 
 #define MAX_FDS 64
 #define FD_BASE 0x100u
@@ -295,7 +304,7 @@ static void h_open(Cpu *c)
 		RET(SCE_ERROR_ERRNO_EMFILE);
 		return;
 	}
-	g_fds[i] = (Fd){.used = true, .file = f};
+	g_fds[i] = (Fd){.used = true, .file = f, .ro = !strcmp(mode, "rb")};
 	snprintf(g_fds[i].path, sizeof g_fds[i].path, "%s", shown);
 	if (is_video_path(shown)) {
 		/* the Bink 2 header: frames at +8, width at +20, height at +24 (little-endian) */
@@ -327,12 +336,31 @@ static void h_close(Cpu *c)
 			gow_movie_close();
 		if (f->file)
 			fclose(f->file);
+		free(f->cache);
+		f->cache = 0;
 		if (f->d)
 			closedir(f->d);
 		f->used = false;
 	}
 	pthread_mutex_unlock(&g_lock);
 	RET(f ? 0 : SCE_ERROR_ERRNO_EBADF);
+}
+
+/* the reads' cost, said every 1000 reads (the user: "make the game load faster") */
+static struct { uint64_t n, bytes, ns, hits; uint64_t sized[4]; } g_rd;
+static void read_count(uint32_t size, uint64_t t0, bool hit)
+{
+	uint64_t n = __atomic_add_fetch(&g_rd.n, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&g_rd.bytes, size, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&g_rd.ns, gow_hle_now_us() * 1000u - t0, __ATOMIC_RELAXED);
+	if (hit)
+		__atomic_add_fetch(&g_rd.hits, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&g_rd.sized[size <= 4096u ? 0 : size <= 65536u ? 1 : size <= 1048576u ? 2 : 3], 1, __ATOMIC_RELAXED);
+	if (n % 1000u == 0u)
+		xsdk_log_write("vita: io: %llu reads, %.1f MB, %.0f ms reading in all (%llu from the read cache; up to 4 KB %llu, "
+			"64 KB %llu, 1 MB %llu, more %llu)", (unsigned long long)n, (double)g_rd.bytes / 1048576., (double)g_rd.ns * 1e-6,
+			(unsigned long long)g_rd.hits, (unsigned long long)g_rd.sized[0], (unsigned long long)g_rd.sized[1],
+			(unsigned long long)g_rd.sized[2], (unsigned long long)g_rd.sized[3]);
 }
 
 static void h_read(Cpu *c)
@@ -352,7 +380,9 @@ static void h_read(Cpu *c)
 	/* a FIOS thread keeps its turn (hle_thread.c) through a read: one that gave it back here while holding SceFiosChunk
 	 * let another take a SceFiosScheduler and wait for the chunk, and the first then waited for that scheduler (the
 	 * collection menu stopped before its first frame). A read ends by itself; no other thread has to run for it. */
+	uint64_t t0 = gow_hle_now_us() * 1000u;
 	size_t got = A2 ? fread(dst, 1, A2, f->file) : 0;
+	read_count(A2, t0, false);
 	RET(got);
 }
 
@@ -400,12 +430,42 @@ static void h_pread(Cpu *c)
 	void *dst = gow_guest_host_ptr(A1, A2);
 	if (A2 && !dst)
 		gow_vita_stop("sceIoPread into 0x%08X +%u outside guest memory", (unsigned)A1, (unsigned)A2);
+	uint64_t t0 = gow_hle_now_us() * 1000u;
 	pthread_mutex_lock(&g_lock);
+	if (f->ro && A2 && A2 <= PREAD_BLOCK / 2u) {
+		if (!f->cache)
+			f->cache = (uint8_t *)malloc(PREAD_BLOCK);
+		bool hit = f->cache && offset >= f->cpos && offset + A2 <= f->cpos + f->clen;
+		if (f->cache && !hit) {
+			uint64_t start = offset & ~(uint64_t)0xFFFF; /* (64 KiB aligned, the block holding the whole read) */
+			if (offset + A2 > start + PREAD_BLOCK)
+				start = offset;
+			off_t saved = ftello(f->file);
+			f->clen = 0;
+			if (!fseeko(f->file, (off_t)start, SEEK_SET))
+				f->clen = (uint32_t)fread(f->cache, 1, PREAD_BLOCK, f->file);
+			f->cpos = start;
+			fseeko(f->file, saved, SEEK_SET);
+		}
+		if (f->cache) {
+			size_t n = 0;
+			if (offset >= f->cpos && offset < f->cpos + f->clen) {
+				uint64_t left = f->cpos + f->clen - offset;
+				n = A2 < left ? A2 : (size_t)left;
+				memcpy(dst, f->cache + (offset - f->cpos), n);
+			}
+			pthread_mutex_unlock(&g_lock);
+			read_count(A2, t0, hit);
+			RET(n);
+			return;
+		}
+	}
 	off_t saved = ftello(f->file);
 	fseeko(f->file, (off_t)offset, SEEK_SET);
 	size_t n = A2 ? fread(dst, 1, A2, f->file) : 0; /* (the turn kept: see sceIoRead) */
 	fseeko(f->file, saved, SEEK_SET);
 	pthread_mutex_unlock(&g_lock);
+	read_count(A2, t0, false);
 	RET(n);
 }
 
