@@ -5933,6 +5933,65 @@ static void soft_edges_draw(uint32_t target)
 	g_nsoft_edges = 0;
 }
 
+/* (23 December, the user's video of the Colossus fight: the Colossus and the buildings a pale ghost the sky's colour,
+ * blue at night on the console, lime by day on the phone) GoW II's Colossus body (GoW II's 8EC6E80AA7C1FFC1 program,
+ * material 1.6) comes to its lit program with both lights, their colours and the ambient all zero, read again later in
+ * the frame and the next one alike: the program then gives black at a quarter of alpha, blended ONE, 1 - SA: the sky
+ * behind showing through, darkened. A lit model with no light at all is the game's light groups not found for it
+ * (ambient is never zero where a model is lit); it takes the lights of the last lit model drawn (this frame or the
+ * one before), in the GPU's copy only */
+static void native_unlit_fix(const DrawCtx *d, uint32_t vp, uint32_t U, volatile uint32_t *gpu, float *cpu, uint32_t words)
+{
+	static float last[20];
+	static bool have;
+	static uint32_t at;
+	if (!d->vp.model || d->vp.light_dir < 0 || d->vp.light_color < 0 || d->vp.ambient < 0 || !U)
+		return;
+	const uint32_t offs[5] = {(uint32_t)d->vp.light_dir, (uint32_t)d->vp.light_dir + 4u, (uint32_t)d->vp.light_color,
+		(uint32_t)d->vp.light_color + 4u, (uint32_t)d->vp.ambient};
+	for (int k = 0; k < 5; ++k)
+		if (offs[k] + 4u > words || !gow_guest_range_valid(U + offs[k] * 4u, 16u))
+			return;
+	float v[20];
+	bool zero = true;
+	for (int k = 0; k < 5; ++k)
+		for (int j = 0; j < 4; ++j) {
+			v[k * 4 + j] = f32_of(RD32(U + (offs[k] + (uint32_t)j) * 4u));
+			zero &= j == 3 || v[k * 4 + j] == 0.f;
+		}
+	uint32_t frame = gxm_gpu_frame();
+	if (!zero) {
+		if (v[16] + v[17] + v[18] > 0.f) {
+			memcpy(last, v, sizeof last);
+			have = true;
+			at = frame;
+		}
+		return;
+	}
+	if (!have || frame - at > 1u)
+		return;
+	if (d->vp.material >= 0 && (uint32_t)d->vp.material + 3u <= words && gow_guest_range_valid(U + (uint32_t)d->vp.material * 4u, 12u)) {
+		float m = f32_of(RD32(U + (uint32_t)d->vp.material * 4u)) + f32_of(RD32(U + ((uint32_t)d->vp.material + 1u) * 4u)) +
+			f32_of(RD32(U + ((uint32_t)d->vp.material + 2u) * 4u));
+		if (m <= 0.f)
+			return; /* a model meant black (a silhouette): left so */
+	}
+	static unsigned said;
+	if (said++ < 4u)
+		xsdk_log_write("vita: GXM: a lit model with no light at all (vp %08X): the last lit model's lights given", (unsigned)RD32(vp));
+	for (int k = 0; k < 5; ++k)
+		for (int j = 0; j < 3; ++j) {
+			float f = last[k * 4 + j];
+			uint32_t w = offs[k] + (uint32_t)j;
+			if (gpu) {
+				uint32_t b;
+				memcpy(&b, &f, 4);
+				gpu[w] = b;
+			} else if (cpu)
+				cpu[w] = f;
+		}
+}
+
 static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive, uint32_t index_type, uint32_t indices,
 	uint32_t count)
 {
@@ -6287,6 +6346,94 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	n.index_count = count;
 	n.prim = prim;
 	n.cull = s->cull;
+	{
+		/* diagnostics: probe_tex.txt, a texture address in hex: every program drawing with it logged once, with its
+		 * block's first 60 words and the texture's first 32 bytes */
+		static int np = -1;
+		static uint32_t probe, seenp[16];
+		static unsigned nseenp;
+		if (np < 0) {
+			char t[64];
+			np = 0;
+			if (gow_hle_app0_text("probe_tex.txt", t, sizeof t)) {
+				probe = (uint32_t)strtoul(t, 0, 16);
+				np = probe != 0u;
+			}
+		}
+		static uint32_t pu, pf, pdraws, plogs;
+		if (pu) {
+			++pdraws;
+			uint32_t fnow = gxm_gpu_frame();
+			if ((pdraws == 1u || pdraws == 20u || pdraws == 200u || fnow != pf) && plogs < 40u) {
+				++plogs;
+				char line[600];
+				int len = snprintf(line, sizeof line, "vita: probe again: %u draws later, frame %+d: U[24..55]", (unsigned)pdraws,
+					(int)(fnow - pf));
+				for (uint32_t w = 24; w < 56u; ++w)
+					len += snprintf(line + len, sizeof line - (size_t)len, " %.2f", f32_of(RD32(pu + w * 4u)));
+				xsdk_log_write("%s", line);
+				if (fnow != pf)
+					pu = 0;
+			}
+		}
+		if (np > 0 && s->textures[0][0] == probe && !pu && plogs < 40u && s->vertex_uniforms) {
+			pu = s->vertex_uniforms;
+			pf = gxm_gpu_frame();
+			pdraws = 0;
+		}
+		if (np > 0 && s->textures[0][0] == probe && nseenp < 16u) {
+			bool known = false;
+			for (unsigned k = 0; k < nseenp; ++k)
+				known |= seenp[k] == RD32(vp);
+			if (!known) {
+				seenp[nseenp++] = RD32(vp);
+				char line[1400];
+				int len = snprintf(line, sizeof line, "vita: probe: vp %08X (%016llX) fp %016llX blend %08X n %u model %d light %d tex",
+					(unsigned)RD32(vp), (unsigned long long)gxp_hash(RD32(vp)), (unsigned long long)gxp_hash(RD32(fp)),
+					(unsigned)d->blend_info, (unsigned)count, (int)d->vp.model, (int)d->vp.light_dir);
+				for (uint32_t b = 0; b < 32u; ++b)
+					len += snprintf(line + len, sizeof line - (size_t)len, "%s%02X", b % 8u ? "" : " ",
+						gow_guest_range_valid(probe + b, 1u) ? RD8(probe + b) : 0u);
+				len += snprintf(line + len, sizeof line - (size_t)len, " U");
+				for (uint32_t w = 16; w < 60u && s->vertex_uniforms; ++w)
+					len += snprintf(line + len, sizeof line - (size_t)len, " %.2f", f32_of(RD32(s->vertex_uniforms + w * 4u)));
+				len += snprintf(line + len, sizeof line - (size_t)len, " F");
+				for (uint32_t w = 0; w < 8u && s->fragment_uniforms; ++w)
+					len += snprintf(line + len, sizeof line - (size_t)len, " %.2f", f32_of(RD32(s->fragment_uniforms + w * 4u)));
+				xsdk_log_write("%s", line);
+			}
+		}
+	}
+	{
+		/* diagnostics: hide_cycle.txt, texture addresses in hex: each left out in turn for 40 frames (logged) */
+		static int nh = -1;
+		static uint32_t hide[32], cur_frame0;
+		static int cur = -1;
+		if (nh < 0) {
+			char t[512];
+			nh = 0;
+			if (gow_hle_app0_text("hide_cycle.txt", t, sizeof t)) {
+				char *e = t;
+				while (nh < 32) {
+					char *q = e;
+					unsigned long v = strtoul(q, &e, 16);
+					if (e == q)
+						break;
+					hide[nh++] = (uint32_t)v;
+				}
+			}
+		}
+		if (nh > 0) {
+			uint32_t f = gxm_gpu_frame();
+			if (cur < 0 || f - cur_frame0 >= 40u) {
+				cur = (cur + 1) % (nh + 1);
+				cur_frame0 = f;
+				xsdk_log_write("vita: hidediag: %d hiding %08X at frame %u", cur, cur < nh ? (unsigned)hide[cur] : 0u, (unsigned)f);
+			}
+			if (cur < nh && s->textures[0][0] == hide[cur])
+				return true;
+		}
+	}
 	TSTART(2);
 	static float vu[256 * 4], fu[256 * 4];
 	uint32_t vr = gxm_gpu_shader_uniform_regs(vs), fr = gxm_gpu_shader_uniform_regs(ps);
@@ -6304,10 +6451,15 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	 * that xsdk's setter then copies into the command stream through its own copy (vulkan4xenon, milestone 7) */
 	uint32_t skip, total;
 	volatile uint32_t *ud;
-	if (vr && (ud = gxm_gpu_uniform_space(vs, vread, &n.vu_gpu, &skip, &total, &n.vu_regs)) != 0)
+	volatile uint32_t *vud = 0;
+	uint32_t vwords = 0;
+	if (vr && (ud = gxm_gpu_uniform_space(vs, vread, &n.vu_gpu, &skip, &total, &n.vu_regs)) != 0) {
 		native_uniforms_gpu(s->vertex_uniforms, vread && vread < vr ? vread : vr, ud, skip, total);
-	else
+		vud = ud + skip;
+		vwords = (vread && vread < vr ? vread : vr) * 4u;
+	} else
 		native_uniforms(s->vertex_uniforms, vr, vu);
+	native_unlit_fix(d, vp, s->vertex_uniforms, vud, vud ? 0 : vu, vud ? vwords : vr * 4u);
 	/* the fragment block (a register or two) is nearly always one of the last draws': theirs is loaded again. (Not one
 	 * of many draws ago: the ring comes round) */
 	static struct { const GxmGpuShader *ps; uint32_t frame, seq, gpu, regs; uint8_t was[64]; } same[4];
@@ -6340,6 +6492,46 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 			"C1 %.3f %.3f %.3f A %.3f %.3f %.3f", (unsigned)gxm_gpu_frame(), (unsigned)RD32(vp), (unsigned)s->textures[0][0],
 			(unsigned)count, (unsigned)s->vertex_uniforms, L[0], L[1], L[2], L[4], L[5], L[6], C[0], C[1], C[2], C[4], C[5], C[6],
 			A[0], A[1], A[2]);
+	}
+	if ((gxm_gpu_debug & 0x1000u) && d->vp.model && d->vp.light_dir >= 0 && count >= 1500u && s->vertex_uniforms) {
+		/* diagnostics: each big lit model's lights and material, read from the game's block (once a program and texture) */
+		static uint32_t seen[96][2];
+		static unsigned nseen;
+		uint32_t t0 = s->textures[0][0];
+		bool known = false;
+		for (unsigned k = 0; k < nseen && !known; ++k)
+			known = seen[k][0] == RD32(vp) && seen[k][1] == t0;
+		if (!known && nseen < 96u) {
+			seen[nseen][0] = RD32(vp);
+			seen[nseen][1] = t0;
+			++nseen;
+			uint32_t U = s->vertex_uniforms;
+#define UF(o) ((o) >= 0 ? f32_of(RD32(U + (uint32_t)(o) * 4u)) : -9.f)
+			int cf = L->color_at ? (int)at[L->color_at - 1u].format : -1;
+			xsdk_log_write("vita: litdiag: vp %08X fp %016llX tex %08X fmt %08X size %08X n %u blend %08X col %d L0 %.2f %.2f %.2f "
+				"C0 %.2f %.2f %.2f C1 %.2f %.2f %.2f A %.2f %.2f %.2f M %.2f %.2f %.2f %.2f E %.2f %.2f %.2f %.2f S %.2f %.2f %.2f %.2f",
+				(unsigned)RD32(vp), (unsigned long long)gxp_hash(RD32(fp)), (unsigned)t0, (unsigned)s->textures[0][1], (unsigned)s->textures[0][2],
+				(unsigned)count, (unsigned)d->blend_info, cf, UF(d->vp.light_dir), UF(d->vp.light_dir + 1), UF(d->vp.light_dir + 2),
+				UF(d->vp.light_color), UF(d->vp.light_color + 1), UF(d->vp.light_color + 2), UF(d->vp.light_color + 4),
+				UF(d->vp.light_color + 5), UF(d->vp.light_color + 6), UF(d->vp.ambient), UF(d->vp.ambient + 1), UF(d->vp.ambient + 2),
+				UF(d->vp.material), UF(d->vp.material + 1), UF(d->vp.material + 2), UF(d->vp.material + 3), UF(d->vp.emissive),
+				UF(d->vp.emissive + 1), UF(d->vp.emissive + 2), UF(d->vp.emissive + 3), UF(d->vp.specular), UF(d->vp.specular + 1),
+				UF(d->vp.specular + 2), UF(d->vp.specular + 3));
+#undef UF
+			if (L->color_at && need > 2u) {
+				const NativeAttr *ca = &at[L->color_at - 1u];
+				char line[200];
+				int len = 0;
+				for (uint32_t k = 0; k < 6u; ++k) {
+					uint32_t v = k * (need - 1u) / 5u, a = sbase[ca->stream] + v * sstride[ca->stream] + ca->offset;
+					len += snprintf(line + len, sizeof line - (size_t)len, " |");
+					for (uint32_t b = 0; b < ca->src_bytes && b < 8u; ++b)
+						len += snprintf(line + len, sizeof line - (size_t)len, "%02X", gow_guest_range_valid(a + b, 1u) ? RD8(a + b) : 0u);
+				}
+				xsdk_log_write("vita: litdiag colours tex %08X (format %u, %u comps, offset %u stride %u):%s", (unsigned)t0,
+					(unsigned)ca->format, (unsigned)ca->comps, (unsigned)ca->offset, (unsigned)sstride[ca->stream], line);
+			}
+		}
 	}
 	n.vu = vu;
 	n.fu = fu;
@@ -7090,6 +7282,18 @@ static void gxm_soft_draw_body(GxmSoftState *s, uint32_t primitive, uint32_t ind
 		 * earth that is black"). Drawn the CPU-transform way, alpha / 255 as the other programs, a light dust */
 		bool dust = !d.vp.model && d.blend && (d.blend_info & 0xFFFFFF00u) == 0x51511100u &&
 			gxp_hash(RD32(fp)) == 0xf7c4de9b203956c9ull;
+		/* (23 December, the user: blotches in the Hydra fights) BlurParticle (BlurParticle.psp2fx TEXTURE=1;TCC=0;TFX=1,
+		 * the water splashes', the blows' and the heat's distortion): its program reads the very surface being drawn at
+		 * the screen position it works out. The big batches are left out by gxm_gpu_draw_native; the small ones (64
+		 * indices and fewer) went the CPU-transform way, whose plain program reads the sprite's own uv: the whole screen
+		 * squeezed into each sprite, blotches over the fight. Left out alike (the distortion missing, nothing else) */
+		if (d.blend && !d.vp.model) {
+			uint64_t fh = gxp_hash(RD32(fp));
+			if (fh == 0x0cf90cab6921c344ull || fh == 0xf0311e7f6a746706ull) {
+				TEND(0);
+				return;
+			}
+		}
 		if (!movie && !small2d && !dust && native_draw(&d, vp, fp, primitive, index_type, indices, count)) {
 			native_soft_edge(&d, vp, fp, primitive, index_type, indices, count);
 			TEND(0);

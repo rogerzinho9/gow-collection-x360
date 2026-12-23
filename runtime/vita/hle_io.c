@@ -60,7 +60,11 @@ typedef struct {
  * offset: the seek there and back emptied stdio's 64 KiB buffer every time, so each read took 64 KiB from the drive
  * for 26 (twice the data and a trip each from the USB drive). Now a 256 KiB block a file, read once, the reads after
  * it copied from memory */
-#define PREAD_BLOCK (256u << 10)
+/* (23 December, the console's log: 1000 reads in 3.1 s even so, ~140 blocks of 256 KiB at ~22 ms each from the USB
+ * drive; with 1 MiB blocks 3.7 s, and 11.8 s for 2000 reads where they jumped about: a whole MiB for each. The drive
+ * gives ~13 MB/s whatever the size: a block is 1 MiB only where the reads go on from the last one, 128 KiB elsewhere) */
+#define PREAD_BLOCK (1024u << 10)
+#define PREAD_SMALL (128u << 10)
 
 #define MAX_FDS 64
 #define FD_BASE 0x100u
@@ -431,19 +435,26 @@ static void h_pread(Cpu *c)
 	if (A2 && !dst)
 		gow_vita_stop("sceIoPread into 0x%08X +%u outside guest memory", (unsigned)A1, (unsigned)A2);
 	uint64_t t0 = gow_hle_now_us() * 1000u;
+#ifdef IO_TRACE
+	fprintf(stderr, "IOT %d %llu %u\n", (int)(f - g_fds), (unsigned long long)offset, (unsigned)A2);
+#endif
 	pthread_mutex_lock(&g_lock);
-	if (f->ro && A2 && A2 <= PREAD_BLOCK / 2u) {
+	if (f->ro && A2 && A2 <= PREAD_SMALL / 2u) {
 		if (!f->cache)
 			f->cache = (uint8_t *)malloc(PREAD_BLOCK);
 		bool hit = f->cache && offset >= f->cpos && offset + A2 <= f->cpos + f->clen;
 		if (f->cache && !hit) {
-			uint64_t start = offset & ~(uint64_t)0xFFFF; /* (64 KiB aligned, the block holding the whole read) */
-			if (offset + A2 > start + PREAD_BLOCK)
+			uint64_t start;
+			/* (the games' reads go on a little before the last one's end, at 512-byte steps) */
+			bool goes_on = f->clen && offset >= f->cpos && offset <= f->cpos + f->clen + PREAD_SMALL;
+			uint32_t want = goes_on ? PREAD_BLOCK : PREAD_SMALL;
+			start = offset & ~(uint64_t)511;
+			if (offset + A2 > start + want)
 				start = offset;
 			off_t saved = ftello(f->file);
 			f->clen = 0;
 			if (!fseeko(f->file, (off_t)start, SEEK_SET))
-				f->clen = (uint32_t)fread(f->cache, 1, PREAD_BLOCK, f->file);
+				f->clen = (uint32_t)fread(f->cache, 1, want, f->file);
 			f->cpos = start;
 			fseeko(f->file, saved, SEEK_SET);
 		}

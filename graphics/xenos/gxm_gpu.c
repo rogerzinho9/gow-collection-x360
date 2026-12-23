@@ -1191,18 +1191,19 @@ static void state_reset(void)
 /* the user, 23 December: "remove God of War II's jaggies". Its scenes are 720x408, enlarged to the TV's 1280x720: each
  * edge's steps 1.8 times as large, the anti-aliasing's 2 samples smoothing them only a little. Now God of War II draws
  * its 720x408 surfaces at 1280x720, as the movies' already were (the same scaling of viewport, scissor and the
- * surfaces read as textures): 3.1 times the pixels, the picture at the TV's own size. no_hd_scene.txt beside the XEX:
- * 720x408 as before; hd_scene.txt: God of War too */
+ * surfaces read as textures): 3.1 times the pixels, the picture at the TV's own size. hd_scene.txt beside the XEX
+ * turns it on (either game) */
 static bool hd_scene(void)
 {
 	static int on = -1;
 	if (on < 0) {
-		extern const char *gow_vita_program(void);
-		bool gow2 = !strcmp(gow_vita_program(), "gow2");
-		FILE *f = fopen(gow2 ? "no_hd_scene.txt" : "hd_scene.txt", "rb");
+		/* (23 December, the console's log: God of War II's gameplay at 23 fps where it had 55, the GPU 26.6 ms a frame
+		 * behind where it was 1.2: its full-screen passes at three times the pixels. Off unless hd_scene.txt is beside
+		 * the XEX; the anti-aliasing's 2 samples smooth the edges at 720x408) */
+		FILE *f = fopen("hd_scene.txt", "rb");
 		if (f)
 			fclose(f);
-		on = gow2 ? !f : f != 0;
+		on = f != 0;
 		xsdk_log_write("gow: GPU: the 3D scenes drawn at %s", on ? "1280x720" : "720x408, enlarged at the end");
 	}
 	return on;
@@ -1390,8 +1391,16 @@ static void set_blend(bool blend, uint32_t info, uint32_t mask)
 	xsdk_gpu_set_blend(&st);
 }
 
+/* a scene with no depth surface drawn at 1280x720 (hd_scene): no depth block of its own (a scratch one as large as
+ * the scene's depth didn't fit eDRAM beside it and its colour: every such pass let all eDRAM go, the scene's depth
+ * with it, and the fog after it had no depth to read: the console's picture without its haze, 25 to 30 levels
+ * darker on the phone). Depth and stencil are off for its draws, so its colour block stands in for the depth block */
+static bool g_no_depth;
+
 static void set_depth(bool test, uint32_t func, bool write)
 {
+	if (g_no_depth)
+		test = write = false;
 	int key = test ? 1 + (int)(func & 7u) * 2 + (write ? 1 : 0) : 0;
 	if (g_set.valid && g_set.depth_key == key)
 		return;
@@ -1402,7 +1411,7 @@ static void set_depth(bool test, uint32_t func, bool write)
 /* a draw's depth and stencil tests */
 static void set_depth_stencil(const GxmGpuDraw *g)
 {
-	if (!g->stencil) {
+	if (!g->stencil || g_no_depth) {
 		set_depth(g->depth_test, g->depth_func, g->depth_write);
 		return;
 	}
@@ -1847,7 +1856,17 @@ void gxm_gpu_begin_scene(uint32_t target, uint32_t width, uint32_t height, uint3
 		rt->samples = samples; /* (its colour block at the other count isn't matched: a new one, drawn back from the texture) */
 	uint32_t tiles = xsdk_gpu_target_sample_tiles(pw, ph, samples), ctile = 0, dtile = 0;
 	bool cfresh = true, dfresh = true;
+	g_no_depth = !depth_key && pw != aw;
 	for (int attempt = 0; attempt < 2; ++attempt) {
+		if (g_no_depth) {
+			/* (see g_no_depth) its colour block for both */
+			if (edram_block(0, target, pw, ph, samples, tiles, &ctile, &cfresh)) {
+				dtile = ctile;
+				break;
+			}
+			edram_forget_all();
+			continue;
+		}
 		/* no depth surface: a scratch depth block (depth is off for such scenes) */
 		/* depth first: making room for it lets colour go, the block just taken with it */
 		if (edram_block(1, depth_key ? depth_key : 0xFFFFFFFFu, pw, ph, samples, tiles, &dtile, &dfresh) &&

@@ -814,7 +814,9 @@ static float step_speed(void)
 {
 	static float speed = -1.f;
 	if (speed < 0.f) {
-		speed = 0.8f;
+		/* (23 December) 100%: God of War now keeps to 30 fps, where its menus and the steps counted a frame at a time
+		 * go at their own pace; at 80% on top of it the user found the game slow ("the games are slow") */
+		speed = 1.f;
 		FILE *f = fopen("speed.txt", "rb");
 		if (f) {
 			int pct = 0;
