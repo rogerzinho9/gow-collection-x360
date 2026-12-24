@@ -5942,39 +5942,98 @@ static void soft_edges_draw(uint32_t target)
  * blue at night and olive by day, those lights cold; the texture itself averages R 0.62 G 0.51 B 0.23, bronze.) A white
  * ambient of 1 instead, no directional light: the texture's own colour times 0.8 (material 1.6, the program's halves),
  * the same on every GPU, in the GPU's copy only */
-static void native_unlit_fix(const DrawCtx *d, uint32_t vp, uint32_t U, volatile uint32_t *gpu, float *cpu, uint32_t words)
+/* the two changes below: on (the reflection pass left out when lightless, the bronze lit by the scene) */
+static bool g_unlit_fixes = true;
+
+/* (23 December, the console's fourth try: still blue; the phone's daytime window, fog on and off alike, a lime sky map
+ * where the bronze should be) GoW II's reflection pass (no texture coordinates of its own, the sky map from the normal:
+ * 7E83E5CB9EFD4D5A's program) makes its highlight from the half way between the light and the eye: with the light zero
+ * that is the eye, so the whole surface facing the camera got the sky map, opaque (specular.w 1), over the bronze: blue
+ * at night, lime by day, the Colossus and the walls alike. With no light at all such a pass is left out: the bronze
+ * alone, as the PS2's */
+static bool native_unlit_reflection(const DrawCtx *d, uint32_t vp, uint32_t U, uint32_t words)
 {
+	/* (off: the colours were right at 1 sample with no change here; kept for a console check with antialias.txt) */
+	if (!g_unlit_fixes)
+		return false;
+	if (!d->vp.model || d->vp.uv_xform >= 0 || d->vp.light_dir < 0 || d->vp.light_color < 0 || d->vp.ambient < 0 || !U)
+		return false;
+	const uint32_t offs[5] = {(uint32_t)d->vp.light_dir, (uint32_t)d->vp.light_dir + 4u, (uint32_t)d->vp.light_color,
+		(uint32_t)d->vp.light_color + 4u, (uint32_t)d->vp.ambient};
+	for (int k = 0; k < 5; ++k) {
+		if (offs[k] + 4u > words || !gow_guest_range_valid(U + offs[k] * 4u, 16u))
+			return false;
+		for (int j = 0; j < 3; ++j)
+			if (f32_of(RD32(U + (offs[k] + (uint32_t)j) * 4u)) != 0.f)
+				return false;
+	}
+	static unsigned said;
+	if (said++ < 4u)
+		xsdk_log_write("vita: GXM: a reflection pass with no light at all (vp %08X): left out", (unsigned)RD32(vp));
+	return true;
+}
+
+static bool native_unlit_fix(const DrawCtx *d, uint32_t vp, uint32_t U, volatile uint32_t *gpu, float *cpu, uint32_t words)
+{
+	if (!g_unlit_fixes)
+		return false;
 	if (!d->vp.model || d->vp.light_dir < 0 || d->vp.light_color < 0 || d->vp.ambient < 0 || !U)
-		return;
+		return false;
+	/* (23 December, the console's third try: still pale blue) the Colossus is two passes on one mesh: first its
+	 * reflection (867CA5C0's program, no texture coordinates of its own: a 128x128 sky map, opaque), then the bronze
+	 * over it. Lit by the scene's lights that reflection came out whole, blue, under the bronze. Left as the game
+	 * gives it (black, covered); the bronze alone lit, solid */
+	if (d->vp.uv_xform < 0)
+		return false; /* (the reflection pass: native_unlit_reflection) */
 	const uint32_t offs[5] = {(uint32_t)d->vp.light_dir, (uint32_t)d->vp.light_dir + 4u, (uint32_t)d->vp.light_color,
 		(uint32_t)d->vp.light_color + 4u, (uint32_t)d->vp.ambient};
 	for (int k = 0; k < 5; ++k)
 		if (offs[k] + 4u > words || !gow_guest_range_valid(U + offs[k] * 4u, 16u))
-			return;
+			return false;
+	/* (23 December, the console's night photos with the white ambient: the body solid but pale and flat, brighter than
+	 * the near arm, a lit program of its own with the scene's lights, dark bronze and shaded) the scene's lights kept
+	 * from the last lit model whose ambient isn't zero, given with the whole alpha below */
+	static float scene[5][3];
+	static uint32_t scene_frame;
+	static bool have_scene;
+	bool zero = true;
+	float v[5][3];
 	for (int k = 0; k < 5; ++k)
 		for (int j = 0; j < 3; ++j)
-			if (f32_of(RD32(U + (offs[k] + (uint32_t)j) * 4u)) != 0.f)
-				return;
+			if ((v[k][j] = f32_of(RD32(U + (offs[k] + (uint32_t)j) * 4u))) != 0.f)
+				zero = false;
+	if (!zero) {
+		if (v[4][0] + v[4][1] + v[4][2] > 0.f) {
+			memcpy(scene, v, sizeof scene);
+			scene_frame = gxm_gpu_frame();
+			have_scene = true;
+		}
+		return false;
+	}
 	if (d->vp.material >= 0 && (uint32_t)d->vp.material + 3u <= words && gow_guest_range_valid(U + (uint32_t)d->vp.material * 4u, 12u)) {
 		float m = f32_of(RD32(U + (uint32_t)d->vp.material * 4u)) + f32_of(RD32(U + ((uint32_t)d->vp.material + 1u) * 4u)) +
 			f32_of(RD32(U + ((uint32_t)d->vp.material + 2u) * 4u));
 		if (m <= 0.f)
-			return; /* a model meant black (a silhouette): left so */
+			return false; /* a model meant black (a silhouette): left so */
 	} else
-		return;
+		return false;
 	static unsigned said;
 	if (said++ < 4u)
-		xsdk_log_write("vita: GXM: a lit model with no light at all (vp %08X): a white ambient given", (unsigned)RD32(vp));
-	for (int j = 0; j < 3; ++j) {
-		float one = 1.f;
-		uint32_t w = offs[4] + (uint32_t)j;
-		if (gpu) {
-			uint32_t b;
-			memcpy(&b, &one, 4);
-			gpu[w] = b;
-		} else if (cpu)
-			cpu[w] = one;
-	}
+		xsdk_log_write("vita: GXM: a lit model with no light at all (vp %08X): the scene's lights given (%s)", (unsigned)RD32(vp),
+			have_scene && gxm_gpu_frame() - scene_frame < 120u ? "found" : "none yet, a grey ambient");
+	/* (a scene's lights more than two seconds old are another scene's: a grey ambient of 0.6 then) */
+	bool use = have_scene && gxm_gpu_frame() - scene_frame < 120u;
+	for (int k = 0; k < 5; ++k)
+		for (int j = 0; j < 3; ++j) {
+			float x = use ? scene[k][j] : (k == 4 ? 0.6f : 0.f);
+			uint32_t w = offs[k] + (uint32_t)j;
+			if (gpu) {
+				uint32_t b;
+				memcpy(&b, &x, 4);
+				gpu[w] = b;
+			} else if (cpu)
+				cpu[w] = x;
+		}
 	/* (23 December, the console's next log: the Colossus still blue) these draws' alpha is the
 	 * specular's w, 0.25 on them alone (1 on every other lit model): with ONE, 1 - SA the sky showed through three
 	 * quarters. Made whole, as the PS2's solid bronze */
@@ -5988,6 +6047,7 @@ static void native_unlit_fix(const DrawCtx *d, uint32_t vp, uint32_t U, volatile
 		} else if (cpu)
 			cpu[w] = one;
 	}
+	return true;
 }
 
 static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive, uint32_t index_type, uint32_t indices,
@@ -6453,6 +6513,8 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 				return true;
 		}
 	}
+	if (native_unlit_reflection(d, vp, s->vertex_uniforms, gxm_gpu_shader_uniform_regs(vs) * 4u))
+		return true;
 	TSTART(2);
 	static float vu[256 * 4], fu[256 * 4];
 	uint32_t vr = gxm_gpu_shader_uniform_regs(vs), fr = gxm_gpu_shader_uniform_regs(ps);
@@ -6478,7 +6540,7 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 		vwords = (vread && vread < vr ? vread : vr) * 4u;
 	} else
 		native_uniforms(s->vertex_uniforms, vr, vu);
-	native_unlit_fix(d, vp, s->vertex_uniforms, vud, vud ? 0 : vu, vud ? vwords : vr * 4u);
+	bool unlit = native_unlit_fix(d, vp, s->vertex_uniforms, vud, vud ? 0 : vu, vud ? vwords : vr * 4u);
 	/* the fragment block (a register or two) is nearly always one of the last draws': theirs is loaded again. (Not one
 	 * of many draws ago: the ring comes round) */
 	static struct { const GxmGpuShader *ps; uint32_t frame, seq, gpu, regs; uint8_t was[64]; } same[4];
@@ -6566,6 +6628,12 @@ static bool native_draw(DrawCtx *d, uint32_t vp, uint32_t fp, uint32_t primitive
 	n.solid = d->blend && (d->blend_info & 0xFFFF0Fu) == 0x51110Fu && s->depth_write && L->plain && d->fp.alpha_test < 0 &&
 		d->fp.fkind == 0 && vb->alpha_min > 0.95f && !(gxm_gpu_debug & 0x2000u);
 	gpu_state(d, &n.st);
+	/* (23 December, the console again: Colossus and walls still pale blue with the scene's lights) these draws write
+	 * no depth: GoW's fog, a factor from the scene's depth drawn afterwards, then saw the sky behind them and covered
+	 * them in the night's full blue. Made whole above, they write their depth as every solid model does (the PS2's
+	 * bronze) */
+	if (unlit && s->has_depth)
+		n.st.depth_write = true;
 	/* the game's own blend: its shaders write what GXM blends (gpu_state's turns are for the emulated shaders) */
 	n.st.blend = d->blend;
 	n.st.blend_info = d->blend_info;

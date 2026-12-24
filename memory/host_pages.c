@@ -201,10 +201,20 @@ bool gow_host_lazy_start(void *base, uint32_t size)
 		xsdk_log_write("gow: lazy memory off (an emulator, by its memory figures); its test without faults: %s", ok ? "good" : "BAD");
 		return false;
 	}
+	/* (23 December, issue #4: a console left with the marker from one start cut short ran every start after it with
+	 * the heap's RAM given up front, too little of it: "guest heap full" and the game never began) a marker of one
+	 * failed start: the test once more; of two in a row: off until it is deleted */
+	int tries = 0;
 	if ((f = fopen(marker, "rb")) != 0) {
+		char b[16] = {0};
+		size_t got = fread(b, 1, sizeof b - 1u, f);
 		fclose(f);
-		xsdk_log_write("gow: lazy memory off: the last start ended inside its test (delete %s to try again)", marker);
-		return false;
+		tries = got && strstr(b, "again") ? 2 : 1;
+		if (tries >= 2) {
+			xsdk_log_write("gow: lazy memory off: two starts in a row ended inside its test (delete %s to try again)", marker);
+			return false;
+		}
+		xsdk_log_write("gow: lazy memory: the last start ended inside its test; tried once more");
 	}
 	HANDLE kernel = 0;
 	uint32_t (*set)(uint32_t, uint32_t) = 0;
@@ -219,7 +229,7 @@ bool gow_host_lazy_start(void *base, uint32_t size)
 		xsdk_log_write("gow: lazy memory off: %s can't be written", marker);
 		return false;
 	}
-	fputs("testing\n", f);
+	fputs(tries ? "testing again\n" : "testing\n", f);
 	fclose(f);
 	g_lazy_base = (uint32_t)(uintptr_t)base;
 	g_lazy_size = size;

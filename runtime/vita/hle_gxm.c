@@ -1204,6 +1204,19 @@ int gow_uniforms(Cpu *c, int game, void (*original)(Cpu *c))
 	static Cpu *running;
 	const uint32_t list = A0, buf = A1, table = game == 1 ? 0x812eb548u : 0x81303cd0u;
 	const uint32_t turn = RD32(game == 1 ? 0x812b6578u : 0x812dc6ccu);
+	if (__builtin_expect(checked == 0u && !off, 0)) {
+		/* (diagnostics: the game's own function for every draw) */
+		static int asked;
+		if (!asked) {
+			asked = 1;
+			FILE *f = fopen("uniforms_original.txt", "rb");
+			if (f) {
+				fclose(f);
+				off = 1;
+				xsdk_log_write("gow: uniforms: the original's for every draw (uniforms_original.txt)");
+			}
+		}
+	}
 	if (__builtin_expect(off | (checked < CHECKS), 0)) {
 		if (off || running == c || !gow_guest_range_valid(buf, UNIFORM_SLICE) ||
 			__atomic_exchange_n(&lock, 1u, __ATOMIC_ACQUIRE))
