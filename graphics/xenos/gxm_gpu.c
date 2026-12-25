@@ -130,7 +130,8 @@ static volatile uint32_t *ring_alloc(uint32_t bytes, uint32_t *gpu_address)
 }
 
 /* ---- the shaders and fixed states ---- */
-static XsdkShader g_vs, g_ps, g_vs_mesh, g_ps_yuv, g_ps_fog, g_ps_present, g_ps_yuvp;
+static XsdkShader g_vs, g_ps, g_vs_mesh, g_ps_yuv, g_ps_fog, g_ps_present, g_ps_yuvp, g_ps_fxaa;
+static bool g_have_fxaa;
 static bool g_have_yuvp;
 static bool g_have_present;
 static XsdkRasterState g_raster[3]; /* cull none, clockwise, counter-clockwise (on screen) */
@@ -1209,6 +1210,21 @@ static bool hd_scene(void)
 	return on;
 }
 
+/* FXAA on the game's frame as it goes to the display (the user, 25 December: "fix the jaggies"), both games; off with
+ * no_fxaa.txt beside the XEX */
+static bool fxaa_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		FILE *f = fopen("no_fxaa.txt", "rb");
+		if (f)
+			fclose(f);
+		on = f == 0;
+		xsdk_log_write("gow: GPU: FXAA on the frame to the display: %s", on ? "on (no_fxaa.txt for off)" : "off (no_fxaa.txt)");
+	}
+	return on;
+}
+
 static uint32_t msaa_samples(void)
 {
 	if (!g_msaa) {
@@ -1643,6 +1659,8 @@ bool gxm_gpu_init(uint32_t display_width, uint32_t display_height)
 	if (NT_SUCCESS(st))
 		g_have_present = NT_SUCCESS(xsdk_shader_load(&g_ps_present, gxm_present_frag.container,
 			gxm_present_frag.container_bytes));
+	if (NT_SUCCESS(st))
+		g_have_fxaa = NT_SUCCESS(xsdk_shader_load(&g_ps_fxaa, gxm_fxaa_frag.container, gxm_fxaa_frag.container_bytes));
 	if (NT_SUCCESS(st))
 		g_have_yuvp = NT_SUCCESS(xsdk_shader_load(&g_ps_yuvp, gxm_yuvp_frag.container, gxm_yuvp_frag.container_bytes));
 	if (NT_SUCCESS(st))
@@ -2575,6 +2593,15 @@ static bool present_locked(uint32_t base, uint32_t width, uint32_t height)
 		xsdk_gpu_set_texture(GXM_PRESENT_FRAG_SAMPLER_0_0, &rt->tex, &g_sampler[1]);
 		float pc[8] = {(float)rt->aw, (float)rt->ah, 1.f / (float)rt->aw, 1.f / (float)rt->ah, 0.35f, 0.f, 0.f, 0.f};
 		xsdk_gpu_set_pixel_constants(GXM_PRESENT_FRAG_PUSH, pc, GXM_PRESENT_FRAG_PUSH_REGISTERS);
+		g_set.valid = false;
+	} else if (g_have_fxaa && fxaa_on() && rt->pw == rt->aw) {
+		/* the game: FXAA on the way to the display (shaders/gxm_fxaa.frag) */
+		xsdk_gpu_set_shaders(&g_vs, &g_ps_fxaa);
+		xsdk_built_shader_set_literals(&gxm_draw_vert);
+		xsdk_built_shader_set_literals(&gxm_fxaa_frag);
+		xsdk_gpu_set_texture(GXM_FXAA_FRAG_SAMPLER_0_0, &rt->tex, &g_sampler[1]);
+		float pc[8] = {(float)rt->aw, (float)rt->ah, 1.f / (float)rt->aw, 1.f / (float)rt->ah, 0.166f, 0.0625f, 8.f, 0.6f};
+		xsdk_gpu_set_pixel_constants(GXM_FXAA_FRAG_PUSH, pc, GXM_FXAA_FRAG_PUSH_REGISTERS);
 		g_set.valid = false;
 	} else {
 		set_program(&rt->tex, 1, -1.f);

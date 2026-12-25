@@ -359,6 +359,25 @@ averages two samples a pixel, so the edges of Kratos, the pillars and the scener
 limited by the CPU); on X360 Mobile it costs the phone's GPU, so `no_antialias.txt` turns it off there.
 `antialias4.txt` asks for 4 samples. Both games use 2 samples by default (God of War II since the 23 December build).
 
+Since 25 December the game's frame also goes through FXAA on its way to the TV (both games): it smooths what MSAA
+can't, such as alpha-tested hair, leaves and grilles, and the steps left by enlarging the 720x408 scenes to 1280x720.
+Away from the edges the picture is sharpened slightly against the enlarging's softness. `no_fxaa.txt` turns it off.
+
+### Portuguese dub
+
+In Brazilian Portuguese both games can play with a fan dub, taken from the PS2 releases' dubbed discs (dub by Darlan
+War, credited in the collection menu's credits). `tools/make_dub.py` reads the discs' speech (VAG / VPK) and the
+cutscenes' sound (PSS), and writes:
+
+- the pt-BR psarcs with each dubbed line in place of the English one. There is no ATRAC9 encoder, so each line is an
+  .at9 of the game's own shape holding IMA ADPCM, which `hle_ngs.c` decodes;
+- `pt-BR/movies_dub/<game>/.../<name>.gdb` for each cutscene, played in place of the Bink movie's own sound.
+
+Each dubbed line is brought to the loudness of the Vita line it replaces, and each cutscene to the Vita movie's
+(`tools/at9dec.c` decodes the Vita's lines for the measure). A movie whose PS2 cut is not the Vita's keeps its own sound,
+and so does a dubbed line that is all but silent. The dub's files come from the user's own discs and are not in this
+repository.
+
 ### Known issues
 
 - **The mountains behind the giant Ares (God of War)** were also reported wrong on the console. They look right on X360
@@ -390,15 +409,18 @@ God Of War Collection/
   exec/            the games' data (from the Vita)
   pt-BR/           the translation (see "Translation"): System.psarc, exec/gow1_psp2_SCEA.psarc,
                    exec/gow2_psp2_SCEA.psarc, xbox_font_gow1.bin, xbox_font_gow2.bin; without it, Portuguese uses the
-                   English files
+                   English files. With the Brazilian Portuguese dub (see "Portuguese dub") the psarcs carry the dubbed
+                   lines, and movies_dub/ the dubbed cutscenes' sound
   es/              Spanish (see "Spanish"): exec/gow1_psp2_SCEA.psarc, exec/gow2_psp2_SCEA.psarc; without it, Spanish
                    uses the game's original texts, with the PlayStation button names
   language.txt     (made by the game) the language in use: en, pt-BR or es
   handheld.txt     (optional, empty) the Vita's controls (L/R and touch panels) instead of the PS TV / PS2 ones
   no_antialias.txt (optional, empty) turns anti-aliasing off (on X360 Mobile it costs the phone's GPU: 22 -> 15 fps)
   antialias4.txt   (optional, empty) 4 samples a pixel instead of 2 (uses most of eDRAM; untested on the console)
-  30fps.txt        (optional, empty) a steady 30 fps in both games: no switching between 60 and 30
-  60fps.txt        (optional, empty) lets God of War go up to 60 fps where a scene is light (30 by default)
+  30fps.txt        (optional, empty) 30 fps at most even with 60fps.txt
+  60fps.txt        (optional, empty) lets both games go up to 60 fps where a scene is light (since 25 December both
+                   run at 30 fps by default, as on the Vita)
+  no_fxaa.txt      (optional, empty) turns the FXAA on the final picture off
   hd_scene.txt     (optional, empty) draws the 3D scenes at 1280x720 instead of 720x408 (slower on the console)
   movies_x360/     the converted cutscenes (tools/convert_movies.sh): without it, videos play through Bink and stutter
   movies_x360_720p/  the same at 1280x720 (tools/movies_720p.sh), optional: played instead when there

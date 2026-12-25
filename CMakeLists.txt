@@ -106,7 +106,8 @@ if(GOW_GPU)
 	target_sources(gow_collection PRIVATE graphics/xenos/gxm_gpu.c)
 	xsdk_add_shaders(gow_collection graphics/xenos/shaders/gxm_draw.vert graphics/xenos/shaders/gxm_draw.frag
 		graphics/xenos/shaders/gxm_mesh.vert graphics/xenos/shaders/gxm_yuv.frag graphics/xenos/shaders/gxm_fog.frag
-		graphics/xenos/shaders/gxm_present.frag graphics/xenos/shaders/gxm_yuvp.frag)
+		graphics/xenos/shaders/gxm_present.frag graphics/xenos/shaders/gxm_yuvp.frag
+		graphics/xenos/shaders/gxm_fxaa.frag)
 	target_compile_definitions(gow_collection PRIVATE GOW_GPU=1)
 	# Xbox 360 UI art (the user's sprites and controller picture in assets/xbox_ui) as C arrays
 	find_package(Python3 REQUIRED COMPONENTS Interpreter)

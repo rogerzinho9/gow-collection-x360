@@ -672,6 +672,44 @@ static void voice_finished(Voice *v)
 		queue_cb(v->fcb, v, 0, 0, 0, 0, v->fcb_user);
 }
 
+/* ---- the pt-BR dub's sound (tools/make_dub.py) ----
+ * The fan dub comes from the PS2 discs (VAG / VPK); there's no ATRAC9 encoder, so each line is put in an .at9 of the
+ * same shape (its config word, 4 frames of 256 samples a superframe) whose superframes hold IMA ADPCM instead: "GDB1",
+ * then for each channel the predictor (s16), the step index (u8), a zero, 512 bytes of 4-bit codes (low nibble first)
+ * for 1024 samples. The game streams them as it does its own. */
+static const int16_t g_ima_steps[89] = {7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50,
+	55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494,
+	544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+	3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+	18500, 20350, 22385, 24623, 27086, 29794, 32767};
+static const int8_t g_ima_index[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+
+static bool dub_superframe(const uint8_t *src, uint32_t size, int channels, int16_t *pcm)
+{
+	if (src[0] != 'G' || src[1] != 'D' || src[2] != 'B' || src[3] != '1' || size < 4u + 516u * (uint32_t)channels)
+		return false;
+	for (int c = 0; c < channels; ++c) {
+		const uint8_t *q = src + 4 + 516 * c;
+		int pred = (int16_t)(q[0] | q[1] << 8), idx = q[2] > 88 ? 88 : q[2];
+		for (int i = 0; i < 1024; ++i) {
+			int code = (q[4 + (i >> 1)] >> ((i & 1) * 4)) & 15, step = g_ima_steps[idx];
+			int diff = step >> 3;
+			if (code & 1)
+				diff += step >> 2;
+			if (code & 2)
+				diff += step >> 1;
+			if (code & 4)
+				diff += step;
+			pred += code & 8 ? -diff : diff;
+			pred = pred < -32768 ? -32768 : pred > 32767 ? 32767 : pred;
+			idx += g_ima_index[code];
+			idx = idx < 0 ? 0 : idx > 88 ? 88 : idx;
+			pcm[i * channels + c] = (int16_t)pred;
+		}
+	}
+	return true;
+}
+
 enum { AT9_END_OF_DATA = 0, AT9_SWAPPED_BUFFER = 1, AT9_LOOPED_BUFFER = 4 };
 
 /* the next superframe into v->pcm; false at the end of the data (the voice is finished) */
@@ -684,6 +722,10 @@ static bool at9_decode(Voice *v, uint32_t p, uint32_t module)
 				return false;
 			const uint8_t *src = G(data + v->byte_pos);
 			int used = 0, frames = 0;
+			if (v->at9_sf_frames * v->at9_frame_samples == 1024 &&
+				dub_superframe(src, (uint32_t)v->at9_sf_size, v->at9_channels, v->pcm))
+				frames = v->at9_sf_frames;
+			else
 			for (int f = 0; f < v->at9_sf_frames; ++f) {
 				int u = 0;
 				if (Atrac9Decode(v->at9, src + used, v->pcm + f * v->at9_frame_samples * v->at9_channels, &u))
@@ -1697,6 +1739,84 @@ static void mixer_start(void)
 #endif
 }
 
+/* ---- the pt-BR dub of the movies (tools/make_dub.py movies) ----
+ * Bink plays a movie's sound through an audio port of its own, opened after the movie (movie.c gow_movie_open, which
+ * arms pt-BR/movies_dub/<game>/.../<name>.gdb in pt-BR when there is one). That port's output is replaced with the dub's
+ * (the PS2 movie's sound: "GDBM", u32 rate, channels, frames, then superframes as dub_superframe's), so Bink keeps the
+ * movie in step with it as with its own. Past its end, silence. Under g_audio_lock. */
+static struct {
+	FILE *f;
+	bool armed;
+	int port; /* -1 none */
+	uint32_t channels, frames, done;
+	int16_t pcm[1024 * 2];
+	uint32_t pcm_n, pcm_pos;
+	uint8_t sf[4 + 516 * 2];
+} g_mdub = {.port = -1};
+
+static void mdub_close_locked(void)
+{
+	if (g_mdub.f)
+		fclose(g_mdub.f);
+	g_mdub.f = 0;
+	g_mdub.armed = false;
+	g_mdub.port = -1;
+}
+
+void gow_movie_dub_open(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	uint8_t h[16];
+	if (f)
+		setvbuf(f, 0, _IOFBF, 64u << 10); /* (read under the audio lock: not a trip to the USB stick every superframe) */
+	bool ok = f && fread(h, 1, 16, f) == 16 && !memcmp(h, "GDBM", 4);
+	uint32_t ch = ok ? (uint32_t)(h[8] | h[9] << 8) : 0;
+	pthread_mutex_lock(&g_audio_lock);
+	mdub_close_locked();
+	if (ok && (ch == 1u || ch == 2u)) {
+		g_mdub.f = f;
+		f = 0;
+		g_mdub.armed = true;
+		g_mdub.channels = ch;
+		g_mdub.frames = (uint32_t)(h[12] | h[13] << 8 | h[14] << 16 | (uint32_t)h[15] << 24);
+		g_mdub.done = g_mdub.pcm_n = g_mdub.pcm_pos = 0;
+	}
+	pthread_mutex_unlock(&g_audio_lock);
+	if (f)
+		fclose(f);
+	static unsigned said;
+	if (ok && said++ < 4u)
+		xsdk_log_write("vita: movie: the pt-BR dub's sound (%s)", path);
+}
+
+void gow_movie_dub_close(void)
+{
+	pthread_mutex_lock(&g_audio_lock);
+	mdub_close_locked();
+	pthread_mutex_unlock(&g_audio_lock);
+}
+
+/* the next frame of the dub (left, right); silence at its end */
+static void mdub_frame(int16_t *l, int16_t *r)
+{
+	if (g_mdub.pcm_pos >= g_mdub.pcm_n) {
+		size_t want = 4u + 516u * g_mdub.channels;
+		g_mdub.pcm_n = g_mdub.pcm_pos = 0;
+		if (g_mdub.f && g_mdub.done < g_mdub.frames && fread(g_mdub.sf, 1, want, g_mdub.f) == want &&
+			dub_superframe(g_mdub.sf, (uint32_t)want, (int)g_mdub.channels, g_mdub.pcm))
+			g_mdub.pcm_n = 1024;
+	}
+	if (g_mdub.pcm_pos >= g_mdub.pcm_n || g_mdub.done >= g_mdub.frames) {
+		*l = *r = 0;
+		return;
+	}
+	const int16_t *p = g_mdub.pcm + g_mdub.pcm_pos * g_mdub.channels;
+	*l = p[0];
+	*r = g_mdub.channels == 2u ? p[1] : p[0];
+	g_mdub.pcm_pos++;
+	g_mdub.done++;
+}
+
 /* sceAudioOutOpenPort(type, samples per output, frequency, mode 0 mono / 1 stereo) */
 static void h_audio_open_port(Cpu *c)
 {
@@ -1710,6 +1830,8 @@ static void h_audio_open_port(Cpu *c)
 	g_ports[port].vol[0] = g_ports[port].vol[1] = 32768;
 	g_ports[port].rd = g_ports[port].wr = 0;
 	g_ports[port].phase = 0;
+	if (g_mdub.armed && g_mdub.port < 0)
+		g_mdub.port = (int)port; /* Bink's, for the movie just opened */
 	pthread_mutex_unlock(&g_audio_lock);
 	static unsigned said;
 	if (said++ < 16u)
@@ -1722,8 +1844,11 @@ static void h_audio_open_port(Cpu *c)
 static void h_audio_release_port(Cpu *c)
 {
 	pthread_mutex_lock(&g_audio_lock);
-	if (A0 >= 0x10u && A0 < 0x18u)
+	if (A0 >= 0x10u && A0 < 0x18u) {
 		g_ports[A0 - 0x10u].samples = 0;
+		if (g_mdub.port == (int)(A0 - 0x10u))
+			mdub_close_locked();
+	}
 	pthread_cond_broadcast(&g_audio_room);
 	pthread_mutex_unlock(&g_audio_lock);
 	RET(0);
@@ -1822,6 +1947,12 @@ static void h_audio_output(Cpu *c)
 			const uint8_t *s = src + i * ch * 2u;
 			int16_t a = (int16_t)(s[0] | s[1] << 8);
 			int16_t b = ch == 2u ? (int16_t)(s[2] | s[3] << 8) : a;
+			if (g_mdub.port == (int)port) {
+				/* a dubbed movie: its sound at the port's rate (48 kHz, as Bink's and the dub's) */
+				mdub_frame(&a, &b);
+				if (ch == 1u)
+					a = b = (int16_t)(((int32_t)a + b) / 2);
+			}
 			g_ports[port].ring[k] = a;
 			g_ports[port].ring[k + 1] = b;
 			g_ports[port].wr++;

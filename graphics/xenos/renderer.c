@@ -52,7 +52,7 @@ static bool show_vita_frame(volatile uint32_t *pixels, uint32_t width, uint32_t 
 #endif
 
 enum {
-	GOW_BUFFER_COUNT = 3,
+	GOW_BUFFER_COUNT = 4,
 	GOW_SWAP_INTERVAL = 1,
 	GOW_WAIT_TIMEOUT_MS = 5000,
 	GOW_CLEAR_ARGB = 0xFF000000,

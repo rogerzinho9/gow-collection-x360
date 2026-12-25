@@ -338,10 +338,16 @@ void gow_hle_return_offered(void) { __atomic_store_n(&g_return_offered_us, gow_h
 /* the front end's state: 4 the title (and its options) in GoW II, 3 in GoW I (11 in play, 12 paused) */
 bool gow_hle_title_screen(void)
 {
-	static int game = -1;
-	if (game < 0)
+	/* kept once known: before the program is chosen (the pad is read from the start) it isn't yet */
+	static int game;
+	if (!game)
 		game = !strcmp(gow_vita_program(), "gow1") ? 1 : !strcmp(gow_vita_program(), "gow2") ? 2 : 0;
-	return game == 1 ? RD32(0x812C2E04u) == 3u : game == 2 && RD32(0x812EC498u) == 4u;
+	/* the pad is read every frame from the start, before the program's image is mapped: nothing is read there until
+	 * it is */
+	uint32_t at = game == 1 ? 0x812C2E04u : 0x812EC498u;
+	if (!game || !gow_guest_range_valid(at, 4u))
+		return false;
+	return RD32(at) == (game == 1 ? 3u : 4u);
 }
 
 static bool return_pressed(uint32_t pressed)
@@ -854,11 +860,11 @@ static bool sixty_allowed(void)
 		/* God of War: 30 fps at most unless 60fps.txt is beside the XEX (the user, 23 December: "the menus' animations
 		 * are too fast, the enemies too", at 60 fps 70% of the time in the console's last log: its menus move a step a
 		 * frame, and at 60 the world kept to 100% of the real time where 30 fps had the 80% the user chose) */
-		bool gow1 = !strcmp(gow_vita_program(), "gow1");
-		allowed = !file_here("30fps.txt") && (!gow1 || file_here("60fps.txt"));
-		xsdk_log_write("vita: frame rate: %s", allowed ? "60 fps where the frame takes under 16 ms, else 30 / 20 fps"
-			: gow1 && !file_here("30fps.txt") ? "30 fps at most, the world at the balanced speed (60fps.txt for 60)"
-			: "30 fps at most (30fps.txt)");
+		/* (25 December, the user: "remove the 60 fps option, leave it as it was, take the option out of the menu"):
+		 * both games at 30 fps at most, God of War II too; 60fps.txt beside the XEX still allows 60 */
+		allowed = !file_here("30fps.txt") && file_here("60fps.txt");
+		xsdk_log_write("vita: frame rate: %s", allowed ? "60 fps where the frame takes under 16 ms, else 30 / 20 fps (60fps.txt)"
+			: "30 fps at most, the world at the balanced speed");
 	}
 	return allowed;
 }

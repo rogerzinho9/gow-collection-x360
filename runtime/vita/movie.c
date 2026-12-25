@@ -588,8 +588,31 @@ static uint32_t g_dumped, g_gaps, g_dump_w, g_dump_h;
 static uint8_t *g_dump_last;
 #endif
 
+/* in pt-BR, the movie's dubbed sound if there is one (hle_ngs.c gow_movie_dub_open):
+ * ".../exec/_movies/PSP2/gow1/SCEA/A06MP02.bk2" -> ".../pt-BR/movies_dub/gow1/SCEA/A06MP02.gdb" */
+static void dub_open(const char *host_path)
+{
+	extern void gow_movie_dub_open(const char *path);
+	extern void gow_movie_dub_close(void);
+	char path[300];
+	const char *e = strstr(host_path, "exec");
+	char sep = e ? e[4] : '/';
+	gow_movie_dub_close();
+	if (gow_lang() != 1 || !e || !conversion_path(host_path, "pt-BR", path, sizeof path))
+		return;
+	/* "<root>pt-BR<sep><rest>.mpg" -> "<root>pt-BR<sep>movies_dub<sep><rest>.gdb" */
+	size_t root = (size_t)(e - host_path) + 6u;
+	char full[320];
+	snprintf(full, sizeof full, "%.*smovies_dub%c%s", (int)root, path, sep, path + root);
+	char *dot = strrchr(full, '.');
+	if (dot)
+		strcpy(dot, ".gdb");
+	gow_movie_dub_open(full);
+}
+
 void gow_movie_open(const char *host_path)
 {
+	dub_open(host_path);
 	pthread_mutex_lock(&g_mv);
 	stop_locked();
 #ifndef __PPC__
