@@ -1070,7 +1070,8 @@ volatile uint8_t *gxm_gpu_movie_plane(int k, uint32_t *pitch)
 	return p;
 }
 
-/* each picture shown: a movie closed a while ago lets its textures go (7 MB) */
+/* each picture shown: a movie closed a while ago lets its textures go (7 MB). After 9000 pictures (5 minutes at 30),
+ * not 30: God of War II opens a movie every minute or so, and making the five again held each movie's start */
 static void movie_let_go(void)
 {
 	static uint32_t since;
@@ -1078,7 +1079,7 @@ static void movie_let_go(void)
 		since = 0;
 		return;
 	}
-	if (++since != 30u)
+	if (++since != 9000u)
 		return;
 	pthread_mutex_lock(&g_mvh.m);
 	if (!gow_movie_hd() && g_mvh.made[0]) {

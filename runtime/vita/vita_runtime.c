@@ -1240,13 +1240,14 @@ static uint32_t moved(uint32_t address)
 
 /* the collection menu's credits (the launcher's credits.cpp): a table of {text, three floats} from 0x810862F8, one
  * line each; a text's '\n' starts another line in the same style. The port's own credit goes under Sanzaru's line, a
- * second line of it (and the pt-BR dub's, from the PS2 discs, under it): the text in memory of its own, the entry pointed at it. Only when the entry and its text are
- * the expected ones (the collection's eboot) */
+ * second line of it, the pt-BR dub's (from the PS2 discs) on the same line: no text of the original has more than one
+ * '\n', and the console stopped after the credits with a third line. The text in memory of its own, the entry pointed at
+ * it. Only when the entry and its text are the expected ones (the collection's eboot) */
 static uint32_t g_image_end; /* the program's image's end (0x81000000 on), as loaded */
 static void add_port_credit(void)
 {
 	static const char old_text[] = "PlayStation^Vita Development by Sanzaru Games, Inc.";
-	static const char new_text[] = "PlayStation^Vita Development by Sanzaru Games, Inc.\nXbox 360 Port by rogerzinho9\nDublagem BR Ver. PS2 by Darlan War";
+	static const char new_text[] = "PlayStation^Vita Development by Sanzaru Games, Inc.\nXbox 360 Port by rogerzinho9 - Dublagem BR Ver. PS2 by Darlan War";
 	const uint32_t entry = 0x810866F0u, text = 0x81073784u; /* the collection's credits table, 3rd entry */
 	if (!region_for(entry) || !region_for(text))
 		return;

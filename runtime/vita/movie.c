@@ -233,7 +233,10 @@ static bool conversion_path(const char *bk2, const char *folder, char *out, size
  * 128 KB pieces on the decoding thread itself, from the USB stick the game's sound streams from too: a slow read was
  * a late frame. A thread of its own now keeps up to 4 MB of the file read ahead, and pl_mpeg takes its pieces from
  * memory. */
-enum { AHEAD_BYTES = 4u << 20, AHEAD_CHUNK = 256u << 10, AHEAD_ROOM_MIN = 64u << 10 };
+/* (the console's logs, every movie: pl_mpeg's first bytes waited 85-108 ms, the game's thread with them, for a first
+ * piece of 256 KB from the stick the game reads the movie's .bk2 from at the same time) the first piece after an open
+ * or a seek is small: the headers and the first picture come in it or right after */
+enum { AHEAD_BYTES = 4u << 20, AHEAD_CHUNK = 256u << 10, AHEAD_FIRST = 32u << 10, AHEAD_ROOM_MIN = 64u << 10 };
 static struct {
 	pthread_mutex_t m;
 	pthread_cond_t cv;
@@ -241,7 +244,7 @@ static struct {
 	FILE *f;
 	uint8_t *ring;
 	uint64_t head, tail, seek_to; /* file offsets: read up to head, given to pl_mpeg up to tail */
-	bool eof, seek, stop, running;
+	bool eof, seek, stop, running, fresh;
 	uint32_t waits;
 	uint64_t wait_ns;
 } g_ahead = {.m = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
@@ -257,6 +260,7 @@ static void *ahead_main(void *arg)
 			g_ahead.head = g_ahead.tail = g_ahead.seek_to;
 			g_ahead.eof = false;
 			g_ahead.seek = false;
+			g_ahead.fresh = true;
 			pthread_cond_broadcast(&g_ahead.cv);
 			continue;
 		}
@@ -267,7 +271,9 @@ static void *ahead_main(void *arg)
 		}
 		size_t at = (size_t)(g_ahead.head % AHEAD_BYTES), n = AHEAD_BYTES - at;
 		n = n < room ? n : (size_t)room;
-		n = n < AHEAD_CHUNK ? n : AHEAD_CHUNK;
+		size_t most = g_ahead.fresh ? AHEAD_FIRST : AHEAD_CHUNK;
+		n = n < most ? n : most;
+		g_ahead.fresh = false;
 		pthread_mutex_unlock(&g_ahead.m);
 		size_t got = fread(g_ahead.ring + at, 1, n, g_ahead.f); /* (past head: pl_mpeg's side doesn't read there) */
 		pthread_mutex_lock(&g_ahead.m);
@@ -367,6 +373,7 @@ static plm_t *ahead_open(const char *path)
 	g_ahead.f = f;
 	g_ahead.head = g_ahead.tail = 0;
 	g_ahead.eof = g_ahead.seek = g_ahead.stop = false;
+	g_ahead.fresh = true;
 	g_ahead.waits = 0;
 	g_ahead.wait_ns = 0;
 	pthread_attr_t attr;
@@ -612,6 +619,10 @@ static void dub_open(const char *host_path)
 
 void gow_movie_open(const char *host_path)
 {
+#ifdef GOW_GPU
+	/* how long the game's thread is held here, by step (the console froze the picture for 250-330 ms at each movie) */
+	uint64_t t_start = gow_clock_ns(), t_file = 0, t_planes = 0;
+#endif
 	dub_open(host_path);
 	pthread_mutex_lock(&g_mv);
 	stop_locked();
@@ -632,6 +643,7 @@ void gow_movie_open(const char *host_path)
 				xsdk_log_write("vita: movie: 1280x720 decoder: %s", mf_vmx ? "VMX" : differ ? "scalar (the VMX kernels "
 					"differ here)" : "scalar");
 			said = true;
+			uint64_t t0 = gow_clock_ns();
 			g_plm = ahead_open(hd);
 			if (!g_plm)
 				g_plm = plm_create_with_filename(hd);
@@ -640,6 +652,8 @@ void gow_movie_open(const char *host_path)
 				g_plm = 0;
 				ahead_close();
 			}
+			t_file = gow_clock_ns() - t0;
+			t0 = gow_clock_ns();
 			g_hd = g_plm != 0; /* (before its textures: gxm_gpu.c lets go of those of no movie) */
 			for (int k = 0; k < SLOTS && g_plm; ++k)
 				if (!(g_hd_at[k] = gxm_gpu_movie_plane(k, &g_hd_pitch))) {
@@ -648,6 +662,7 @@ void gow_movie_open(const char *host_path)
 					ahead_close();
 				}
 			g_hd = g_plm != 0;
+			t_planes = gow_clock_ns() - t0;
 			if (g_plm) {
 				memset(&g_hd_stat, 0, sizeof g_hd_stat);
 				memset(g_black, 0, sizeof g_black);
@@ -667,6 +682,10 @@ void gow_movie_open(const char *host_path)
 			decoder_start();
 			xsdk_log_write("vita: movie %s from its conversion (%ux%u, %.2f fps)", path, (unsigned)plm_get_width(g_plm),
 				(unsigned)plm_get_height(g_plm), g_fps);
+#ifdef GOW_GPU
+			xsdk_log_write("vita: movie: opened in %.1f ms (the file's headers %.1f, the textures %.1f)",
+				(double)(gow_clock_ns() - t_start) / 1e6, (double)t_file / 1e6, (double)t_planes / 1e6);
+#endif
 		}
 	}
 	pthread_mutex_unlock(&g_mv);

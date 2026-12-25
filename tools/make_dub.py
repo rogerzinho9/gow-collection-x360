@@ -231,8 +231,8 @@ def level_db(pcm):
     return float(10 * np.log10(p[keep].mean())) if keep.any() else None
 
 
-def at9_level(data):
-    """the level of a Vita .at9 (decoded by at9dec, AT9DEC its path); None without it"""
+def at9_pcm(data):
+    """a Vita .at9 decoded by at9dec (AT9DEC its path): channels x samples at 48 kHz; None without it"""
     import os
     import subprocess
     import tempfile
@@ -246,8 +246,80 @@ def at9_level(data):
     if r.returncode or not r.stdout:
         return None
     ch = int(r.stderr.split()[0]) if r.stderr.split() else 1
-    pcm = np.frombuffer(r.stdout[:len(r.stdout) // (2 * ch) * 2 * ch], '<i2').reshape(-1, ch).T
-    return level_db(pcm)
+    return np.frombuffer(r.stdout[:len(r.stdout) // (2 * ch) * 2 * ch], '<i2').reshape(-1, ch).T.astype(np.float64)
+
+
+def at9_level(data):
+    """the level of a Vita .at9; None without at9dec"""
+    pcm = at9_pcm(data)
+    return level_db(pcm) if pcm is not None else None
+
+
+# ---- the lip sync (the user, 25 December: "the dub is out of lip sync, the mouths don't match the lines"): the
+# models' mouths move with the English line, so each dubbed line's speech is put where the English one's is: started at
+# the same moment and stretched (WSOLA, the pitch kept) to end with it, by 25% at most either way
+def speech_span(x, rate=48000):
+    """where the speech starts and ends (samples): the 10 ms blocks within 35 dB of the loudest; None if too short"""
+    x = np.asarray(x, np.float64)
+    x = x.mean(axis=0) if x.ndim == 2 else x
+    hop = rate // 100
+    n = len(x) // hop
+    if n < 30:
+        return None
+    e = 20 * np.log10(np.sqrt((x[:n * hop].reshape(n, hop) ** 2).mean(axis=1)) + 1.0)
+    on = e > max(e.max() - 35.0, 20.0)
+    if not on.any():
+        return None
+    a, b = int(np.argmax(on)), n - int(np.argmax(on[::-1]))
+    return (a * hop, b * hop) if b - a >= 30 else None
+
+
+def wsola(x, ratio, frame=1920, search=480):
+    """x (channels x samples) made ratio times as long, its pitch kept: 40 ms frames overlapped by half, each placed
+    where it best continues the last (within 10 ms), on the mono mix"""
+    ch, n = x.shape
+    hop = frame // 2
+    out_n = int(round(n * ratio))
+    win = np.hanning(frame)
+    mono = x.mean(axis=0)
+    pad = np.pad(x, ((0, 0), (search, frame + search)))
+    mpad = np.pad(mono, (search, frame + search))
+    out = np.zeros((ch, out_n + frame))
+    norm = np.zeros(out_n + frame)
+    prev = None
+    for k in range(0, out_n, hop):
+        centre = int(k / ratio) + search
+        if prev is None:
+            best = centre
+        else:
+            # the natural continuation of the last frame, and the frames near where the input is due
+            want = mpad[prev + hop:prev + hop + frame]
+            seg = mpad[centre - search:centre + search + frame]
+            if len(want) < frame or len(seg) < 2 * search + frame:
+                best = centre
+            else:
+                c = np.correlate(seg, want, 'valid')
+                best = centre - search + int(np.argmax(c))
+        out[:, k:k + frame] += pad[:, best:best + frame] * win
+        norm[k:k + frame] += win
+        prev = best
+    norm[norm < 1e-3] = 1.0
+    return (out / norm)[:, :out_n]
+
+
+def lip_sync(dub, vita):
+    """the dubbed line (48 kHz, channels x samples) with its speech where the Vita line's is; as it was when either
+    has no speech to go by"""
+    sv, sd = speech_span(vita), speech_span(dub)
+    if not sv or not sd or vita.shape[1] < 48000 * 0.3:
+        return dub, 0, 1.0
+    ratio = float(np.clip((sv[1] - sv[0]) / (sd[1] - sd[0]), 0.8, 1.25))
+    lead = int(np.clip(sv[0], 0, 48000 * 1.5))
+    speech = dub[:, sd[0]:sd[1]]
+    if abs(ratio - 1.0) > 0.02:
+        speech = wsola(speech, ratio)
+    out = np.concatenate([np.zeros((dub.shape[0], lead)), speech, dub[:, sd[1]:]], axis=1)
+    return out, lead - sd[0], ratio
 
 
 def balance(pcm, target_db):
@@ -282,7 +354,11 @@ def convert(job):
     lv = level_db(pcm)
     if lv is None or lv < 20 * np.log10(32768.0) - 45.0:
         return entry, None
-    pcm, g = balance(resample(pcm.astype(np.float64), rate), at9_level(orig))
+    vita = at9_pcm(orig)
+    pcm = resample(pcm.astype(np.float64), rate)
+    if vita is not None:
+        pcm, _, _ = lip_sync(pcm, vita)
+    pcm, g = balance(pcm, level_db(vita) if vita is not None else None)
     return entry, at9_shell(np.clip(np.round(pcm), -32768, 32767)), g
 
 
